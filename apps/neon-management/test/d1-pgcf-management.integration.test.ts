@@ -527,7 +527,7 @@ it("adds Dev to a Prod-only shared PGCF database without revoking the Prod gener
     DATABASE_MANAGEMENT_RUNTIME: runtime,
     PROJECT_DATABASE_ADMIN_US: admin,
     PROJECT_DATABASE_ADMIN_EU: provider.admin("eu"),
-    PGCF_API_URL: "https://pgcf-api.aixyte.com",
+    PGCF_API_URL: "https://pgcf-api.installation.example.test",
     PGCF_APPS_PROJECT_ID: provider.provider.projectId,
     PGCF_APPS_API_KEY: "test-only-integrator-key",
   };
@@ -702,7 +702,7 @@ it("executes the same actual classes under instrumentation: Paid persistence, po
       DATABASE_MANAGEMENT_RUNTIME: runtime,
       PROJECT_DATABASE_ADMIN_US: f.admin("us"),
       PROJECT_DATABASE_ADMIN_EU: f.admin("eu"),
-      PGCF_API_URL: "https://pgcf-api.aixyte.com",
+      PGCF_API_URL: "https://pgcf-api.installation.example.test",
       PGCF_APPS_PROJECT_ID: f.provider.projectId,
       PGCF_APPS_API_KEY: "test-only-integrator-key",
     };
@@ -844,6 +844,59 @@ it("executes the same actual classes under instrumentation: Paid persistence, po
     expect(
       await control.core.prepare("SELECT count(*) n FROM pgcf_database_claims").first(),
     ).toEqual({ n: 0 });
+  } finally {
+    fetch.mockRestore();
+    await control.dispose();
+    await provider.control.stop();
+  }
+}, 120000);
+
+it("waits until the node has applied a new project role before it connects as that role", async () => {
+  const control = await createTestControl(),
+    provider = await pgcfFixture(false);
+  const entry = await import("../../control-store/src/worker-main.js"),
+    { NeonManagementService } = await import("../src/worker-main.js");
+  const coreBindings = {
+    CONTROL_CORE: control.core,
+    CONTROL_CORE_DATABASE_ID: CORE_DATABASE_ID,
+    CONTROL_PLATFORM_ENVIRONMENT: "development" as const,
+  };
+  host.env = coreBindings;
+  const bindings = {
+    RUNTIME_CONFIGURATION_STATE: "configured" as const,
+    DATABASE_MANAGEMENT_RUNTIME: new entry.DatabaseManagementRuntime({}, coreBindings),
+    PROJECT_DATABASE_ADMIN_US: provider.admin("us"),
+    PROJECT_DATABASE_ADMIN_EU: provider.admin("eu"),
+    PGCF_API_URL: "https://pgcf-api.installation.example.test",
+    PGCF_APPS_PROJECT_ID: provider.provider.projectId,
+    PGCF_APPS_API_KEY: "test-only-integrator-key",
+  };
+  host.env = bindings;
+  const service = new NeonManagementService(
+    {},
+    bindings,
+    provider.connect,
+    undefined,
+    provider.sleep,
+  );
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(provider.providerFetch);
+  try {
+    await seedManagementScope(control.core);
+    await makePaid(control.core, id(1), "2099-01-01T00:00:00.000Z", new Date().toISOString());
+    // A role the node applies later than the wait budget lasts is reported with its phase, and nothing connected as it.
+    provider.state.roleApplyLagReads = 100;
+    expect(await service.placeProject(MANAGEMENT_CLAIM)).toEqual({
+      status: "reconciliation_required",
+      reason: "provider_provisioning",
+      phase: "role_not_applied",
+    });
+    expect(provider.stats.sqlConnections).toBe(0);
+    // The same placement resumes once the node has caught up, and the wait itself was a few one-second reads.
+    provider.state.roleApplyLagReads = 3;
+    provider.sleeps.length = 0;
+    expect(await service.placeProject(MANAGEMENT_CLAIM)).toMatchObject({ status: "ready" });
+    expect(provider.sleeps.length).toBeGreaterThan(0);
+    expect(provider.sleeps.length).toBeLessThan(30);
   } finally {
     fetch.mockRestore();
     await control.dispose();

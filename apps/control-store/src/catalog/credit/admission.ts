@@ -1,3 +1,4 @@
+import { GUEST_POOL_ORGANIZATION_ID } from "@ohmyhost/contracts/previews";
 import type { D1Database, D1PreparedStatement } from "../../d1-types.js";
 import { guard } from "../../guards.js";
 import { storedTimestamp } from "../../timestamps.js";
@@ -89,6 +90,7 @@ export function buildAdmissionDenial(input: BuildAdmissionInput): AdmissionDenia
       return "project_budget_exceeded";
     }
   }
+  if (input.account.organizationId === GUEST_POOL_ORGANIZATION_ID) return null;
   return input.account.availableMicros < input.amountMicros
     ? "insufficient_organization_credits"
     : null;

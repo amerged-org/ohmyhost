@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { migrationFilesSha256, parseDatabaseMigrateRequest } from "../src/database-migrations.js";
 import { isNativeAuthRedirectPath } from "../src/native-auth.js";
 import { PROBLEM_POLICY } from "../src/problem-policy.js";
 
@@ -33,8 +34,16 @@ describe("OpenAPI base contract", () => {
     );
     const document = await readOpenApi();
     const projected = projectRemoteMcpContract(document);
-    expect(projected.operations).toHaveLength(177);
+    expect(projected.operations).toHaveLength(190);
     for (const [operationId, toolName] of Object.entries({
+      publishContainerJobVersion: "container_job_version_publish",
+      getContainerJobVersion: "container_job_version_get",
+      quoteContainerJobRun: "container_job_quote",
+      startContainerJobRun: "container_job_start",
+      getContainerJobRun: "container_job_get",
+      cancelContainerJobRun: "container_job_cancel",
+      createContainerJobUpload: "container_job_input_upload",
+      createContainerJobDownload: "container_job_output_download",
       getProjectPreview: "preview_get",
       openProjectPreview: "preview_open",
       stopProjectPreview: "preview_stop",
@@ -46,6 +55,8 @@ describe("OpenAPI base contract", () => {
       discoverConnection: "integration_connection_discover",
       importConnection: "integration_connection_import",
       disconnectConnection: "integration_connection_disconnect",
+      createMakeCredentialRequest: "integration_credential_request_create",
+      getMakeCredentialRequest: "integration_credential_request_status",
     })) {
       expect(
         projected.operations.find(
@@ -135,6 +146,7 @@ describe("OpenAPI base contract", () => {
     for (const name of [
       "database_compute_get",
       "database_compute_set",
+      "database_migrate",
       "database_query",
       "database_write",
       "organization_credits_get",
@@ -161,6 +173,46 @@ describe("OpenAPI base contract", () => {
     expect(validateCompute(change)).toBe(true);
     expect(validateCompute({ ...change, profile: "standard" })).toBe(false);
     expect(validateCompute({ ...change, memory_mib: 513 })).toBe(false);
+    const migrate = projected.tools.find(
+      (tool: { name: string }) => tool.name === "database_migrate",
+    );
+    const validateMigrate = new Ajv2020({ strict: false }).compile(migrate.inputSchema);
+    const migration = {
+      project_id: "01M21T9VB6J0P0QWQJ4J3086ZJ",
+      environment: "prod",
+      commit_sha: "a".repeat(40),
+      confirm: true,
+      idempotency_key: "migrate-once",
+    };
+    expect(validateMigrate(migration)).toBe(true);
+    expect(validateMigrate({ ...migration, confirm: false })).toBe(false);
+    expect(validateMigrate({ ...migration, commit_sha: "main" })).toBe(false);
+    expect(validateMigrate({ ...migration, environment: "preview" })).toBe(false);
+    // The server parser accepts exactly what the tool schema accepts.
+    expect(
+      parseDatabaseMigrateRequest({
+        environment: "prod",
+        commit_sha: migration.commit_sha,
+        confirm: true,
+      }),
+    ).toEqual({ environment: "prod", commitSha: migration.commit_sha });
+    for (const refused of [
+      null,
+      { environment: "prod", commit_sha: migration.commit_sha },
+      { environment: "preview", commit_sha: migration.commit_sha, confirm: true },
+      { environment: "prod", commit_sha: "main", confirm: true },
+      { environment: "prod", commit_sha: migration.commit_sha, confirm: true, extra: 1 },
+    ])
+      expect(() => parseDatabaseMigrateRequest(refused)).toThrow();
+    // One digest of the version's files: the same names and contents in any order, another content another digest.
+    const first = { path: "20261123093000_first.sql", sha256: "1".repeat(64) },
+      second = { path: "20261123094500_second.sql", sha256: "2".repeat(64) };
+    const digest = await migrationFilesSha256([first, second]);
+    expect(digest).toMatch(/^[0-9a-f]{64}$/u);
+    expect(await migrationFilesSha256([second, first])).toBe(digest);
+    expect(await migrationFilesSha256([first, { ...second, sha256: "3".repeat(64) }])).not.toBe(
+      digest,
+    );
     for (const operation of projected.operations.filter(
       (entry: { disposition: string }) =>
         entry.disposition === "excluded" || entry.disposition === "protected-handoff",
@@ -384,7 +436,7 @@ describe("OpenAPI base contract", () => {
         ["get", "post", "put", "patch", "delete", "head", "options", "trace"].includes(method),
       ),
     );
-    expect(operations).toHaveLength(177);
+    expect(operations).toHaveLength(190);
     expect(Object.keys(document.paths ?? {}).some((path) => path.includes("/previews"))).toBe(
       false,
     );

@@ -3,6 +3,8 @@ import { isManagedSourcePath } from "@ohmyhost/contracts/managed-sources";
 import {
   createManagedGitAdapter,
   ManagedGitError,
+  mapBounded,
+  PROVIDER_READ_CONCURRENCY,
   type ManagedArtifactsBinding,
   type ManagedGitAdapter,
   type ManagedGitCommitRequest,
@@ -77,9 +79,12 @@ function waitForManagedSourceMemory(): Promise<() => void> {
   });
 }
 
-/** One heavy managed operation per isolate, across every service/factory instance. */
-export async function withManagedSourceMemoryBudget<T>(action: () => Promise<T>): Promise<T> {
-  const release = await waitForManagedSourceMemory();
+/** One heavy source operation per isolate, across every service/factory instance. */
+export async function withSourceArchiveMemoryBudget<T>(
+  action: () => Promise<T>,
+  wait = true,
+): Promise<T> {
+  const release = wait ? await waitForManagedSourceMemory() : reserveManagedSourceMemory();
   try {
     return await action();
   } finally {
@@ -87,24 +92,21 @@ export async function withManagedSourceMemoryBudget<T>(action: () => Promise<T>)
   }
 }
 
-interface StagingObject {
-  readonly key: string;
-  readonly version: string;
-  readonly httpEtag: string;
-  readonly size: number;
-  readonly customMetadata?: Record<string, string>;
-  arrayBuffer(): Promise<ArrayBuffer>;
-}
-
 interface StagingReceipt {
   readonly key: string;
   readonly version: string;
   readonly httpEtag: string;
   readonly size: number;
+  readonly customMetadata?: Record<string, string>;
+}
+
+interface StagingObject extends StagingReceipt {
+  arrayBuffer(): Promise<ArrayBuffer>;
 }
 
 export interface ManagedSourceStagingBucket {
   get(key: string): Promise<StagingObject | null>;
+  head(key: string): Promise<StagingReceipt | null>;
   delete?(key: string): Promise<void>;
   put(
     key: string,
@@ -304,28 +306,16 @@ export function createManagedGitRpc(bindings: ManagedSourceBindings) {
     repository: ManagedRepository,
     input: PrepareInput,
   ) {
-    const current =
-      input.expectedCommitSha === null
-        ? []
-        : await adapter.listFiles({
-            name: repository.repositoryName,
-            commitSha: input.expectedCommitSha,
-          });
-    const paths = new Set(input.files.map((file) => file.path));
     const request: ManagedGitCommitRequest = {
       name: repository.repositoryName,
       branch: "main",
       expectedHead: input.expectedCommitSha,
-      changes: [
-        ...current
-          .filter((file) => !paths.has(file.path))
-          .map((file) => ({ path: file.path, content: null })),
-        ...input.files.map((file) => ({
-          path: file.path,
-          content: file.bytes,
-          executable: file.executable,
-        })),
-      ],
+      replace: true,
+      changes: input.files.map((file) => ({
+        path: file.path,
+        content: file.bytes,
+        executable: file.executable,
+      })),
       metadata: {
         ...input.metadata,
         authorName: "ohmyho.st",
@@ -333,6 +323,60 @@ export function createManagedGitRpc(bindings: ManagedSourceBindings) {
       },
     };
     return adapter.prepareCommit(request);
+  }
+
+  function stagingBucket(bucketName: unknown): ManagedSourceStagingBucket {
+    const bucket =
+      bucketName === bindings.BUILD_OBJECTS_BUCKET_US
+        ? bindings.MANAGED_SOURCE_STAGING_US
+        : bucketName === bindings.BUILD_OBJECTS_BUCKET_EU
+          ? bindings.MANAGED_SOURCE_STAGING_EU
+          : invalid();
+    return bucket ?? unavailable();
+  }
+
+  /** Reads one staged file by its immutable receipt and verifies it against its digest. */
+  async function readStagedBlob(
+    organizationId: string,
+    projectId: string,
+    operationId: string,
+    raw: unknown,
+  ): Promise<Uint8Array> {
+    if (!object(raw)) return invalid();
+    const sha256 =
+      typeof raw["sha256"] === "string" ? raw["sha256"].replace(/^sha256:/u, "") : invalid();
+    if (!DIGEST.test(sha256)) return invalid();
+    const key = `managed-staging/${operationId}/${organizationId}/${projectId}/${sha256}`;
+    const bucket = stagingBucket(raw["bucket"]);
+    sourcePath(raw["path"]);
+    if (
+      raw["key"] !== key ||
+      typeof raw["versionId"] !== "string" ||
+      !/^[0-9a-f]{32}$/u.test(raw["versionId"]) ||
+      typeof raw["eTag"] !== "string" ||
+      typeof raw["byteLength"] !== "number" ||
+      !Number.isSafeInteger(raw["byteLength"]) ||
+      raw["byteLength"] < 0 ||
+      raw["byteLength"] > 2 * 1024 * 1024
+    )
+      return invalid();
+    const observed = await providerCall(false, () => bucket.get(key));
+    if (observed === null) throw new ManagedGitError("managed_source_not_found");
+    if (
+      observed.key !== key ||
+      observed.version !== raw["versionId"] ||
+      observed.httpEtag !== raw["eTag"] ||
+      observed.size !== raw["byteLength"] ||
+      observed.customMetadata?.["organizationId"] !== organizationId ||
+      observed.customMetadata["projectId"] !== projectId ||
+      observed.customMetadata["operationId"] !== operationId ||
+      observed.customMetadata["sha256"] !== sha256
+    )
+      throw new ManagedGitError("managed_source_receipt_mismatch");
+    const bytes = new Uint8Array(await providerCall(false, () => observed.arrayBuffer()));
+    if (bytes.byteLength !== raw["byteLength"] || (await digest(bytes)) !== sha256)
+      throw new ManagedGitError("managed_source_receipt_mismatch");
+    return bytes;
   }
 
   return Object.freeze({
@@ -444,6 +488,55 @@ export function createManagedGitRpc(bindings: ManagedSourceBindings) {
       const release = reserveManagedSourceMemory();
       try {
         if (!object(raw)) return invalid();
+        if (
+          method === "putGuestArchive" ||
+          method === "getGuestArchive" ||
+          method === "deleteGuestArchive"
+        ) {
+          const draftId = scopedId(raw["draftId"]);
+          const key = `guest-archives/${draftId}.json.gz`;
+          const bucketName = bindings.BUILD_OBJECTS_BUCKET_US;
+          const bucket = stagingBucket(bucketName);
+          if (method === "deleteGuestArchive") {
+            if (bucket.delete === undefined) return unavailable();
+            const existing = await providerCall(false, () => bucket.head(key));
+            if (existing !== null) {
+              await providerCall(true, () => {
+                if (bucket.delete === undefined) return unavailable();
+                return bucket.delete(key);
+              });
+              if ((await providerCall(false, () => bucket.head(key))) !== null)
+                throw new ManagedGitError("managed_source_result_uncertain");
+            }
+            return { deleted: true };
+          }
+          if (method === "getGuestArchive") {
+            const expectedSha256 =
+              typeof raw["expectedSha256"] === "string" ? raw["expectedSha256"] : invalid();
+            if (!DIGEST.test(expectedSha256)) return invalid();
+            const found = await providerCall(false, () => bucket.get(key));
+            if (found === null) return null;
+            const bytes = new Uint8Array(await providerCall(false, () => found.arrayBuffer()));
+            if (bytes.byteLength > 10 * 1024 * 1024 || (await digest(bytes)) !== expectedSha256)
+              throw new ManagedGitError("managed_source_result_uncertain");
+            return { bytesBase64: Buffer.from(bytes).toString("base64") };
+          }
+          const sha256 = typeof raw["sha256"] === "string" ? raw["sha256"] : invalid();
+          if (!DIGEST.test(sha256)) return invalid();
+          const bytes = canonicalBytes(raw["bytesBase64"]);
+          if (bytes.byteLength > 10 * 1024 * 1024 || (await digest(bytes)) !== sha256)
+            return invalid();
+          let receipt = await providerCall(true, () =>
+            bucket.put(key, bytes, {
+              onlyIf: { etagDoesNotMatch: "*" },
+              customMetadata: { kind: "guest-archive", draftId, sha256 },
+            }),
+          );
+          if (receipt === null) receipt = await providerCall(false, () => bucket.head(key));
+          if (receipt === null || receipt.key !== key || receipt.size !== bytes.byteLength)
+            throw new ManagedGitError("managed_source_result_uncertain");
+          return { bucket: bucketName, key, sha256, byteLength: bytes.byteLength };
+        }
         const organizationId = scopedId(raw["organizationId"]);
         const projectId = scopedId(raw["projectId"]);
         const operationId = scopedId(raw["operationId"]);
@@ -486,7 +579,7 @@ export function createManagedGitRpc(bindings: ManagedSourceBindings) {
           });
           for (const receipt of receipts) {
             const bucket = receipt.bucket;
-            const observed = await providerCall(false, () => bucket.get(receipt.key));
+            const observed = await providerCall(false, () => bucket.head(receipt.key));
             if (observed === null) continue;
             if (
               observed.version !== receipt.version ||
@@ -503,100 +596,76 @@ export function createManagedGitRpc(bindings: ManagedSourceBindings) {
               if (bucket.delete === undefined) return unavailable();
               return bucket.delete(receipt.key);
             });
-            if ((await providerCall(false, () => bucket.get(receipt.key))) !== null)
+            if ((await providerCall(false, () => bucket.head(receipt.key))) !== null)
               throw new ManagedGitError("managed_source_result_uncertain");
           }
           return null;
         }
+        // A Control API released before the batch read still sends one file per call.
+        if (method === "get")
+          return await readStagedBlob(organizationId, projectId, operationId, raw);
+        if (method === "getMany") {
+          // One invocation reads a whole snapshot: serial calls cannot fit the publisher's attempt lease.
+          const requested = raw["blobs"];
+          if (!Array.isArray(requested) || requested.length > 2_000) return invalid();
+          let total = 0;
+          for (const blob of requested) {
+            if (!object(blob) || typeof blob["byteLength"] !== "number") return invalid();
+            total += blob["byteLength"];
+            if (total > 8 * 1024 * 1024) return invalid();
+          }
+          return await mapBounded(requested, PROVIDER_READ_CONCURRENCY, (blob) =>
+            readStagedBlob(organizationId, projectId, operationId, blob),
+          );
+        }
+        if (method !== "put") return invalid();
         const sha256 =
           typeof raw["sha256"] === "string" ? raw["sha256"].replace(/^sha256:/u, "") : invalid();
         if (!DIGEST.test(sha256)) return invalid();
         const key = `managed-staging/${operationId}/${organizationId}/${projectId}/${sha256}`;
         const bucketName =
-          method === "put"
-            ? raw["region"] === "us"
-              ? bindings.BUILD_OBJECTS_BUCKET_US
-              : raw["region"] === "eu"
-                ? bindings.BUILD_OBJECTS_BUCKET_EU
-                : invalid()
-            : raw["bucket"];
-        const bucket =
-          bucketName === bindings.BUILD_OBJECTS_BUCKET_US
-            ? bindings.MANAGED_SOURCE_STAGING_US
-            : bucketName === bindings.BUILD_OBJECTS_BUCKET_EU
-              ? bindings.MANAGED_SOURCE_STAGING_EU
+          raw["region"] === "us"
+            ? bindings.BUILD_OBJECTS_BUCKET_US
+            : raw["region"] === "eu"
+              ? bindings.BUILD_OBJECTS_BUCKET_EU
               : invalid();
-        if (bucket === undefined) return unavailable();
-        if (method === "put") {
-          sourcePath(raw["path"]);
-          if (typeof raw["executable"] !== "boolean") return invalid();
-          const bytes = canonicalBytes(raw["bytes"] ?? raw["content_base64"]);
-          if (bytes.byteLength > 2 * 1024 * 1024 || (await digest(bytes)) !== sha256)
-            return invalid();
-          let receipt = await providerCall(true, () =>
-            bucket.put(key, bytes, {
-              onlyIf: { etagDoesNotMatch: "*" },
-              customMetadata: { organizationId, projectId, operationId, sha256 },
-            }),
-          );
-          if (receipt === null) receipt = await providerCall(false, () => bucket.get(key));
-          if (
-            receipt === null ||
-            receipt.key !== key ||
-            receipt.size !== bytes.byteLength ||
-            !/^[0-9a-f]{32}$/u.test(receipt.version) ||
-            !/^"[^"\r\n]{1,256}"$/u.test(receipt.httpEtag)
-          )
-            throw new ManagedGitError("managed_source_result_uncertain");
-          const observed = await providerCall(false, () => bucket.get(key));
-          if (
-            observed === null ||
-            observed.version !== receipt.version ||
-            observed.httpEtag !== receipt.httpEtag ||
-            observed.size !== bytes.byteLength ||
-            observed.customMetadata?.["organizationId"] !== organizationId ||
-            observed.customMetadata["projectId"] !== projectId ||
-            observed.customMetadata["operationId"] !== operationId ||
-            observed.customMetadata["sha256"] !== sha256 ||
-            (await digest(
-              new Uint8Array(await providerCall(false, () => observed.arrayBuffer())),
-            )) !== sha256
-          )
-            throw new ManagedGitError("managed_source_result_uncertain");
-          return { bucket: bucketName, key, versionId: receipt.version, eTag: receipt.httpEtag };
-        }
-        if (method === "get") {
-          sourcePath(raw["path"]);
-          if (
-            raw["key"] !== key ||
-            typeof raw["versionId"] !== "string" ||
-            !/^[0-9a-f]{32}$/u.test(raw["versionId"]) ||
-            typeof raw["eTag"] !== "string" ||
-            typeof raw["byteLength"] !== "number" ||
-            !Number.isSafeInteger(raw["byteLength"]) ||
-            raw["byteLength"] < 0 ||
-            raw["byteLength"] > 2 * 1024 * 1024
-          )
-            return invalid();
-          const observed = await providerCall(false, () => bucket.get(key));
-          if (observed === null) throw new ManagedGitError("managed_source_not_found");
-          if (
-            observed.key !== key ||
-            observed.version !== raw["versionId"] ||
-            observed.httpEtag !== raw["eTag"] ||
-            observed.size !== raw["byteLength"] ||
-            observed.customMetadata?.["organizationId"] !== organizationId ||
-            observed.customMetadata["projectId"] !== projectId ||
-            observed.customMetadata["operationId"] !== operationId ||
-            observed.customMetadata["sha256"] !== sha256
-          )
-            return invalid();
-          const bytes = new Uint8Array(await providerCall(false, () => observed.arrayBuffer()));
-          if (bytes.byteLength !== raw["byteLength"] || (await digest(bytes)) !== sha256)
-            return invalid();
-          return bytes;
-        }
-        return invalid();
+        const bucket = stagingBucket(bucketName);
+        sourcePath(raw["path"]);
+        if (typeof raw["executable"] !== "boolean") return invalid();
+        const bytes = canonicalBytes(raw["bytes"] ?? raw["content_base64"]);
+        if (bytes.byteLength > 2 * 1024 * 1024 || (await digest(bytes)) !== sha256)
+          return invalid();
+        let receipt = await providerCall(true, () =>
+          bucket.put(key, bytes, {
+            onlyIf: { etagDoesNotMatch: "*" },
+            customMetadata: { organizationId, projectId, operationId, sha256 },
+          }),
+        );
+        if (receipt === null) receipt = await providerCall(false, () => bucket.get(key));
+        if (
+          receipt === null ||
+          receipt.key !== key ||
+          receipt.size !== bytes.byteLength ||
+          !/^[0-9a-f]{32}$/u.test(receipt.version) ||
+          !/^"[^"\r\n]{1,256}"$/u.test(receipt.httpEtag)
+        )
+          throw new ManagedGitError("managed_source_result_uncertain");
+        const observed = await providerCall(false, () => bucket.get(key));
+        if (
+          observed === null ||
+          observed.version !== receipt.version ||
+          observed.httpEtag !== receipt.httpEtag ||
+          observed.size !== bytes.byteLength ||
+          observed.customMetadata?.["organizationId"] !== organizationId ||
+          observed.customMetadata["projectId"] !== projectId ||
+          observed.customMetadata["operationId"] !== operationId ||
+          observed.customMetadata["sha256"] !== sha256 ||
+          (await digest(
+            new Uint8Array(await providerCall(false, () => observed.arrayBuffer())),
+          )) !== sha256
+        )
+          throw new ManagedGitError("managed_source_result_uncertain");
+        return { bucket: bucketName, key, versionId: receipt.version, eTag: receipt.httpEtag };
       } finally {
         release();
       }

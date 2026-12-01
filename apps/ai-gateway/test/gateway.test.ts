@@ -1426,10 +1426,12 @@ describe("success pass-through", () => {
       "cache-control",
       "content-type",
       "x-content-type-options",
+      "x-request-id",
     ]);
     expect(response.headers.get("content-type")).toBe("application/json");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("x-request-id")).toMatch(/^[A-Za-z0-9._:-]{1,128}$/u);
     await settled(h.ctx, response);
   });
 
@@ -1695,10 +1697,11 @@ describe("settlement", () => {
         ? telemetryReply(0)
         : new Response(
             new ReadableStream<Uint8Array>({
-              start(controller) {
-                init.signal?.addEventListener("abort", () =>
-                  controller.error(new DOMException("aborted", "AbortError")),
-                );
+              start() {
+                expect(init.signal?.aborted).toBe(false);
+              },
+              cancel() {
+                throw new Error("upstream cancellation failed");
               },
             }),
             { status: 200, headers: { "x-orq-trace-id": "trace-stall" } },
@@ -1707,10 +1710,29 @@ describe("settlement", () => {
     const response = await h.send(post("/v1/chat/completions", { model: HAIKU, stream: true }));
     const text = response.text().catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(STREAM_IDLE_MS);
+    expect(h.core.settleCalls).toHaveLength(1);
     expect(await text).toBeInstanceOf(Error);
     await h.ctx.drain();
     expect(h.core.settleCalls).toHaveLength(1);
     expect(h.core.settleCalls[0]?.traceId).toBe("trace-stall");
+  });
+
+  it("settles once if the upstream response stream errors", async () => {
+    const h = harness();
+    h.orq.respond(() =>
+      answer(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.error(new Error("upstream fault"));
+          },
+        }),
+        null,
+      ),
+    );
+    const response = await h.send(post("/v1/chat/completions", { model: HAIKU, stream: true }));
+    await expect(response.text()).rejects.toThrow("upstream fault");
+    await h.ctx.drain();
+    expect(h.core.settleCalls).toHaveLength(1);
   });
 
   it("settles once and cancels orq when the client cancels mid-stream", async () => {
@@ -1750,7 +1772,7 @@ describe("settlement", () => {
     controller.abort();
     await h.ctx.drain();
     expect(vi.getTimerCount()).toBe(0);
-    await reader?.read();
+    await expect(reader?.read()).rejects.toThrow();
     expect(vi.getTimerCount()).toBe(0);
     expect(h.core.settleCalls).toHaveLength(1);
   });
@@ -1820,16 +1842,31 @@ describe("settlement", () => {
     expect(linesOf(warn).some((line) => line["outcome"] === "settle_failed")).toBe(false);
   });
 
-  it("logs settle_failed with the cost and the trace after three failed settlements", async () => {
+  it("retries and settles after an unresponsive Core settlement attempt", async () => {
+    vi.useFakeTimers();
     const h = harness();
-    h.core.settleFailures = 3;
+    const settle = vi.spyOn(h.core, "settle").mockImplementationOnce(() => new Promise(() => {}));
+    h.orq.respond(() => answer("{}", null));
+    const response = await h.send(post("/v1/chat/completions", { model: HAIKU }));
+    await response.text();
+    expect(settle).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(settle).toHaveBeenCalledTimes(2);
+    await h.ctx.drain();
+    expect(settle.mock.calls[0]).toEqual(settle.mock.calls[1]);
+  });
+
+  it("logs settle_failed with the cost and the trace after four failed settlements", async () => {
+    const h = harness();
+    h.core.settleFailures = 4;
     h.orq.respond((_init, url) =>
       url === TELEMETRY_URL ? telemetryReply(2e-6) : answer("{}", "trace-x"),
     );
     const response = await h.send(post("/v1/chat/completions", { model: HAIKU }));
     await response.text();
     await settled(h.ctx, response);
-    expect(h.core.settleCalls).toHaveLength(3);
+    expect(h.core.settleCalls).toHaveLength(4);
+    expect(h.waits).toEqual([500, 1_500]);
     expect(linesOf(warn)).toContainEqual({
       event: "ai_gateway_outcome",
       outcome: "settle_failed",
@@ -1878,6 +1915,15 @@ describe("GET /v1/models", () => {
     const response = await h.send(modelsRequest());
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("x-ohmyhost-ai-jurisdiction")).toBe("eu");
+    expect(response.headers.get("x-request-id")).toMatch(/^[A-Za-z0-9._:-]{1,128}$/u);
+    const echoed = await h.send(
+      new Request("https://ai.test/v1/models", {
+        headers: { authorization: `Bearer ${KEY}`, "x-request-id": "req-eu-1" },
+      }),
+    );
+    expect(echoed.headers.get("x-request-id")).toBe("req-eu-1");
+    expect(echoed.headers.get("x-ohmyhost-ai-jurisdiction")).toBe("eu");
     expect(await response.json()).toEqual({
       object: "list",
       data: [ORQ_MODELS.data[1]],

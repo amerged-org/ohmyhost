@@ -15,6 +15,7 @@ import {
 import { createD1ProjectAuthorization } from "../src/d1-project-application.js";
 import type { CreateProjectPersistenceInput } from "../src/contracts.js";
 import { digest, projectInput } from "../../control-store/test/support/seed.js";
+import { makePaid } from "../../control-store/test/support/credit-fixtures.js";
 import type { D1Database } from "../../control-store/src/d1-types.js";
 
 const required = <T>(value: T | null | undefined): T => {
@@ -116,6 +117,7 @@ function rawAdmission(scope: Awaited<ReturnType<typeof organization>>, key: stri
 describe("actual customer project acceptance on the shared core", () => {
   it("rechecks delegated Dev-add authority in the same batch as the effect", async () => {
     const scope = await organization();
+    await makePaid(control.core, scope.organizationId);
     await adapter().createProject({
       ...request(scope, "dev-authority"),
       includeDevelopmentEnvironment: false,
@@ -170,6 +172,7 @@ describe("actual customer project acceptance on the shared core", () => {
     ]);
     expect(await rows("api_idempotency_records", scope.organizationId)).toHaveLength(1);
     const directScope = await organization();
+    await makePaid(control.core, directScope.organizationId);
     await adapter().createProject({
       ...request(directScope, "direct-dev-authority"),
       includeDevelopmentEnvironment: false,
@@ -261,6 +264,8 @@ describe("actual customer project acceptance on the shared core", () => {
         requestId: `req-add-dev-${dataMode}`,
       };
       const addDev = required(persistence.addDevelopmentEnvironment);
+      await expect(addDev(add)).rejects.toMatchObject({ code: "paid_plan_required" });
+      await makePaid(control.core, scope.organizationId);
       const added = await addDev(add);
       expect(added).toMatchObject({ status: 202, body: { state: "queued" } });
       expect(await addDev(add)).toEqual(added);
@@ -293,6 +298,7 @@ describe("actual customer project acceptance on the shared core", () => {
       ).rejects.toMatchObject({ name: "IdempotencyKeyReusedError" });
     }
     const defaultScope = await organization();
+    await makePaid(control.core, defaultScope.organizationId);
     await adapter().createProject(request(defaultScope, "default-pair"));
     expect(
       (await rows("environments", defaultScope.organizationId)).map((row) => row["name"]).sort(),
@@ -324,6 +330,7 @@ describe("actual customer project acceptance on the shared core", () => {
 
   it("commits the canonical HTTP answer, exact original identities, waiting recipe and domains atomically and observes lost replies", async () => {
     const scope = await organization();
+    await makePaid(control.core, scope.organizationId);
     const persistence = adapter();
     const input = request(scope, "first");
     const created = await persistence.createProject(input);

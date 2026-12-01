@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { connect, type Socket } from "node:net";
 import type { PoolClient } from "pg";
 import { readFile, writeFile } from "node:fs/promises";
@@ -123,10 +124,10 @@ it("uses the scoped WSS client for real transactions and transaction-local RLS w
     expect(pool.options.connectionTimeoutMillis).toBe(70_000);
     expect(pool.options.statement_timeout).toBe(10_000);
     expect(pool.options.query_timeout).toBe(12_000);
-    const coldStartedAt = Date.now();
+    const coldStartedAt = performance.now();
     await pool.query("CREATE TABLE notes(id int PRIMARY KEY, owner_name text NOT NULL, body text)");
     // Startup exceeded both former connect/query clocks; business SQL starts only after readiness.
-    expect(Date.now() - coldStartedAt).toBeGreaterThanOrEqual(13_000);
+    expect(performance.now() - coldStartedAt).toBeGreaterThanOrEqual(13_000);
     expect(prematureBusinessWrites).toBe(0);
     expect(requests).toHaveLength(1);
     await inTransaction(pool, (client) =>

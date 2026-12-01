@@ -188,6 +188,7 @@ describe("Product CLI Phase 1 contract", () => {
       version: 1,
       command: "login",
       status: "authenticated",
+      credential_store: "native",
       organization: { id: ALPHA.id, name: ALPHA.name },
       profile: {
         name: "alpha-workspace",
@@ -219,6 +220,7 @@ describe("Product CLI Phase 1 contract", () => {
       version: 1,
       command: "login",
       status: "authenticated",
+      credential_store: "native",
       organization: null,
       profile: {
         name: "account",
@@ -272,6 +274,7 @@ describe("Product CLI Phase 1 contract", () => {
       version: 1,
       command: "login",
       status: "authenticated",
+      credential_store: "native",
       organization: null,
       profile: {
         name: "account",
@@ -362,6 +365,8 @@ describe("Product CLI Phase 1 contract", () => {
       },
       organization: { id: ALPHA.id, name: ALPHA.name },
       selected: ALPHA.id,
+      // The harness checkout has no saved project, so the working directory is what gets published.
+      next_action: expect.stringContaining("publish this directory as it is"),
       context: {
         credential: "profile",
         profile: {
@@ -629,12 +634,6 @@ describe("Product CLI Phase 1 contract", () => {
         transport: "generated-sdk",
         headers: expect.objectContaining({ Authorization: `Bearer ${CREDENTIAL.accessToken}` }),
       },
-      {
-        method: "GET",
-        path: "/v1/organizations/00000000000000000000000001/github",
-        transport: "generated-sdk",
-        headers: expect.objectContaining({ Authorization: `Bearer ${CREDENTIAL.accessToken}` }),
-      },
     ]);
   });
 
@@ -680,7 +679,7 @@ describe("Product CLI Phase 1 contract", () => {
       "--project",
       projectId,
       "--zone",
-      "aixyte.com",
+      "installation.example.test",
       "--idempotency-key",
       "cloudflare-auth-a",
       "--json",
@@ -709,14 +708,18 @@ describe("Product CLI Phase 1 contract", () => {
     expect(parseDocument(authorization.stdout)).toMatchObject({
       command: "domain cloudflare authorize",
       status: "authorization_required",
+      next_action: expect.stringContaining("tell the DNS admin this code"),
       authorization: {
-        authorization_url: expect.stringMatching(/^https:\/\/dash\.cloudflare\.com/u),
+        verification_code: "15FC20",
+        authorization_url: expect.stringMatching(
+          /^https:\/\/app\.ohmyho\.st\/v1\/cloudflare\/oauth\/authorize\?request=f1\./u,
+        ),
       },
     });
     expect(parseDocument(status.stdout)).toMatchObject({
       command: "domain cloudflare status",
       status: "authorized",
-      cloudflare_dns: { zone: "aixyte.com", scopes: ["dns.write", "zone.read"] },
+      cloudflare_dns: { zone: "installation.example.test", scopes: ["dns.write", "zone.read"] },
     });
     expect(parseDocument(applied.stdout)).toMatchObject({
       command: "domain cloudflare apply",
@@ -728,7 +731,7 @@ describe("Product CLI Phase 1 contract", () => {
         method: "POST",
         path: `/v1/projects/${projectId}/cloudflare-dns/authorization`,
         headers: expect.objectContaining({ "Idempotency-Key": "cloudflare-auth-a" }),
-        body: { zone: "aixyte.com" },
+        body: { zone: "installation.example.test" },
       }),
       expect.objectContaining({
         method: "GET",
@@ -755,10 +758,13 @@ describe("Product CLI Phase 1 contract", () => {
       version: 1,
       command: "help",
       status: "succeeded",
-      usage: "ohmyhost <command> [options] [--profile-name NAME] --json",
+      usage: "ohmyhost <command> [options] [--profile-name NAME] [--timeout SECONDS] --json",
     });
     const commands = helpDocument["commands"] as Array<{ command: string; usage: string }>;
-    expect(commands).toHaveLength(157);
+    expect(commands).toHaveLength(166);
+    expect(commands.find(({ command }) => command === "job")?.usage).toContain(
+      "publish|version|quote|start|get|cancel|upload|download",
+    );
     expect(commands.some(({ command }) => command.startsWith("preview"))).toBe(false);
     expect(commands.map(({ command }) => command)).toEqual(
       expect.arrayContaining([
@@ -774,6 +780,7 @@ describe("Product CLI Phase 1 contract", () => {
     const preview = await harness.run(["preview", "list", "--json"]);
     expect(preview.exitCode).toBe(2);
     expect(commands.map(({ command }) => command)).toEqual([
+      "job",
       "init",
       "login",
       "logout",
@@ -785,6 +792,8 @@ describe("Product CLI Phase 1 contract", () => {
       "connection discover",
       "connection import",
       "connection disconnect",
+      "connection credential-request-create",
+      "connection credential-request-status",
       "github connect",
       "github status",
       "github disconnect",
@@ -836,6 +845,7 @@ describe("Product CLI Phase 1 contract", () => {
       "project handle check",
       "project handle set",
       "database compute set",
+      "database migrate",
       "database compute get",
       "database write",
       "database query",
@@ -902,6 +912,8 @@ describe("Product CLI Phase 1 contract", () => {
       "secret set",
       "auth",
       "secret delete",
+      "secret form create",
+      "secret form status",
       "mail workspace list",
       "mail workspace create",
       "mail workspace status",
@@ -931,6 +943,9 @@ describe("Product CLI Phase 1 contract", () => {
       "mail domain set",
       "mail domain status",
       "mail domain delete",
+      "dev edge",
+      "dev cron trigger",
+      "dev webhook replay",
     ]);
     expect(commands.every(({ usage }) => usage.includes("--json"))).toBe(true);
     const webhookCreateUsage = commands.find(
@@ -992,6 +1007,40 @@ describe("Product CLI Phase 1 contract", () => {
       cli_version: cliPackage.version,
     });
     expect((await harness.snapshot()).apiCalls).toEqual([]);
+  });
+
+  it("starts the quoted job through the authenticated generated client with the exact spend cap", async () => {
+    const harness = await createHarness({ storedCredential: CREDENTIAL });
+    const code = "01K2F3G4H5J6K7M8N9P0QRSTVX";
+    const result = await harness.run([
+      "job",
+      "start",
+      "--project",
+      code,
+      "--environment",
+      code,
+      "--input",
+      JSON.stringify({ quote_id: code, max_credit_micros: "20" }),
+      "--idempotency-key",
+      "accepted-once",
+      "--json",
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      command: "job",
+      job: { state: "queued", max_credit_micros: "20" },
+    });
+    expect((await harness.snapshot()).apiCalls).toContainEqual(
+      expect.objectContaining({
+        method: "POST",
+        path: "/v1/projects/" + code + "/environments/" + code + "/job-runs",
+        headers: {
+          Authorization: "Bearer " + CREDENTIAL.accessToken,
+          "Idempotency-Key": "accepted-once",
+        },
+        body: { quote_id: code, max_credit_micros: "20" },
+      }),
+    );
   });
 
   it("routes operation get only through the authenticated generated SDK", async () => {

@@ -22,7 +22,12 @@ import {
   storedIdempotencyRecord,
 } from "../operations/idempotency.js";
 import { currentDataEnvironment } from "./authority.js";
-import { DATA_CHANGE_PENDING, ProductDatabaseError, productTransition } from "./product-common.js";
+import {
+  DATA_CHANGE_PENDING,
+  MIGRATION_UNFINISHED,
+  ProductDatabaseError,
+  productTransition,
+} from "./product-common.js";
 import { runOnOrganization } from "./run.js";
 import { claimOutboxEvent, acknowledgeOutboxEvent } from "../operations/outbox.js";
 import { recordOperationInput } from "./provider-contracts.js";
@@ -158,10 +163,11 @@ const jobArgs = (input: z.output<typeof jobInput>) => [
   input.operationId,
 ];
 /**
- * A compute change or entitlement action of the project is unfinished, or a database is suspended by its entitlement. A resize
- * of a suspended database moves PGCF's generation past the one its automatic resume matches, so it is refused until the resume.
+ * A compute change or entitlement action of the project is unfinished, a database migration job is, or a database is suspended
+ * by its entitlement. A resize of a suspended database moves PGCF's generation past the one its automatic resume matches, so it
+ * is refused until the resume.
  */
-const pending = `EXISTS(SELECT 1 FROM project_database_compute_changes WHERE project_id=?1 AND completed_at IS NULL) OR EXISTS(SELECT 1 FROM pgcf_database_compute_changes WHERE project_id=?1 AND completed_at IS NULL) OR EXISTS(SELECT 1 FROM pgcf_database_entitlement_actions WHERE project_id=?1 AND state IN('reserved','dispatched','pending')) OR EXISTS(SELECT 1 FROM pgcf_database_entitlement_policies WHERE project_id=?1 AND suspended_by_entitlement=1)`;
+const pending = `${MIGRATION_UNFINISHED("?1")} OR EXISTS(SELECT 1 FROM project_database_compute_changes WHERE project_id=?1 AND completed_at IS NULL) OR EXISTS(SELECT 1 FROM pgcf_database_compute_changes WHERE project_id=?1 AND completed_at IS NULL) OR EXISTS(SELECT 1 FROM pgcf_database_entitlement_actions WHERE project_id=?1 AND state IN('reserved','dispatched','pending')) OR EXISTS(SELECT 1 FROM pgcf_database_entitlement_policies WHERE project_id=?1 AND suspended_by_entitlement=1)`;
 /** The account the command decided over, with the rows of the reads it was read with. */
 interface ComputeFacts {
   readonly account: AccountView;
@@ -758,20 +764,23 @@ export async function readDueProductCompute(context: CatalogContext, raw: unknow
   }));
 }
 
-/** One fixed family is delivered into its already durable job; it never acknowledges an absent/foreign job. */
+/** One fixed family (compute changes and database migrations) is delivered into its already durable job; it never acknowledges an absent/foreign job. */
 export async function acknowledgeProductComputeOutbox(context: CatalogContext, raw: unknown) {
   const input = z.strictObject({ now: instant, attemptId: ulid }).parse(raw);
   const event = await claimOutboxEvent(context, {
     ...input,
     shardId: 0,
     leaseMilliseconds: 60000,
-    supportedEventTypes: ["ProjectDatabaseComputeChangeRequestedV1"],
+    supportedEventTypes: [
+      "ProjectDatabaseComputeChangeRequestedV1",
+      "ProjectDatabaseMigrationRequestedV1",
+    ],
   });
   if (!event) return false;
   const db = (await context.router.routeOrganization(event.organizationId)).db;
   const row = await db
     .prepare(
-      "SELECT 1 FROM project_database_compute_changes WHERE organization_id=?1 AND project_id=?2 AND operation_id=?3 UNION ALL SELECT 1 FROM pgcf_database_compute_changes WHERE organization_id=?1 AND project_id=?2 AND operation_id=?3",
+      "SELECT 1 FROM project_database_compute_changes WHERE organization_id=?1 AND project_id=?2 AND operation_id=?3 UNION ALL SELECT 1 FROM pgcf_database_compute_changes WHERE organization_id=?1 AND project_id=?2 AND operation_id=?3 UNION ALL SELECT 1 FROM pgcf_database_migrations WHERE organization_id=?1 AND project_id=?2 AND operation_id=?3",
     )
     .bind(event.organizationId, event.projectId, event.operationId)
     .all();

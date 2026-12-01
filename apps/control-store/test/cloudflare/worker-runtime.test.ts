@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { builtinModules, createRequire } from "node:module";
@@ -190,8 +191,8 @@ it("runs the shipped CF Worker through its real Core capabilities, OAuth, import
     await db
       .prepare(
         `INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,
-      configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at)
-      VALUES(?1,?2,'app.example.test',NULL,'awaiting_deployment','user:user_consent',unhex(?3),unhex(?4),?5,?5,NULL)`,
+      configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at)
+      VALUES(?1,?2,'app.example.test',NULL,'awaiting_deployment','user:user_consent',unhex(?3),unhex(?4),?5,?5,NULL,?5)`,
       )
       .bind(
         p.organizationId,
@@ -213,12 +214,15 @@ it("runs the shipped CF Worker through its real Core capabilities, OAuth, import
       status: "pending",
       zone: "example.test",
     });
-    const state = new URL(String(auth?.["authorizationUrl"])).searchParams.get("state");
+    const request = new URL(String(auth?.["authorizationUrl"])).searchParams.get("request") ?? "";
+    const confirmation = `${"a".repeat(43)}.${createHash("sha256").update(request).digest("hex")}`;
+    const providerUrl = await call("startAuthorization", { request, confirmation });
+    const state = new URL(String(providerUrl)).searchParams.get("state");
     expect(
       await call("completeAuthorization", {
         code: "fixture-authorization-code",
         state,
-        principalId: actor.actorId,
+        confirmation,
       }),
     ).toEqual({ status: "authorized" });
     expect(await call("getStatus", actor)).toMatchObject({

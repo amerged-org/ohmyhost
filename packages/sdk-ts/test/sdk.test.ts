@@ -6,6 +6,7 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
   createClient,
+  executeContainerJob,
   createDeployment,
   createProject,
   deleteProject,
@@ -114,6 +115,46 @@ describe("generated SDK contract", () => {
       project_id: string;
       source_deployment_id: string;
     }>();
+  });
+
+  it("sends an authorized finite-job request through the public adapter and refuses a caller-supplied actor before transport", async () => {
+    const id = "01K2F3G4H5J6K7M8N9P0QRSTVW";
+    const request = {
+      project_id: id,
+      environment_id: id,
+      version_id: id,
+      input_refs: [id],
+      max_runtime_seconds: 4,
+    };
+    const transport = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const req = new Request(input, init);
+      expect(req.url).toBe(
+        "https://example.test/v1/projects/" + id + "/environments/" + id + "/job-quotes",
+      );
+      expect(req.method).toBe("POST");
+      expect(req.headers.get("authorization")).toBe("Bearer project-member");
+      expect(await req.json()).toEqual({
+        version_id: id,
+        input_refs: [id],
+        max_runtime_seconds: 4,
+      });
+      return Response.json({ quote_id: id, version_id: id, max_credit_micros: "30" });
+    });
+    const client = createClient({
+      baseUrl: "https://example.test",
+      auth: "project-member",
+      fetch: transport,
+    });
+    expect(() =>
+      executeContainerJob(client, "quoteContainerJobRun", { ...request, actor: "foreign" }),
+    ).toThrow("Invalid container job arguments");
+    expect(() => executeContainerJob(client, "quoteContainerJobRun", { project_id: id })).toThrow(
+      "Invalid container job arguments",
+    );
+    await expect(
+      executeContainerJob(client, "quoteContainerJobRun", request),
+    ).resolves.toMatchObject({ quote_id: id, max_credit_micros: "30" });
+    expect(transport).toHaveBeenCalledOnce();
   });
 
   it("uses the configured base URL and bearer token", async () => {

@@ -1,3 +1,4 @@
+import { isRuntimeLogExcerpt } from "@ohmyhost/contracts/wfp-dispatch";
 import { z } from "zod";
 import type { D1Database, D1PreparedStatement } from "../../d1-types.js";
 import { guard } from "../../guards.js";
@@ -13,6 +14,8 @@ const CATALOG = {
   HEALTH_CHECK_FAILED: "CUSTOMER_HEALTH_CHECK_FAILED",
   RUNTIME_EXCEPTION: "CUSTOMER_RUNTIME_FAILED",
   RUNTIME_FAILED: "CUSTOMER_RUNTIME_FAILED",
+  CPU_LIMIT_EXCEEDED: "CUSTOMER_CPU_LIMIT_EXCEEDED",
+  RUNTIME_RESOURCE_LIMIT_EXCEEDED: "CUSTOMER_RUNTIME_RESOURCE_LIMIT_EXCEEDED",
 } as const;
 const MIGRATIONS = {
   catalog_changed: "MIGRATION_CHANGED_EXISTING_SCHEMA",
@@ -58,11 +61,13 @@ export const diagnosticInput = z
       ctx.addIssue({ code: "custom", message: "Diagnostic excerpt fields are incomplete" });
     if (
       input.excerpt !== null &&
-      ((input.code !== "BUILD_FAILED" && input.code !== "HEALTH_CHECK_FAILED") ||
-        input.excerpt.length === 0 ||
-        input.excerpt.length > 16384 ||
-        input.excerpt !== input.excerpt.trimEnd() ||
-        /(?![\t\n])\p{Cc}|\p{Cs}/u.test(input.excerpt))
+      (input.code === "RUNTIME_FAILED" || input.code === "RUNTIME_EXCEPTION"
+        ? input.source !== "runtime" || !isRuntimeLogExcerpt(input.excerpt)
+        : (input.code !== "BUILD_FAILED" && input.code !== "HEALTH_CHECK_FAILED") ||
+          input.excerpt.length === 0 ||
+          input.excerpt.length > 16384 ||
+          input.excerpt !== input.excerpt.trimEnd() ||
+          /(?![\t\n])\p{Cc}|\p{Cs}/u.test(input.excerpt))
     )
       ctx.addIssue({ code: "custom", message: "Diagnostic excerpt is invalid" });
   });

@@ -4,7 +4,6 @@ import type {
   Project,
   ProjectStatus,
   ProjectCreditBudget,
-  PoweredByFlag,
   UserApiKeyCreation,
   UserApiKeyPage,
 } from "@ohmyhost/sdk-ts";
@@ -36,6 +35,7 @@ export const PORTAL_PATHS = [
   "/login",
   "/login.md",
   "/login/start",
+  "/portal/measurement",
   "/login/callback",
   "/billing",
   "/billing.md",
@@ -46,7 +46,6 @@ export const PORTAL_PATHS = [
   "/logout",
   "/workspace",
   "/budget",
-  "/flag",
   "/dev-access",
   "/billing/stripe",
   "/billing/recharge",
@@ -56,6 +55,11 @@ export const PORTAL_PATHS = [
 ];
 const referralIcons =
   '<svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></svg><svg class="check-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const OPENAI_CONVERSION_SCRIPT =
+  '!function(w,d,s,u){if(w.oaiq)return;var q=function(){q.q.push(arguments)};q.q=[];w.oaiq=q;var j=d.createElement(s);j.async=1;j.src=u;var f=d.getElementsByTagName(s)[0];f.parentNode.insertBefore(j,f);}(window,document,"script","https://bzrcdn.openai.com/sdk/oaiq.min.js");oaiq("init",{pixelId:"SfPX2M62tCoHqKxz13wywr",debug:true});';
+const OPENAI_CONVERSION_SCRIPT_HASH = "sha256-z3+BVo2iAe+k273oXkvQeFyHWHbf55RKmFpZj+aOxQc=";
+const OPENAI_CONVERSION_CSP = `'${OPENAI_CONVERSION_SCRIPT_HASH}' https://bzrcdn.openai.com; connect-src https://bzr.openai.com`;
+const OPENAI_CONVERSION_TAG = `<script>${OPENAI_CONVERSION_SCRIPT}</script>`;
 type HostingRegionHint = "eu" | "us" | null;
 function browserRegionHint(request: Request): HostingRegionHint {
   // Only a browser navigation supplies this advisory context. API/device-flow requests may
@@ -80,7 +84,7 @@ export function portalPrompt(
   account: PromptAccount | null = null,
 ): string {
   return (
-    "Read https://ohmyho.st/llms.txt and https://ohmyho.st/skills/ohmyhost-get-started/SKILL.md. Connect this agent to ohmyho.st and help build and deploy my application using only the capabilities it needs. Keep the project's saved source choice unless I request a source change. For an unbound workspace without GitHub, offer direct deployment with ohmyho.st versioning or GitHub setup once. In a new chat without a workspace, start with ohmyho.st versioning. " +
+    "Read https://ohmyho.st/llms.txt and https://ohmyho.st/skills/ohmyhost-get-started/SKILL.md. Connect this agent to ohmyho.st and help build and deploy my application using only the capabilities it needs. Keep the project's saved source choice unless I request a source change; an unbound checkout is published as it is, and GitHub is the later step. A shell agent signs in with ohmyhost login --json (one link, one code, also in a container), a chat with the remote tools with identity_get, and CI with OHMYHOST_TOKEN. In a new chat without a workspace, start with ohmyho.st versioning. " +
     (source ? `I came from https://ohmyho.st/?r=${encodeURIComponent(source)}. ` : "") +
     (development ? "Use the development platform. " : "") +
     (account === null
@@ -108,7 +112,7 @@ export interface PromptAccount {
 function accountContext(account: PromptAccount, development: boolean): string {
   const cli = `${development ? "OHMYHOST_ENVIRONMENT=development " : ""}ohmyhost`;
   if (account.organizationId === null)
-    return `Use my ohmyho.st account user ${account.userId}; it has no organization yet. These IDs are context, not credentials. With remote MCP, confirm this account with identity_get and use workspace_setup to finish workspace setup, then call identity_get again before project work. With the CLI or local MCP, confirm with ${cli} whoami --json that this is the user before creating anything.`;
+    return `Use my ohmyho.st account user ${account.userId}; it has no organization yet. These IDs are context, not credentials. ohmyho.st creates My workspace right after my first verified sign-in. With remote MCP, confirm this account with identity_get. If the workspace is still missing, use workspace_setup and then call identity_get again before project work. With the CLI or local MCP, confirm with ${cli} whoami --json that this is the user before creating anything.`;
   // Earlier clients ignore profile_name, so the prompt names the release that honours it.
   return `Use my ohmyho.st account user ${account.userId} in organization ${JSON.stringify(account.organizationName ?? account.organizationId)} (${account.organizationId}). These IDs are context, not credentials. With remote MCP, confirm this account with identity_get and check current workspace membership and role for the requested action. With the CLI or local MCP, reuse my saved login. Choosing the login needs ohmyhost ${PORTAL_CLIENT_RELEASE} or newer; if ${cli} --version is older or the local MCP server has no profile_list tool, update both first. Then run ${cli} profile list --json and act only as the saved login with this user and organization (pass its name with --profile-name, or profile_name over local MCP); if none exists, run ${cli} login --organization ${account.organizationId} --user ${account.userId} --json. Confirm with whoami before any change.`;
 }
@@ -133,7 +137,6 @@ export interface PortalPage {
     project: Project;
     status: ProjectStatus;
     budget: ProjectCreditBudget | null;
-    flag: PoweredByFlag | null;
   }>;
   nextCursor?: string | null;
   request: Request;
@@ -146,14 +149,19 @@ export interface PortalPage {
   source?: string;
   view?: PortalView;
   login?: boolean;
+  /** `/login?intent=signup`: Create account comes first. Only the order of the two actions changes. */
+  signup?: boolean;
   resumeId?: string;
   billingEnabled?: boolean;
   recharge?: import("@ohmyhost/sdk-ts").BillingRecharge | null;
   userKeys?: UserApiKeyPage;
   createdKey?: UserApiKeyCreation;
   tokenDraft?: { name: string; requestKey: string };
+  /** The token list could not be read; the page says so instead of "No API tokens". */
+  listUnavailable?: boolean;
   signedIn?: boolean;
   organization?: string;
+  measurement?: "once" | "return";
 }
 /** The HSTS value every human-facing response of the control API carries, the same as its JSON answers. */
 export const STRICT_TRANSPORT_SECURITY = "max-age=63072000; includeSubDomains; preload";
@@ -166,6 +174,7 @@ export function renderPortalPage(options: PortalPage): Response {
     source = "",
     view = "connect",
     login = false,
+    signup = false,
     signedIn = false,
   } = options;
   const development = origin !== "https://app.ohmyho.st";
@@ -197,7 +206,6 @@ export function renderPortalPage(options: PortalPage): Response {
   if (login)
     for (const [key, value] of Object.entries(signupUtm(new URL(request.url).searchParams)))
       query.set(key, value);
-  const suffix = query.size ? "?" + query : "";
   const connectQuery = source ? "?r=" + encodeURIComponent(source) : "";
   const markdownPath = view === "connect" ? (login ? "/login.md" : "/index.md") : `/${view}.md`;
   const headers = new Headers({
@@ -216,14 +224,14 @@ export function renderPortalPage(options: PortalPage): Response {
     : "https://divine-climb-22.authkit.app";
   headers.set(
     "content-security-policy",
-    `default-src 'none'; style-src 'unsafe-inline'; font-src https://ohmyho.st; img-src https://ohmyho.st; script-src '${PORTAL_SCRIPT_HASH}'; form-action 'self' https://api.workos.com ${authkitOrigin}${view === "billing" ? " https://billing.stripe.com" : ""}; base-uri 'none'; frame-ancestors 'none'`,
+    `default-src 'none'; style-src 'unsafe-inline'; font-src https://ohmyho.st; img-src https://ohmyho.st; script-src '${PORTAL_SCRIPT_HASH}'${development ? "" : ` ${OPENAI_CONVERSION_CSP}`}; form-action 'self' https://api.workos.com ${authkitOrigin}${view === "billing" ? " https://billing.stripe.com" : ""}; base-uri 'none'; frame-ancestors 'none'`,
   );
   let content: string;
   // A notice reports the outcome of something the customer did elsewhere, so it carries no
   // onboarding card and no sign-in form: its title and message are the whole page.
   if (options.notice) content = "";
   else if (login)
-    content = `<form action="/login/start${escape(suffix)}" method="post"><button class="portal-button" type="submit">Continue <span aria-hidden="true">→</span></button></form><p class="portal-legal">By signing up, you agree to our <a href="https://ohmyho.st/terms">Terms of Service</a> and <a href="https://ohmyho.st/dpa">Data Processing Agreement</a> and acknowledge our <a href="https://ohmyho.st/privacy">Privacy Notice</a>.</p>`;
+    content = `${loginActions(query, signup)}<p class="portal-legal">By signing up, you agree to our <a href="https://ohmyho.st/terms">Terms of Service</a> and <a href="https://ohmyho.st/dpa">Data Processing Agreement</a> and acknowledge our <a href="https://ohmyho.st/privacy">Privacy Notice</a>.</p>`;
   else
     content = `<div class="portal-prompt"><textarea id="agent-prompt" aria-label="Agent prompt" readonly spellcheck="false">${escape(prompt)}</textarea>${copyButton("agent-prompt", "Copy prompt")}</div><div class="portal-options"><details class="portal-option"><summary>MCP</summary><p>${MCP_INSTALL_FIRST}</p><textarea id="mcp-config" aria-label="MCP configuration" readonly spellcheck="false">${escape(mcp)}</textarea>${copyButton("mcp-config", "Copy configuration", true)}</details><details class="portal-option"><summary>CLI</summary><p>Prefer the terminal? Install and sign in.</p><textarea id="cli-command" aria-label="CLI command" readonly spellcheck="false">${escape(cli)}</textarea>${copyButton("cli-command", "Copy command", true)}</details></div><p class="portal-hint">Questions, changes, usage? Ask your agent.<br>Everything is available through the CLI and MCP.</p>`;
   if (
@@ -262,9 +270,28 @@ export function renderPortalPage(options: PortalPage): Response {
   return new Response(
     request.method === "HEAD"
       ? null
-      : `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="https://ohmyho.st/favicon.svg" type="image/svg+xml"><link rel="alternate icon" href="https://ohmyho.st/favicon.ico"><link rel="apple-touch-icon" href="https://ohmyho.st/apple-touch-icon.png"><title>${escape(title)} — ohmyho.st</title><link rel="alternate" type="text/markdown" href="${markdownPath}"><style>${PORTAL_CSS}</style><style>${WEBSITE_HEADER_CSS}</style></head><body data-return-path="${escape((options.status ?? 200) >= 400 ? "/login" : (view === "connect" ? "/" : `/${view}`) + connectQuery)}"><nav class="portal-nav">${renderWebsiteLogo("https://ohmyho.st/")}<div class="portal-links"><a href="https://docs.ohmyho.st/">Docs</a><a href="${login ? "https://ohmyho.st/" : (signedIn ? "/" : "/login") + connectQuery}">${login ? "Back home" : signedIn ? "Connect" : "Log in"}</a></div></nav><main class="portal-layout"><div class="portal-art"><h1>Your apps.<br><span>Your agent.</span></h1><p>One place to host everything you build.</p><div class="art">${PORTAL_SVG}</div><div class="portal-proof"><i></i> Hosting for agents.</div></div><section class="portal-panel${login ? " login" : ""}" style="padding-top:${login ? "48" : "34"}px"><div class="portal-eyebrow">${development ? "Development · " : ""}${login ? "Welcome to ohmyho.st" : "Your workspace"}</div>${signedIn ? '<div class="portal-live">Signed in</div>' : ""}<h2>${escape(title)}</h2><p class="portal-description">${escape(message)}</p>${content}${!login ? `<div class="portal-actions"><a href="/${connectQuery}">Connect</a><a href="/billing${connectQuery}">Billing</a></div>` : ""}</section></main><footer class="portal-footer"><span>ohmyho.st · Hosting for agents.</span><div><a href="https://ohmyho.st/privacy">Privacy</a><a href="https://ohmyho.st/terms">Terms</a><a href="https://ohmyho.st/contact">Contact</a></div></footer><script>${PORTAL_SCRIPT}</script></body></html>`,
+      : `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="https://ohmyho.st/favicon.svg" type="image/svg+xml"><link rel="alternate icon" href="https://ohmyho.st/favicon.ico"><link rel="apple-touch-icon" href="https://ohmyho.st/apple-touch-icon.png"><title>${escape(title)} — ohmyho.st</title><link rel="alternate" type="text/markdown" href="${markdownPath}"><style>${PORTAL_CSS}</style><style>${WEBSITE_HEADER_CSS}</style>${development ? "" : OPENAI_CONVERSION_TAG}</head><body data-return-path="${escape((options.status ?? 200) >= 400 ? "/login" : (view === "connect" ? "/" : `/${view}`) + connectQuery)}"><nav class="portal-nav">${renderWebsiteLogo("https://ohmyho.st/")}<div class="portal-links"><a href="https://docs.ohmyho.st/">Docs</a><a href="${login ? "https://ohmyho.st/" : (signedIn ? "/" : "/login") + connectQuery}">${login ? "Back home" : signedIn ? "Connect" : "Log in"}</a></div></nav><main class="portal-layout"><div class="portal-art"><h1>Your apps.<br><span>Your agent.</span></h1><p>One place to host everything you build.</p><div class="art">${PORTAL_SVG}</div><div class="portal-proof"><i></i> Hosting for agents.</div></div><section class="portal-panel${login ? " login" : ""}" style="padding-top:${login ? "48" : "34"}px"><div class="portal-eyebrow">${development ? "Development · " : ""}${login ? "Welcome to ohmyho.st" : "Your workspace"}</div>${signedIn ? '<div class="portal-live">Signed in</div>' : ""}<h2>${escape(title)}</h2><p class="portal-description">${escape(message)}</p>${content}${!login ? `<div class="portal-actions"><a href="/${connectQuery}">Connect</a><a href="/billing${connectQuery}">Billing</a></div>` : ""}</section></main><footer class="portal-footer"><span>ohmyho.st · Hosting for agents.</span><div><a href="https://ohmyho.st/privacy">Privacy</a><a href="https://ohmyho.st/terms">Terms</a><a href="https://ohmyho.st/contact">Contact</a></div></footer><script>${PORTAL_SCRIPT}</script></body></html>`,
     { status: options.status ?? 200, headers },
   );
+}
+/**
+ * Sign in and Create account are two same-origin posts to the same start route. Only Create account
+ * names `intent=signup`, which the route turns into the provider's `screen_hint`; the intent of the
+ * page only decides which action comes first.
+ */
+function loginActions(query: URLSearchParams, signup: boolean): string {
+  const create = new URLSearchParams(query);
+  create.set("intent", "signup");
+  const forms = [
+    ["Sign in", query],
+    ["Create account", create],
+  ] as const;
+  return (signup ? [...forms].reverse() : forms)
+    .map(
+      ([label, search], index) =>
+        `<form action="/login/start${escape(search.size ? "?" + search : "")}" method="post"><button class="portal-button${index ? " secondary" : ""}" type="submit">${label} <span aria-hidden="true">→</span></button></form>`,
+    )
+    .join("");
 }
 function escape(value: string): string {
   return value
@@ -307,6 +334,7 @@ function renderAccountPortal(options: PortalPage, profile: AccountProfile): Resp
     response.headers.set("vary", "Accept");
     return response;
   }
+  const development = options.origin !== "https://app.ohmyho.st";
   const view = options.view ?? "connect",
     csrf = options.csrf ?? "",
     selected = profile.organizations.find((x) => x.id === options.organizationId),
@@ -348,11 +376,12 @@ function renderAccountPortal(options: PortalPage, profile: AccountProfile): Resp
       content += `<section class="account-card token-created"><h2>${created.value ? "Save your token" : "Token already created"}</h2><p class="account-note">${created.value ? "This is the only time the full token is shown. Save it in your automation tool or a private environment file." : "The full value cannot be shown again. Use the copy you saved when creating this token."}</p>${created.value ? `<textarea id="created-token" readonly spellcheck="false" aria-label="New API token">${escape(created.value)}</textarea>${copyButton("created-token", "Copy to clipboard")}` : ""}<p class="account-note">${escape(created.key.name)} · ${created.key.expires_at ? "Expires " + escape(created.key.expires_at) : "Never expires"}</p><a class="account-button" href="/tokens">Done</a></section>`;
       markdown += `Token: ${created.key.name}\n${created.key.expires_at ? "Expires: " + created.key.expires_at : "Never expires"}\n[Manage tokens](/tokens)\n`;
     } else if (selected) {
-      content += `<section class="account-card"><form action="/tokens" method="post" class="token-form">${hidden}<input type="hidden" name="organization" value="${escape(selected.id)}"><input type="hidden" name="request_key" value="${escape(options.tokenDraft?.requestKey ?? crypto.randomUUID())}"><label for="token-name">Token name</label><div><input id="token-name" name="name" value="${escape(options.tokenDraft?.name ?? "")}" maxlength="64" required placeholder="My automation" autocomplete="off"><button class="account-button" type="submit">Create token</button></div></form></section><div class="token-list">${keys.length ? keys.map((key) => `<article class="account-card token-row"><div><h2>${escape(key.name)}</h2><code>${escape(key.obfuscated_value)}</code><p class="account-note">${key.expires_at ? "Expires " + escape(new Date(key.expires_at).toLocaleDateString("en-US", { timeZone: "UTC" })) : "Never expires"}${key.last_used_at ? " · Last used " + escape(new Date(key.last_used_at).toLocaleDateString("en-US", { timeZone: "UTC" })) : " · Not used yet"}</p></div><form method="post" action="/tokens/revoke">${hidden}<input type="hidden" name="organization" value="${escape(selected.id)}"><input type="hidden" name="key_id" value="${escape(key.id)}"><button class="account-button" type="submit">Revoke</button></form></article>`).join("") : '<p class="account-note">No API tokens in this workspace.</p>'}</div>${options.userKeys?.next_cursor ? `<a class="account-button" href="/tokens?cursor=${encodeURIComponent(options.userKeys.next_cursor)}">More tokens →</a>` : ""}`;
+      content += `<section class="account-card"><form action="/tokens" method="post" class="token-form">${hidden}<input type="hidden" name="organization" value="${escape(selected.id)}"><input type="hidden" name="request_key" value="${escape(options.tokenDraft?.requestKey ?? crypto.randomUUID())}"><label for="token-name">Token name</label><div><input id="token-name" name="name" value="${escape(options.tokenDraft?.name ?? "")}" maxlength="64" required placeholder="My automation" autocomplete="off"><button class="account-button" type="submit">Create token</button></div></form>${options.tokenDraft ? '<a class="account-button" href="/tokens">Start a new token</a>' : ""}</section><div class="token-list">${options.listUnavailable ? '<p class="account-note" role="alert">The token list could not be loaded. Reload this page to check your tokens.</p>' : keys.length ? keys.map((key) => `<article class="account-card token-row"><div><h2>${escape(key.name)}</h2><code>${escape(key.obfuscated_value)}</code><p class="account-note">${key.expires_at ? "Expires " + escape(new Date(key.expires_at).toLocaleDateString("en-US", { timeZone: "UTC" })) : "Never expires"}${key.last_used_at ? " · Last used " + escape(new Date(key.last_used_at).toLocaleDateString("en-US", { timeZone: "UTC" })) : " · Not used yet"}</p></div><form method="post" action="/tokens/revoke">${hidden}<input type="hidden" name="organization" value="${escape(selected.id)}"><input type="hidden" name="key_id" value="${escape(key.id)}">${options.tokenDraft ? `<input type="hidden" name="name" value="${escape(options.tokenDraft.name)}"><input type="hidden" name="request_key" value="${escape(options.tokenDraft.requestKey)}">` : ""}<button class="account-button" type="submit">Revoke</button></form></article>`).join("") : '<p class="account-note">No API tokens in this workspace.</p>'}</div>${options.userKeys?.next_cursor ? `<a class="account-button" href="/tokens?cursor=${encodeURIComponent(options.userKeys.next_cursor)}">More tokens →</a>` : ""}`;
     } else
       content += `<p class="account-note">Create or select a workspace with your agent to manage API tokens.</p>`;
     markdown +=
       "New API tokens remain valid until revoked. Full values are displayed only on creation.\n\n" +
+      (options.listUnavailable ? "The token list could not be loaded.\n" : "") +
       keys
         .map(
           (key) =>
@@ -402,7 +431,6 @@ Top-ups do not expire.
       content = `<div class="account-card"><p>${options.accountDenied ? "Billing is available to the workspace owner." : "Your workspace has not been set up yet."}</p></div>`;
   } else {
     const projects = options.projects ?? [];
-    const development = options.origin !== "https://app.ohmyho.st";
     // Every prompt copied here names the signed-in user and the selected organization, so the
     // agent acts as exactly this account even when the computer holds logins of several.
     const account: PromptAccount = {
@@ -427,7 +455,7 @@ Top-ups do not expire.
       markdown += `${setupPrompt}\n`;
     } else {
       content = `<div class="project-grid">${projects
-        .map(({ project, status, budget, flag }) => {
+        .map(({ project, status, budget }) => {
           const prompt = promptOf(project);
           const live =
             status.lifecycle === "active" && status.prod_url && safePortalUrl(status.prod_url);
@@ -443,17 +471,11 @@ Top-ups do not expire.
           const budgetForm = budget
             ? `<div class="project-usage"><div><span>This month</span><strong>${displayCredits(budget.used_micros)} <small>credits</small></strong></div></div><form class="budget-form" action="/budget" method="post">${hidden}<input type="hidden" name="project" value="${project.id}"><input type="hidden" name="cursor" value="${escape(cursor)}"><input type="hidden" name="request_key" value="${crypto.randomUUID()}"><label for="limit-${project.id}">Monthly limit · credits</label><div class="budget-controls"><input id="limit-${project.id}" name="limit" inputmode="decimal" placeholder="No limit" value="${budget.amount_micros === null ? "" : displayCredits(budget.amount_micros).replaceAll(",", "")}" aria-describedby="budget-note-${project.id}"><select name="mode" aria-label="At limit"><option value="stop" ${budget.mode === "stop" ? "selected" : ""}>Stop at limit</option><option value="continue" ${budget.mode === "continue" ? "selected" : ""}>Keep running</option></select><button class="account-button" type="submit">Save</button></div></form><p class="account-note" id="budget-note-${project.id}">Monthly limits use UTC calendar months. Existing work and delayed measurements may settle after a limit is reached. Leave the limit empty to remove it.</p>`
             : '<p class="account-note">Usage and monthly limits are available to the workspace owner.</p>';
-          const flagForm = flag
-            ? `<form id="flag-${project.id}" action="/flag" method="post">${hidden}<input type="hidden" name="project" value="${project.id}"><input type="hidden" name="cursor" value="${escape(cursor)}"><input type="hidden" name="request_key" value="${crypto.randomUUID()}"><input type="hidden" name="enabled" value="${flag.enabled ? "false" : "true"}"><button type="submit" title="Your own domain uses no domain credits and also works on Free. Each Paid period bought through Stripe adds 250 credits per workspace.">${flag.enabled ? "Hide" : "Show"} ohmyho.st flag</button></form>`
-            : "";
-          const flagNote = flag
-            ? `<p class="account-note">The ohmyho.st flag is a small “Powered by ohmyho.st” link on the right edge of your production site${flag.enabled ? ", shown now" : ""}. While it shows, this project's own domain uses no domain credits and also works on Free, and each Paid period you buy through Stripe adds 250 credits to the workspace, however many projects show the flag.</p>`
-            : "";
-          const usageDialog = `<dialog class="usage-dialog" id="usage-${project.id}" aria-labelledby="usage-title-${project.id}"><div class="usage-dialog-heading"><div><p class="account-eyebrow">${escape(project.name)}</p><h2 id="usage-title-${project.id}">Usage &amp; limits</h2></div><button class="project-icon-button dialog-close" type="button" data-dialog-close aria-label="Close usage and limits"><span aria-hidden="true">×</span></button></div>${budgetForm}${flagNote}<p class="account-note">Credits are shared across your workspace. <a href="/billing">Billing ↗</a></p></dialog>`;
+          const usageDialog = `<dialog class="usage-dialog" id="usage-${project.id}" aria-labelledby="usage-title-${project.id}"><div class="usage-dialog-heading"><div><p class="account-eyebrow">${escape(project.name)}</p><h2 id="usage-title-${project.id}">Usage &amp; limits</h2></div><button class="project-icon-button dialog-close" type="button" data-dialog-close aria-label="Close usage and limits"><span aria-hidden="true">×</span></button></div>${budgetForm}<p class="account-note">Credits are shared across your workspace. <a href="/billing">Billing ↗</a></p></dialog>`;
           const appLink = live
             ? `<a class="project-icon-button project-live-link" href="${escape(live)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${escape(project.name)} in production" title="Open live app"><span aria-hidden="true">↗</span></a>`
             : '<button class="project-icon-button project-live-link" type="button" disabled aria-label="Production app is not available" title="Production app is not available"><span aria-hidden="true">↗</span></button>';
-          return `<article class="account-card project-card"><div class="project-card-top"><button class="project-icon-button project-usage-button" type="button" data-dialog-target="usage-${project.id}" aria-haspopup="dialog" aria-controls="usage-${project.id}" aria-label="Usage and monthly limit for ${escape(project.name)}" title="Usage and monthly limit"><span aria-hidden="true">$</span></button><div class="project-deployment"><span class="account-badge${live ? " is-live" : ""}">${state}</span>${appLink}</div></div><h2>${escape(project.name)}</h2><p class="project-handle">${escape(project.handle)}</p><div class="project-links">${status.dev_url ? `<form action="/dev-access" method="post">${hidden}<input type="hidden" name="project" value="${project.id}"><button type="submit">Open dev ↗</button></form>` : ""}${flagForm}</div>${usageDialog}<details class="project-prompt"><summary>Want to know anything? Ask your agent. <span>+</span></summary><textarea id="project-${project.id}" readonly aria-label="Project prompt" spellcheck="false">${escape(prompt)}</textarea>${copyButton("project-" + project.id, "Copy project prompt", true)}</details></article>`;
+          return `<article class="account-card project-card"><div class="project-card-top"><button class="project-icon-button project-usage-button" type="button" data-dialog-target="usage-${project.id}" aria-haspopup="dialog" aria-controls="usage-${project.id}" aria-label="Usage and monthly limit for ${escape(project.name)}" title="Usage and monthly limit"><span aria-hidden="true">$</span></button><div class="project-deployment"><span class="account-badge${live ? " is-live" : ""}">${state}</span>${appLink}</div></div><h2>${escape(project.name)}</h2><p class="project-handle">${escape(project.handle)}</p><div class="project-links">${status.dev_url ? `<form action="/dev-access" method="post">${hidden}<input type="hidden" name="project" value="${project.id}"><button type="submit">Open dev ↗</button></form>` : ""}</div>${usageDialog}<details class="project-prompt"><summary>Want to know anything? Ask your agent. <span>+</span></summary><textarea id="project-${project.id}" readonly aria-label="Project prompt" spellcheck="false">${escape(prompt)}</textarea>${copyButton("project-" + project.id, "Copy project prompt", true)}</details></article>`;
         })
         .join(
           "",
@@ -489,7 +511,7 @@ Prompt: ${promptOf(project)}
     "x-content-type-options": "nosniff",
     "x-robots-tag": "noindex, nofollow",
     link: `<${view === "connect" ? "/index" : `/${view}`}.md>; rel="alternate"; type="text/markdown"`,
-    "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; font-src https://ohmyho.st; img-src https://ohmyho.st; script-src '${PORTAL_SCRIPT_HASH}'; form-action 'self' https://billing.stripe.com https://checkout.stripe.com ${devOrigins}; base-uri 'none'; frame-ancestors 'none'`,
+    "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; font-src https://ohmyho.st; img-src https://ohmyho.st; script-src '${PORTAL_SCRIPT_HASH}'${development ? "" : ` ${OPENAI_CONVERSION_CSP}${options.measurement ? " 'self'; frame-src https://ohmyho.st/analytics/conversion-receipt" : ""}`}; form-action 'self' https://billing.stripe.com https://checkout.stripe.com ${devOrigins}; base-uri 'none'; frame-ancestors 'none'`,
   });
   const md =
     options.request.headers.get("accept")?.includes("text/markdown") ||
@@ -501,7 +523,7 @@ Prompt: ${promptOf(project)}
       ? null
       : md
         ? markdown
-        : `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="https://ohmyho.st/favicon.svg" type="image/svg+xml"><link rel="alternate icon" href="https://ohmyho.st/favicon.ico"><link rel="apple-touch-icon" href="https://ohmyho.st/apple-touch-icon.png"><title>${title} — ohmyho.st</title><style>${PORTAL_CSS}</style><style>${WEBSITE_HEADER_CSS}</style></head><body class="account-body">${nav}<main class="account-main">${workspace}<div class="account-page-heading"><h1>${title}</h1>${view === "connect" ? '<a href="https://docs.ohmyho.st/">Docs ↗</a>' : ""}</div>${content}<p class="agent-footer">Need anything else? Ask your agent. <a href="https://docs.ohmyho.st/agents/mcp">MCP</a> · <a href="https://docs.ohmyho.st/cli">CLI</a></p></main><footer class="portal-footer"><span>ohmyho.st</span><div><a href="https://ohmyho.st/privacy">Privacy</a><a href="https://ohmyho.st/contact">Contact</a></div></footer><script>${PORTAL_SCRIPT}</script></body></html>`,
+        : `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="https://ohmyho.st/favicon.svg" type="image/svg+xml"><link rel="alternate icon" href="https://ohmyho.st/favicon.ico"><link rel="apple-touch-icon" href="https://ohmyho.st/apple-touch-icon.png"><title>${title} — ohmyho.st</title><style>${PORTAL_CSS}</style><style>${WEBSITE_HEADER_CSS}</style>${development ? "" : OPENAI_CONVERSION_TAG}</head><body class="account-body"${!development && options.measurement ? ` data-portal-measurement="${options.measurement}"` : ""}>${nav}<main class="account-main">${workspace}<div class="account-page-heading"><h1>${title}</h1>${view === "connect" ? '<a href="https://docs.ohmyho.st/">Docs ↗</a>' : ""}</div>${content}<p class="agent-footer">Need anything else? Ask your agent. <a href="https://docs.ohmyho.st/agents/mcp">MCP</a> · <a href="https://docs.ohmyho.st/cli">CLI</a></p></main><footer class="portal-footer"><span>ohmyho.st</span><div><a href="https://ohmyho.st/privacy">Privacy</a><a href="https://ohmyho.st/contact">Contact</a></div></footer><script>${PORTAL_SCRIPT}</script></body></html>`,
     { status: options.status ?? 200, headers },
   );
 }

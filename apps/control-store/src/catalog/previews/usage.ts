@@ -246,7 +246,7 @@ export async function reservePreviewUsage(context: CatalogContext, raw: unknown)
             ? [
                 db
                   .prepare(
-                    "UPDATE project_previews SET state='starting',runtime_generation=?2,row_version=row_version+1,updated_at=?3 WHERE preview_id=?1",
+                    "UPDATE project_previews SET state='starting',runtime_generation=?2,failure_code=NULL,failure_detail=NULL,failure_source_sequence=NULL,failed_at=NULL,row_version=row_version+1,updated_at=?3 WHERE preview_id=?1",
                   )
                   .bind(i.previewId, gen, now),
                 db

@@ -106,7 +106,6 @@ export function createD1SharedMailPort(input: {
         ...project(scope),
         now: now(),
       });
-      if (row === null) throw new Error("mail_scope_unavailable");
       return row;
     },
     async putProjectMailDomainBinding(scope) {

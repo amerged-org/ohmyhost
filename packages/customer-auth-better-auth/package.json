@@ -1,28 +1,32 @@
 {
   "name": "@ohmyhost/customer-auth-better-auth",
-  "version": "0.1.70",
+  "version": "0.1.93",
   "private": true,
   "type": "module",
   "exports": {
     ".": {
       "source": "./src/index.ts",
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./next": {
       "source": "./src/next.ts",
       "types": "./dist/next.d.ts",
-      "import": "./dist/next.js"
+      "import": "./dist/next.js",
+      "default": "./dist/next.js"
     },
     "./tanstack": {
       "source": "./src/tanstack.ts",
       "types": "./dist/tanstack.d.ts",
-      "import": "./dist/tanstack.js"
+      "import": "./dist/tanstack.js",
+      "default": "./dist/tanstack.js"
     },
     "./vite-companion": {
       "source": "./src/vite-companion.ts",
       "types": "./dist/vite-companion.d.ts",
-      "import": "./dist/vite-companion.js"
+      "import": "./dist/vite-companion.js",
+      "default": "./dist/vite-companion.js"
     }
   },
   "scripts": {

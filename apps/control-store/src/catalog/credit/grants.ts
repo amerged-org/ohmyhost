@@ -82,6 +82,7 @@ export function grantCredit(db: D1Database, input: GrantInput): CreditPlan<Grant
             `UPDATE credit_account SET
                monthly_micros = ${monthly},
                monthly_ends_at = MAX(monthly_ends_at, ?4),
+               overrun_base_micros = CASE WHEN ?4 > monthly_ends_at THEN overrun_micros ELSE overrun_base_micros END,
                paid_renewal_at = CASE WHEN ?4 >= monthly_ends_at THEN NULL ELSE paid_renewal_at END,
                exhausted_at = CASE WHEN (${monthly}) + onetime_micros > 0 THEN NULL ELSE exhausted_at END,
                updated_at = ?3

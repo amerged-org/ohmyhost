@@ -31,6 +31,11 @@
   },
   "services": [
     {
+      "binding": "JOB_INPUT_AUTHORITY",
+      "service": "ohmyho-control-store-poc-private-fullstack",
+      "entrypoint": "JobInputLookupRuntime",
+    },
+    {
       "binding": "STORAGE_GATEWAY_RUNTIME",
       "service": "ohmyho-control-store-poc-private-fullstack",
       "entrypoint": "StorageGatewayRuntime",

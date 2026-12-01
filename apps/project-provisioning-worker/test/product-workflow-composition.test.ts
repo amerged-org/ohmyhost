@@ -2283,6 +2283,7 @@ describe("DeploymentWorkflow production composition", () => {
         listNextCacheRetirementScopes: async () => null,
         recordNextCacheRetired: async () => null,
         readWfpProjectDeletionEvidence: async () => ({
+          jobResourcesPending: true,
           candidates: [inventoryCandidate],
           activeGateways: [],
         }),
@@ -2303,6 +2304,7 @@ describe("DeploymentWorkflow production composition", () => {
       expect(
         (await inventory.readDeletionEvidence(inventoryScope)).candidates[0]?.bindingSetDigest,
       ).toEqual(stored.bindingSetDigest);
+      expect((await inventory.readDeletionEvidence(inventoryScope)).jobResourcesPending).toBe(true);
       inventoryCandidate = legacyStored;
       expect(
         (await inventory.readDeletionEvidence(inventoryScope)).candidates[0],
@@ -3985,6 +3987,23 @@ describe("DeploymentWorkflow production composition", () => {
       }
     },
   );
+
+  it("treats a verified artifact refusal as a terminal build failure", async () => {
+    const env = bindings();
+    const refusal = { status: "failed", errorCode: "BUILD_FAILED" };
+    env.BUILD_RUNNER.readBuildArtifact
+      .mockResolvedValueOnce(refusal as never)
+      .mockResolvedValueOnce({ ...refusal, unexpected: true } as never);
+    const ports = createDeploymentWorkflowPorts(env);
+    const deploy = command("DeploymentRequestedV1");
+
+    await expect(ports.build.observe(deploy, buildReceipt)).resolves.toEqual({
+      status: "failed",
+      errorCode: "BUILD_FAILED",
+      failure: null,
+    });
+    await expect(ports.build.observe(deploy, buildReceipt)).rejects.toThrow();
+  });
 
   it("persists the build excerpt with a terminal BUILD_FAILED deployment", async () => {
     const env = bindings();
@@ -5873,39 +5892,41 @@ describe("DeploymentWorkflow production composition", () => {
       namespace: "managed",
       repositoryName: `${ids.projectId.toLowerCase()}-repository`,
     };
-    const blob = {
-      path: "package.json",
-      sha256: "a".repeat(64),
-      byteLength: 2,
-      executable: false,
-      bucket: "ohmyho-builds-development",
-      key: `managed-staging/${ids.operationId}/${ids.organizationId}/${ids.projectId}/${"a".repeat(64)}`,
-      versionId: "b".repeat(32),
-      eTag: `"${"c".repeat(32)}"`,
-    };
+    const blobs = Array.from({ length: 65 }, (_, index) => {
+      const sha256 = index.toString(16).padStart(64, "0");
+      return {
+        path: `file-${index}.json`,
+        sha256,
+        byteLength: 2,
+        executable: false,
+        bucket: "ohmyho-builds-development",
+        key: `managed-staging/${ids.operationId}/${ids.organizationId}/${ids.projectId}/${sha256}`,
+        versionId: "b".repeat(32),
+        eTag: `"${"c".repeat(32)}"`,
+      };
+    });
     const repositoryInventory = deletionInventoryRecord(
-        "cloudflare",
-        "managed-source-repository",
-        `artifacts:${repository.namespace}/${repository.repositoryName}`,
-      ),
-      blobInventory = deletionInventoryRecord(
+      "cloudflare",
+      "managed-source-repository",
+      `artifacts:${repository.namespace}/${repository.repositoryName}`,
+    );
+    const blobInventory = blobs.map((blob) =>
+      deletionInventoryRecord(
         "cloudflare",
         "managed-source-blob",
         `${blob.bucket}/${blob.key}/${blob.versionId}`,
-      );
+      ),
+    );
     database.readManagedSourceDeletionInventory.mockResolvedValue({
       repos: [repository],
-      blobOperations: [{ operationId: ids.operationId, blobs: [blob] }],
+      blobOperations: [{ operationId: ids.operationId, blobs: [...blobs, ...blobs.slice(0, 1)] }],
     } as never);
     database.readProductWorkflowContext.mockResolvedValue({
       ...base,
-      deletionInventory: [...base.deletionInventory, repositoryInventory, blobInventory],
+      deletionInventory: [...base.deletionInventory, repositoryInventory, ...blobInventory],
     });
     const ports = createDeploymentWorkflowPorts(env);
-    expect(await ports.wfp.cleanupInventory(deletion)).toEqual({
-      status: "observed",
-      inventoryClean: true,
-    });
+    expect(await ports.wfp.cleanupInventory(deletion)).toEqual({ status: "pending" });
     expect(env.SOURCE_FETCHER.managedGit).toHaveBeenCalledWith(
       "deleteRepository",
       expect.objectContaining({
@@ -5915,18 +5936,50 @@ describe("DeploymentWorkflow production composition", () => {
         repository: { namespace: repository.namespace, repositoryName: repository.repositoryName },
       }),
     );
-    expect(env.SOURCE_FETCHER.managedBlob).toHaveBeenCalledWith(
+    expect(env.SOURCE_FETCHER.managedBlob).toHaveBeenCalledExactlyOnceWith(
       "deleteOperation",
-      expect.objectContaining({ operationId: ids.operationId, blobs: [blob], region: "us" }),
+      expect.objectContaining({
+        operationId: ids.operationId,
+        blobs: blobs.slice(0, 64),
+        region: "us",
+      }),
     );
-    expect(database.recordCleanupAttempt).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ resourceKind: "managed-source-repository", outcome: "not_found" }),
+    expect(
+      database.recordCleanupAttempt.mock.calls.filter(
+        (call) =>
+          (call as unknown as [unknown, { resourceKind: string }])[1].resourceKind ===
+          "managed-source-blob",
+      ),
+    ).toHaveLength(64);
+    const completed = {
+      ...base,
+      deletionInventory: [
+        ...base.deletionInventory,
+        { ...repositoryInventory, cleanupOutcome: "not_found" },
+        ...blobInventory.map((item, index) =>
+          index === 64 ? item : { ...item, cleanupOutcome: "not_found" },
+        ),
+      ],
+    } as const;
+    database.readProductWorkflowContext.mockResolvedValue(completed);
+    expect(await ports.wfp.cleanupInventory(deletion)).toEqual({
+      status: "observed",
+      inventoryClean: true,
+    });
+    expect(env.SOURCE_FETCHER.managedBlob).toHaveBeenLastCalledWith(
+      "deleteOperation",
+      expect.objectContaining({
+        operationId: ids.operationId,
+        blobs: blobs.slice(64),
+        region: "us",
+      }),
     );
+    expect(env.SOURCE_FETCHER.managedGit).toHaveBeenCalledOnce();
+
     env.SOURCE_FETCHER.managedGit.mockClear();
     database.readProductWorkflowContext.mockResolvedValue({
       ...base,
-      deletionInventory: [...base.deletionInventory, blobInventory],
+      deletionInventory: [...base.deletionInventory, ...blobInventory],
     });
     await expect(ports.wfp.cleanupInventory(deletion)).rejects.toThrow("frozen deletion inventory");
     expect(env.SOURCE_FETCHER.managedGit).not.toHaveBeenCalled();

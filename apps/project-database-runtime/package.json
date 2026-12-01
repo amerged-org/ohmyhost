@@ -9,12 +9,17 @@
       "artifactRoot": "dist",
       "entrypoints": [
         "src/index.ts",
+        "src/password-worker.ts",
         "src/worker-main.ts"
       ],
       "bundles": [
         {
           "entrypoint": "src/worker-main.ts",
           "metafile": "dist/worker-bundle/metafile.json"
+        },
+        {
+          "entrypoint": "src/password-worker.ts",
+          "metafile": "dist/password-bundle/metafile.json"
         }
       ]
     }
@@ -33,11 +38,12 @@
     }
   },
   "scripts": {
-    "build": "tsc --project tsconfig.build.json && wrangler deploy --dry-run --outdir dist/worker-bundle --metafile dist/worker-bundle/metafile.json --config wrangler.jsonc",
+    "build": "tsc --project tsconfig.build.json && wrangler deploy --dry-run --outdir dist/worker-bundle --metafile dist/worker-bundle/metafile.json --config wrangler.jsonc && wrangler deploy --dry-run --outdir dist/password-bundle --metafile dist/password-bundle/metafile.json --config wrangler.password.jsonc",
     "test": "vitest run --root ../.. apps/project-database-runtime/test",
     "typecheck": "tsc --project tsconfig.json --noEmit --incremental --tsBuildInfoFile typecheck.tsbuildinfo"
   },
   "dependencies": {
+    "@noble/hashes": "2.4.0",
     "@ohmyhost/contracts": "workspace:*",
     "@ohmyhost/database": "workspace:*",
     "@ohmyhost/customer-runtime": "workspace:*",

@@ -25,6 +25,13 @@ export const ACCOUNTS = {
   },
 } as const;
 export type Account = keyof typeof ACCOUNTS;
+/** An account that has just signed up: no workspace yet, and its first one is made at login. */
+export const NEWCOMER_USER = "user_newcomer";
+export const NEWCOMER_WORKSPACE = {
+  id: "01K3NNNNNNNNNNNNNNNNNNNNNN",
+  workos_id: "org_newcomer",
+  name: "My workspace",
+};
 export const PROJECTS: Readonly<Record<string, string>> = {
   [PROJECT_A]: ORG_A,
   [PROJECT_B]: ORG_B,
@@ -76,7 +83,17 @@ export const savedCredential = (profile: LocalProfile) => ({
 /** WorkOS and the Control API as a customer's computer sees them, for two separate accounts. */
 export class FakeCloud {
   /** Whoever the customer's browser is signed in as when a device code is confirmed. */
-  browser: Account = "amerged";
+  browser: Account | "newcomer" = "amerged";
+  /** The newcomer as the profile reports it, and how the first-workspace request ends. */
+  newcomer: {
+    verified: boolean;
+    source: string | null;
+    organizations: { id: string; workos_id: string; name: string }[];
+    creation: "created" | "forbidden" | "conflict" | "unavailable";
+    /** Workspaces that exist once the request has been answered without creating one. */
+    appearAfter: { id: string; workos_id: string; name: string }[];
+  } = { verified: true, source: null, organizations: [], creation: "created", appearAfter: [] };
+  readonly organizationRequests: { key: string | null; body: Record<string, unknown> }[] = [];
   readonly calls: { method: string; path: string; authorization: string | null }[] = [];
   readonly githubConnected = new Set<string>([ORG_A]);
   readonly installedRepositories = new Set<string>(["acme/shop"]);
@@ -120,7 +137,9 @@ export class FakeCloud {
                       ? "amerged"
                       : identity.organizationId === ORG_B
                         ? "Sebmer"
-                        : ORG_LABS.name,
+                        : identity.organizationId === NEWCOMER_WORKSPACE.id
+                          ? NEWCOMER_WORKSPACE.name
+                          : ORG_LABS.name,
                 },
               ],
       });
@@ -132,13 +151,33 @@ export class FakeCloud {
         user_id: identity.userId,
         name: identity.userId,
         email: `${identity.userId}@example.invalid`,
-        email_verified: true,
+        email_verified: identity.userId === NEWCOMER_USER ? this.newcomer.verified : true,
         organizations,
         organization_ids: organizations.map((organization) => organization.id),
-        signup_source: null,
+        signup_source: identity.userId === NEWCOMER_USER ? this.newcomer.source : null,
         attributed_at: null,
         initial_workspace_id: null,
       });
+    }
+    if (
+      url.pathname === "/v1/organizations" &&
+      request.method === "POST" &&
+      identity.userId === NEWCOMER_USER
+    ) {
+      this.organizationRequests.push({
+        key: request.headers.get("idempotency-key"),
+        body: JSON.parse(await request.text()) as Record<string, unknown>,
+      });
+      if (this.newcomer.creation !== "created")
+        this.newcomer.organizations.push(...this.newcomer.appearAfter);
+      if (this.newcomer.creation === "forbidden") return problem(403, "forbidden");
+      if (this.newcomer.creation === "conflict") return problem(409, "idempotency_key_conflict");
+      if (this.newcomer.creation === "unavailable") return problem(503, "service_unavailable");
+      this.newcomer.organizations.push(NEWCOMER_WORKSPACE);
+      return Response.json(
+        { id: NEWCOMER_WORKSPACE.id, name: NEWCOMER_WORKSPACE.name },
+        { status: 201 },
+      );
     }
     // A created workspace is the Labs one, which the user reads only with amergedAlsoInLabs.
     if (url.pathname === "/v1/organizations" && request.method === "POST")
@@ -192,6 +231,7 @@ export class FakeCloud {
   };
 
   #organizationsOf(userId: string) {
+    if (userId === NEWCOMER_USER) return this.newcomer.organizations;
     const account = Object.values(ACCOUNTS).find((entry) => entry.userId === userId);
     return [
       ...(account?.organizations ?? []),
@@ -224,7 +264,8 @@ export class FakeCloud {
         expires_in: 300,
         interval: 1,
       });
-    const account = ACCOUNTS[this.browser];
+    const account =
+      this.browser === "newcomer" ? { userId: NEWCOMER_USER } : ACCOUNTS[this.browser];
     if (form.get("grant_type") !== "refresh_token" && this.deviceDenied)
       return Response.json({ error: "access_denied" }, { status: 400 });
     if (form.get("grant_type") !== "refresh_token")

@@ -815,6 +815,9 @@ async function verifyProductionArtifact({ workspace, inspection }) {
     bundleRoot,
     dependencyEvidencePath: ".ohmyhost-resolved-dependencies.json",
     packageManagerReceiptPath,
+    installedLockfile: JSON.parse(
+      await readFile(join(workspace.generated, "installed-lockfile.json"), "utf8"),
+    ),
     compressedWorkerPath: compressedWorkerName,
     environment,
   });
@@ -1039,7 +1042,21 @@ function createDefaultDependencies(rootDirectory) {
       await writeFile(configPath, rewriteProofPlatformImports(config, workspace.application));
       await chmod(configPath, 0o400);
     },
-    execute: executeProofCommand,
+    async execute(command, workspace) {
+      await executeProofCommand(command, workspace);
+      if (command.arguments[0] !== "install") return;
+      const runtime = await import(
+        pathToFileURL(resolve(rootDirectory, "apps/build-runner/sandbox/build-runtime.mjs")).href
+      );
+      const receipt = runtime.readPackageManagerReceipt(
+        join(workspace.generated, "package-manager.json"),
+      );
+      const installed = runtime.installedLockfileEvidence(workspace.application, receipt);
+      await writeFile(
+        join(workspace.generated, "installed-lockfile.json"),
+        JSON.stringify(installed),
+      );
+    },
     async patchOpenNext(workspace) {
       // The build image patches its pinned OpenNext once so it runs Next.js 16.4; the proof installs the
       // same package, so it gets the same reviewed patch. Its store lives under the proof home.

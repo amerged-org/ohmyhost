@@ -7,6 +7,13 @@ import {
 
 const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/u;
 const RETRY_MS = 30_000;
+const MAX_RETRY_MS = 30 * 60_000;
+const MAX_AGE_MS = 24 * 60 * 60_000;
+const MAX_ATTEMPTS = 64;
+interface RetryState {
+  readonly recordedAt: number;
+  readonly attempts: number;
+}
 const SETTLE_TIMEOUT_MS = 10_000;
 export interface BrowserMeasurement {
   readonly scope: BrowserBillingScope;
@@ -61,17 +68,49 @@ export class BrowserSettlementJournal extends DurableObject<JournalEnvironment> 
       throw new TypeError("invalid browser journal identity");
     await this.ctx.storage.transaction(async (tx) => {
       const existing = await tx.get<BrowserMeasurement>("measurement");
-      if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(job))
-        throw new Error("browser measurement conflict");
-      await tx.put("measurement", job);
-      await tx.setAlarm(Date.now() + 1_000);
+      const now = Date.now();
+      if (existing !== undefined) {
+        if (JSON.stringify(existing) !== JSON.stringify(job))
+          throw new Error("browser measurement conflict");
+      } else {
+        await tx.put("measurement", job);
+        await tx.put("retry", { recordedAt: now, attempts: 0 });
+      }
+      await tx.setAlarm(now + 1_000);
     });
   }
+  async clear(): Promise<void> {
+    await Promise.all([this.ctx.storage.deleteAll(), this.ctx.storage.deleteAlarm()]);
+  }
   async alarm(): Promise<void> {
-    const raw = await this.ctx.storage.get<BrowserMeasurement>("measurement");
+    const raw = await this.ctx.storage.transaction(async (tx) => {
+      const job = await tx.get<BrowserMeasurement>("measurement");
+      if (job === undefined) return;
+      const now = Date.now();
+      const { recordedAt, attempts } = (await tx.get<RetryState>("retry")) ?? {
+        recordedAt: now,
+        attempts: 0,
+      };
+      const expiresAt = recordedAt + MAX_AGE_MS;
+      if (now >= expiresAt || attempts >= MAX_ATTEMPTS) return null;
+      // Persist the next attempt before touching Core, so a hung RPC cannot consume the only alarm.
+      const delay = Math.min(RETRY_MS * 2 ** attempts, MAX_RETRY_MS);
+      await tx.put("retry", { recordedAt, attempts: attempts + 1 });
+      await tx.setAlarm(Math.min(now + delay, expiresAt));
+      return job;
+    });
     if (raw === undefined) return;
-    // Persist the next attempt before touching Core, so a hung RPC or process termination cannot consume the only alarm.
-    await this.ctx.storage.setAlarm(Date.now() + RETRY_MS);
+    if (raw === null) {
+      console.warn(
+        JSON.stringify({
+          event: "browser_journal_abandoned",
+          reason: "retry_limit",
+          reservationId: this.ctx.id.name,
+        }),
+      );
+      await this.clear();
+      return;
+    }
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
@@ -84,8 +123,18 @@ export class BrowserSettlementJournal extends DurableObject<JournalEnvironment> 
           }, SETTLE_TIMEOUT_MS);
         }),
       ]);
-      if (result.settled || result.reason === "already_resolved")
-        await this.ctx.storage.deleteAll();
+      if (!result.settled && result.reason === "unknown_reservation") {
+        console.warn(
+          JSON.stringify({
+            event: "browser_journal_abandoned",
+            reason: result.reason,
+            reservationId: raw.reservationId,
+          }),
+        );
+        await this.clear();
+      } else if (result.settled || result.reason === "already_resolved") {
+        await this.clear();
+      }
     } catch {
       /* The next alarm was already persisted; no customer data is logged. */
     } finally {

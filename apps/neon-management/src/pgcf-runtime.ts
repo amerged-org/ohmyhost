@@ -1,5 +1,7 @@
 import type { PgcfManagementPersistence } from "./pgcf-persistence.js";
 import { databaseSizeForClass } from "@ohmyhost/contracts/database-sizes";
+import { GUEST_POOL_ORGANIZATION_ID } from "@ohmyhost/contracts/previews";
+import { assertGuestMigrationLimits } from "./guest-database.js";
 import {
   DatabaseProviderConflictError,
   pgcfBackupRoleName,
@@ -85,9 +87,10 @@ export type PgcfManagementDependencies = PgcfManagementBase & {
   readonly persistence: PgcfManagementPersistence;
 };
 type PgcfTarget = Extract<DatabaseProviderTarget, { provider: "pgcf" }>;
-const pending = () => ({
+const pending = (phase?: "role_not_applied") => ({
   status: "reconciliation_required" as const,
   reason: "provider_provisioning" as const,
+  ...(phase === undefined ? {} : { phase }),
 });
 /** One placement shares this wait budget across the database and all four roles. */
 export const PGCF_PLACEMENT_WAIT_ATTEMPTS = 30;
@@ -262,16 +265,33 @@ export function createPgcfManagement(dependencies: PgcfManagementDependencies) {
       observation = next;
     }
   }
+  /**
+   * PGCF applies a role on the node a moment after it accepted it, so a login as the new role fails until the database's
+   * observed generation has caught up. Waits for it within the placement budget; false when the budget ran out.
+   */
+  async function generationObserved(
+    placement: PgcfTarget,
+    budget: { remaining: number; deadline: number },
+  ): Promise<boolean> {
+    for (;;) {
+      if (canProvisionDatabase(await provider.readDatabase(placement.databaseId))) return true;
+      if (budget.remaining === 0 || performance.now() >= budget.deadline) return false;
+      budget.remaining--;
+      await sleep(PGCF_PLACEMENT_WAIT_INTERVAL_MS);
+    }
+  }
   async function ensureRole(
     claim: DatabaseProviderClaim,
     placement: PgcfTarget,
     definition: PgcfRoleCreate,
-  ): Promise<boolean> {
+    budget: { remaining: number; deadline: number },
+  ): Promise<boolean | "role_not_applied"> {
     const existing = (await provider.readRoles(placement.databaseId)).find(
       (role) => role.name === definition.name,
     );
     if (existing) {
       assertRole(existing, definition);
+      if (!(await generationObserved(placement, budget))) return "role_not_applied";
       const pendingRole = await persistence.readOperation({
         ...claim,
         step: `role.create:${definition.name}`,
@@ -321,6 +341,7 @@ export function createPgcfManagement(dependencies: PgcfManagementDependencies) {
       current = roles.find((role) => role.name === definition.name);
     if (!current) return false;
     assertRole(current, definition);
+    if (!(await generationObserved(placement, budget))) return "role_not_applied";
     await roleReady(claim, placement, definition);
     return true;
   }
@@ -446,27 +467,28 @@ export function createPgcfManagement(dependencies: PgcfManagementDependencies) {
       throw new DatabaseProviderConflictError();
     const database = await provider.readDatabase(current.databaseId);
     assertDatabaseRecipe(database, current.sizeClassId, current.regionId);
-    if (!canProvisionDatabase(database)) return pending();
+    // A role an earlier call created may still be waiting for its node: wait like the roles below do.
+    if (!canProvisionDatabase(database) && !(await generationObserved(current, budget)))
+      return pending();
     const size = databaseSizeForClass(current.sizeClassId);
-    for (const purpose of ["migration", "runtime", "readonly"] as const)
-      if (
-        !(await ensureRole(claim, current, {
-          name: projectSqlRoleName(claim.physicalEnvironmentId, purpose),
-          connection_limit: purpose === "runtime" ? Math.min(5, size.maxConnections) : 2,
-          bypass_rls: false,
-        }))
-      )
-        return pending();
-    if (
-      !(await ensureRole(claim, current, {
+    const definitions: PgcfRoleCreate[] = [
+      ...(["migration", "runtime", "readonly"] as const).map((purpose) => ({
+        name: projectSqlRoleName(claim.physicalEnvironmentId, purpose),
+        connection_limit: purpose === "runtime" ? Math.min(5, size.maxConnections) : 2,
+        bypass_rls: false,
+      })),
+      {
         name: pgcfBackupRoleName(claim.physicalEnvironmentId),
         connection_limit: 2,
         member_of: [projectSqlRoleName(claim.physicalEnvironmentId, "readonly")],
         membership_options: { inherit: true, set: false },
         bypass_rls: true,
-      }))
-    )
-      return pending();
+      },
+    ];
+    for (const definition of definitions) {
+      const ready = await ensureRole(claim, current, definition, budget);
+      if (ready !== true) return ready === false ? pending() : pending(ready);
+    }
     return {
       status: "ready" as const,
       provider: "pgcf" as const,
@@ -527,7 +549,13 @@ export function createPgcfManagement(dependencies: PgcfManagementDependencies) {
         projectSqlRoleName(claim.physicalEnvironmentId, "migration"),
         async (client) => {
           await prepareProjectRlsHelpers(client, claim.physicalEnvironmentId);
-          const receipt = await executeExpandOnlyMigrations(client, parsed.migrations);
+          const receipt = await executeExpandOnlyMigrations(
+            client,
+            parsed.migrations,
+            claim.organizationId === GUEST_POOL_ORGANIZATION_ID
+              ? { beforeCommit: assertGuestMigrationLimits }
+              : undefined,
+          );
           await client.query(PROJECT_SQL_DEFINER_REVOKE_STATEMENT);
           await adaptGeneratedServiceRolePredicate(client);
           const schemas = await client.query<{ schema_name: "auth" | "private" | "extensions" }>(

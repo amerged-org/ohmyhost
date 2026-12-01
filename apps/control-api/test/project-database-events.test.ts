@@ -1170,6 +1170,8 @@ describe("Control API project database events", () => {
     const { app } = appWith({
       "schedule.run": () => ({ status: "rejected", code: "schedule_not_runnable" }),
       "schedule.get": () => ({ status: "absent" }),
+      "schedule.list": () => ({ status: "absent" }),
+      "schedule.runs": () => ({ status: "absent" }),
     });
     const notRunnable = await app.request(`${PATH}/schedules/nightly_cleanup/run?environment=dev`, {
       method: "POST",
@@ -1180,8 +1182,19 @@ describe("Control API project database events", () => {
     const absent = await app.request(`${PATH}/schedules/nightly_cleanup`, {
       headers: READ_HEADERS,
     });
-    expect(absent.status).toBe(404);
-    expect(await absent.json()).toMatchObject({ code: "resource_not_found" });
+    expect(absent.status).toBe(200);
+    expect(await absent.json()).toEqual({
+      status: "not_set_up",
+      next_step: expect.stringContaining("database_schedule_set"),
+    });
+    const list = await app.request(`${PATH}/schedules`, { headers: READ_HEADERS });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ items: [] });
+    const runs = await app.request(`${PATH}/schedules/nightly_cleanup/runs`, {
+      headers: READ_HEADERS,
+    });
+    expect(runs.status).toBe(404);
+    expect(await runs.json()).toMatchObject({ code: "resource_not_found" });
   });
 
   it("reads execution usage in a bounded UTC window and rejects a window that is not aligned or too long", async () => {

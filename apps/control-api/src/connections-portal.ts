@@ -37,6 +37,7 @@ export interface ConnectionPortalDependencies {
     opaque: string,
     principal: AuthenticatedPrincipal,
   ): Promise<ConnectionPortalHandoff | null>;
+  hasWorkspaceGrant(organizationId: string, principalId: string): Promise<boolean>;
   readiness(): Promise<boolean>;
   begin(
     input: ConnectionPortalHandoff & {
@@ -113,6 +114,15 @@ export async function handleConnectionsPortalRequest(
     page("Connection unavailable", "Ask for a new connection link and try again.", 404);
   if (url.origin !== dependencies.origin || !["GET", "HEAD", "POST"].includes(request.method))
     return error();
+  // ChatGPT appends this marker when opening the initial link. The login resume must seal only the handoff.
+  if (
+    authorize &&
+    request.method !== "POST" &&
+    url.searchParams.size === 2 &&
+    url.searchParams.has("request") &&
+    url.searchParams.get("utm_source") === "chatgpt.com"
+  )
+    url.searchParams.delete("utm_source");
   const browser = await dependencies.authenticate(request);
   if (
     !browser?.principal.session ||
@@ -157,10 +167,29 @@ export async function handleConnectionsPortalRequest(
     if (!(await dependencies.readiness()))
       return finish(page("Connection unavailable", "This provider is not available yet.", 503));
     if (authorize) {
-      const handoff = form
-        ? await dependencies.consumeHandoff(token, browser.principal)
-        : await dependencies.readHandoff(token, browser.principal);
-      if (!handoff || handoff.userId !== browser.principal.session.userId) return finish(error());
+      const handoff = await dependencies.readHandoff(token, browser.principal);
+      // The store scopes this lookup to the signed-in principal, so another account's link reads like an expired one.
+      if (!handoff || handoff.userId !== browser.principal.session.userId)
+        return finish(
+          page(
+            "This link is not for this account",
+            "This connection link was not created for the account you are signed in with, or it has expired. Sign out, sign in with the account that started this connection, then open the link again. If it still fails, ask your agent for a new link.",
+            404,
+            `<form method="post" action="/logout"><input type="hidden" name="csrf" value="${esc(browser.csrf)}"><button class="portal-button" type="submit">Sign out</button></form>`,
+          ),
+        );
+      if (
+        handoff.projectId === undefined &&
+        (await dependencies.hasWorkspaceGrant(handoff.organizationId, browser.principal.actorId))
+      ) {
+        return finish(
+          page(
+            "Existing Make authorization",
+            "Use the existing Make authorization in this workspace. To request new permissions, disconnect it there first and then reconnect.",
+            409,
+          ),
+        );
+      }
       if (!form)
         return finish(
           page(
@@ -171,8 +200,10 @@ export async function handleConnectionsPortalRequest(
             { referrerPolicy: "strict-origin" },
           ),
         );
+      const consumed = await dependencies.consumeHandoff(token, browser.principal);
+      if (!consumed || consumed.userId !== browser.principal.session.userId) return finish(error());
       const result = await dependencies.begin({
-        ...handoff,
+        ...consumed,
         principalId: browser.principal.actorId,
         sessionId: browser.principal.session.sessionId,
         browserSession: browser.principal.session,

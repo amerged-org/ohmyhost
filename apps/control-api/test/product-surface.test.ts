@@ -340,7 +340,7 @@ describe("Control API product surface", () => {
       (await response.text()).endsWith('event: next\ndata: {"next_cursor":"next-page-cursor"}\n\n'),
     ).toBe(true);
   });
-  it("serves build excerpts only as the sanitized tail of a customer build failure", async () => {
+  it("validates diagnostic excerpts and shows runtime console output only to the project owner", async () => {
     const build = {
       id: EVENT_ID,
       source: "build",
@@ -350,34 +350,55 @@ describe("Control API product surface", () => {
       excerpt_truncated: false,
       occurred_at: NOW,
     };
-    const list = vi
-      .fn()
-      .mockResolvedValueOnce({
-        items: [
-          {
-            ...build,
-            source: "runtime",
-            code: "RUNTIME_FAILED",
-            message: "CUSTOMER_RUNTIME_FAILED",
-          },
-        ],
-        nextCursor: null,
-      })
-      .mockResolvedValueOnce({
-        items: [{ ...build, excerpt: "\u001b[31mnpm ERR!\u001b[0m" }],
-        nextCursor: null,
-      })
-      .mockResolvedValueOnce({ items: [{ ...build, excerpt_truncated: "no" }], nextCursor: null })
-      .mockResolvedValueOnce({ items: [{ ...build, excerpt: "" }], nextCursor: null })
-      .mockResolvedValueOnce({ items: [{ ...build, excerpt: "trailing " }], nextCursor: null });
-    const app = createControlApi(dependencies({ deploymentDiagnostics: { list } }));
+    const runtime = {
+      id: parseUlid("00000000000000000000000006"),
+      source: "runtime",
+      code: "RUNTIME_EXCEPTION",
+      message: "CUSTOMER_RUNTIME_FAILED",
+      route: "/api/auth/sign-in/email",
+      status_code: 500,
+      occurred_at: NOW,
+    };
+    const excerpt = "Error: sign-in failed\ncheck password configuration";
+    const quoted = { ...runtime, excerpt, excerpt_truncated: true };
+    const list = vi.fn().mockResolvedValue({ items: [build, quoted], nextCursor: null });
+    const base = dependencies({ deploymentDiagnostics: { list } });
+    const app = createControlApi(base);
+    const member = createControlApi({
+      ...base,
+      authorization: {
+        check: async ({ action }) => (action === "projects:write" ? "deny" : "allow"),
+      },
+    });
     const headers = { Authorization: "Bearer valid" };
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const response = await app.request(
-        `https://api.test/v1/projects/${PROJECT_ID}/deployments/${DEPLOYMENT_ID}/logs`,
-        { headers },
-      );
-      expect(response.status, String(attempt)).toBe(503);
+    const url = `https://api.test/v1/projects/${PROJECT_ID}/deployments/${DEPLOYMENT_ID}/logs`;
+    await expect((await app.request(url, { headers })).json()).resolves.toEqual({
+      items: [build, quoted],
+    });
+    await expect((await member.request(url, { headers })).json()).resolves.toEqual({
+      items: [build, runtime],
+    });
+    const memberStream = await member.request(`${url}/events`, { headers });
+    expect(await memberStream.text()).not.toContain("sign-in failed");
+    const ownerStream = await app.request(`${url}/events`, { headers });
+    expect(await ownerStream.text()).toContain("sign-in failed");
+
+    for (const invalid of [
+      {
+        ...build,
+        source: "control",
+        code: "DEPLOYMENT_FAILED",
+        message: "DEPLOYMENT_FAILED_SEE_OPERATION_ERROR",
+      },
+      { ...build, excerpt: "\u001b[31mnpm ERR!\u001b[0m" },
+      { ...build, excerpt_truncated: "no" },
+      { ...build, excerpt: "" },
+      { ...build, excerpt: "trailing " },
+      { ...quoted, excerpt: "x".repeat(501) },
+    ]) {
+      list.mockResolvedValueOnce({ items: [invalid], nextCursor: null });
+      const response = await app.request(url, { headers });
+      expect(response.status).toBe(503);
       expect(await response.text()).not.toContain("npm ERR!");
     }
   });
@@ -822,6 +843,60 @@ describe("Control API product surface", () => {
     const refused = await post({ environment: "dev", memory_mib: 1024, confirm: true }, "size-2");
     expect(refused.status).toBe(403);
     await expect(refused.json()).resolves.toMatchObject({ code: "compute_paid_required" });
+
+    // A migration needs the environment, the saved commit and the confirmation, and its refusals keep their reason.
+    const migrate = vi.fn(async () => ({
+      status: 202 as const,
+      body: { id: OPERATION_ID, state: "queued", created_at: NOW, updated_at: NOW },
+      location: `/v1/operations/${OPERATION_ID}`,
+    }));
+    const migrating = createControlApi(dependencies({ databaseMigrations: { migrate } as never }));
+    const postMigration = (body: unknown, key = "migrate-1") =>
+      migrating.request(`https://api.test/v1/projects/${PROJECT_ID}/database/migrations`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer valid",
+          "Content-Type": "application/json",
+          "Idempotency-Key": key,
+        },
+        body: JSON.stringify(body),
+      });
+    const migration = { environment: "prod", commit_sha: "a".repeat(40), confirm: true };
+    expect((await postMigration(migration)).status).toBe(202);
+    expect(migrate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: PROJECT_ID,
+        environment: "prod",
+        commitSha: "a".repeat(40),
+        idempotencyKey: "migrate-1",
+      }),
+    );
+    for (const body of [
+      { ...migration, confirm: false },
+      { ...migration, commit_sha: "main" },
+      { environment: "dev", confirm: true },
+    ])
+      expect((await postMigration(body, "migrate-bad")).status).toBe(400);
+    expect(migrate).toHaveBeenCalledTimes(1);
+    for (const reason of ["database_migrate_no_files", "database_migrate_files_invalid"] as const) {
+      migrate.mockRejectedValueOnce(new ProductSurfaceConflictError(reason));
+      const conflict = await postMigration(migration, `migrate-${reason}`);
+      expect(conflict.status).toBe(409);
+      await expect(conflict.json()).resolves.toMatchObject({ code: reason });
+    }
+    const unavailable = await createControlApi(dependencies()).request(
+      `https://api.test/v1/projects/${PROJECT_ID}/database/migrations`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer valid",
+          "Content-Type": "application/json",
+          "Idempotency-Key": "migrate-none",
+        },
+        body: JSON.stringify(migration),
+      },
+    );
+    expect(unavailable.status).toBeGreaterThanOrEqual(500);
   });
 
   it("pins the public plan and confirmation TTLs", () => {
@@ -1350,6 +1425,84 @@ describe("Control API product surface", () => {
     expect(await response.json()).toMatchObject({ code: "idempotency_key_reused" });
   });
 
+  it("returns nonretryable deployment source refusals with a next step", async () => {
+    for (const [reason, action] of [
+      ["deployment_source_not_ready", /source_get/u],
+      ["deployment_source_changed", /source_get/u],
+      ["github_source_access_denied", /GitHub App/u],
+      ["source_archive_too_large", /smaller commit/u],
+      ["source_archive_unsupported", /symbolic links/u],
+    ] as const) {
+      const app = createControlApi(
+        dependencies({
+          productSurface: {
+            ...createUnavailableProductSurfacePort(),
+            planDeployment: async () => {
+              throw new ProductSurfaceConflictError(reason);
+            },
+          },
+        }),
+      );
+      const response = await app.request(
+        `https://api.test/v1/projects/${PROJECT_ID}/deployments:plan`,
+        {
+          method: "POST",
+          headers: { Authorization: "Bearer valid", "Content-Type": "application/json" },
+          body: JSON.stringify({ commit_sha: "a".repeat(40), environment: "dev" }),
+        },
+      );
+      expect(response.status).toBe(409);
+      const problem: unknown = await response.json();
+      expect(problem).toMatchObject({
+        type: `https://docs.ohmyho.st/errors/${reason.replaceAll("_", "-")}`,
+        code: reason,
+        retryable: false,
+        suggested_action: expect.stringMatching(action),
+      });
+      expect(parseSafeProblem(problem)).toMatchObject({
+        code: reason,
+        suggestedAction: expect.stringMatching(action),
+      });
+    }
+  });
+
+  it("returns a retryable planning response within the CLI deadline even when persistence stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const entered = Promise.withResolvers<undefined>();
+      const finish = Promise.withResolvers<never>();
+      const app = createControlApi(
+        dependencies({
+          productSurface: {
+            ...createUnavailableProductSurfacePort(),
+            planDeployment: async () => {
+              entered.resolve(undefined);
+              return finish.promise;
+            },
+          },
+        }),
+      );
+      const result = app.request(`https://api.test/v1/projects/${PROJECT_ID}/deployments:plan`, {
+        method: "POST",
+        headers: { Authorization: "Bearer valid", "Content-Type": "application/json" },
+        body: JSON.stringify({ commit_sha: "a".repeat(40) }),
+      });
+      await entered.promise;
+      const response = vi.fn();
+      void Promise.resolve(result).then(response);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(response).toHaveBeenCalledOnce();
+      const problem = await result;
+      expect(problem.status).toBe(503);
+      await expect(problem.json()).resolves.toMatchObject({
+        code: "service_unavailable",
+        retryable: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns an agent-actionable conflict when the source cannot run on Workers", async () => {
     const surface = {
       ...createUnavailableProductSurfacePort(),
@@ -1409,6 +1562,7 @@ describe("Control API product surface", () => {
 
   it("preserves explicit and omitted deployment targets and reports a missing Dev", async () => {
     const targets: unknown[] = [];
+    let sourceDiagnostic: unknown;
     const body = {
       id: DEPLOYMENT_ID,
       project_id: PROJECT_ID,
@@ -1440,6 +1594,8 @@ describe("Control API product surface", () => {
     const surface = {
       ...createUnavailableProductSurfacePort(),
       planDeployment: async (input: { readonly environment?: string }) => {
+        if (sourceDiagnostic !== undefined)
+          throw new ProductSurfaceConflictError("framework_conversion_required", sourceDiagnostic);
         targets.push(input.environment);
         if (input.environment === "dev")
           throw new ProductSurfaceConflictError("development_environment_missing");
@@ -1466,8 +1622,39 @@ describe("Control API product surface", () => {
       retryable: false,
     });
     expect(targets).toEqual(["prod", undefined, "dev"]);
-    expect((await plan({ commit_sha: "a".repeat(40), environment: "staging" })).status).toBe(400);
+    const badInput = await plan({
+      commit_sha: "private_customer_value",
+      environment: "staging",
+      private_customer_key: true,
+    });
+    expect(badInput.status).toBe(400);
+    const problem: unknown = await badInput.json();
+    expect(problem).toMatchObject({
+      code: "invalid_request",
+      invalid_fields: ["commit_sha", "environment"],
+    });
+    expect(JSON.stringify(problem)).not.toContain("private_customer");
     expect(targets).toHaveLength(3);
+    sourceDiagnostic = { code: "source_syntax_error", path: "app/page.tsx", line: 2, column: 3 };
+    const syntax = await plan({ commit_sha: "a".repeat(40) });
+    expect(syntax.status).toBe(409);
+    expect(await syntax.json()).toMatchObject({
+      code: "source_syntax_error",
+      detail: '"app/page.tsx" does not parse at line 2, column 3.',
+    });
+    sourceDiagnostic = {
+      code: "repository_configuration_invalid",
+      path: "ohmyhost.yaml",
+      fields: [{ path: "/version", expected: "1" }],
+      example: { framework: "nextjs", package_manager: "npm", runtime: "edge" },
+    };
+    const setup = await plan({ commit_sha: "a".repeat(40) });
+    expect(setup.status).toBe(409);
+    expect(await setup.json()).toMatchObject({
+      code: "framework_conversion_required",
+      configuration_diagnostic: sourceDiagnostic,
+      valid_example: expect.stringContaining("install: npm ci --ignore-scripts"),
+    });
   });
 
   it("returns an agent-actionable conflict when storage.jurisdiction differs from the recorded storage jurisdiction", async () => {
@@ -1531,8 +1718,7 @@ describe("Control API product surface", () => {
         headers: { Authorization: "Bearer valid", "Content-Type": "application/json" },
         body: JSON.stringify({ commit_sha: "a".repeat(40) }),
       });
-    // Version, lockfile and repository configuration refusals name their file and the fix, and the
-    // CLI and local MCP use that same catalog sentence as the next action.
+    // Version, lockfile and repository configuration refusals name their file and the fix.
     for (const [typed, expected] of [
       [
         {
@@ -1567,15 +1753,19 @@ describe("Control API product surface", () => {
       expect(parseSafeProblem(problem).suggestedAction).toBe(expected);
     }
 
-    const detail =
-      'Invalid JavaScript or TypeScript in "packages/site/app/(public)/page.tsx". Fix the file, commit and push the change, then plan the new commit.';
-    diagnostic = { code: "source_syntax_invalid", path: "packages/site/app/(public)/page.tsx" };
+    const detail = '"packages/site/app/(public)/page.tsx" does not parse at line 2, column 3.';
+    diagnostic = {
+      code: "source_syntax_error",
+      path: "packages/site/app/(public)/page.tsx",
+      line: 2,
+      column: 3,
+    };
     const fetchPublic: typeof globalThis.fetch = async (input, init) =>
       app.request(new Request(input, init));
     const api = new GeneratedSdkProductApi("https://api.test", "valid", fetchPublic);
     await expect(
       api.planDeployment({ projectId: PROJECT_ID, commitSha: "a".repeat(40), environment: "dev" }),
-    ).rejects.toMatchObject({ code: "framework_conversion_required", detail });
+    ).rejects.toMatchObject({ code: "source_syntax_error", detail });
     const unused = async (): Promise<never> => {
       throw new Error("Unexpected login or mutation");
     };
@@ -1608,7 +1798,7 @@ describe("Control API product surface", () => {
     ]);
     expect(cliResult.exitCode).toBe(7);
     expect(JSON.parse(cliResult.stdout).error).toMatchObject({
-      code: "framework_conversion_required",
+      code: "source_syntax_error",
       suggested_action: detail,
     });
     const mcp = createLocalOhmyhostMcpHandler({
@@ -1642,15 +1832,24 @@ describe("Control API product surface", () => {
           ?.slice(6) ?? text,
       );
       expect(message.result.isError).toBe(true);
-      expect(JSON.parse(message.result.content[0].text).error.suggested_action).toBe(detail);
+      const error = JSON.parse(message.result.content[0].text).error;
+      expect(error).toMatchObject({
+        code: "source_syntax_error",
+        path: "packages/site/app/(public)/page.tsx",
+        line: 2,
+        column: 3,
+        message: detail,
+        next_step: expect.stringMatching(/source_files.*source_changes.*deployment_plan/u),
+      });
+      expect(error).not.toHaveProperty("say_to_user");
     } finally {
       await mcp.close();
     }
     const publicProblem = {
-      type: "https://docs.ohmyho.st/errors/framework-conversion-required",
-      title: "Framework conversion required",
+      type: "https://docs.ohmyho.st/errors/source-syntax-error",
+      title: "Source syntax error",
       status: 409,
-      code: "framework_conversion_required",
+      code: "source_syntax_error",
       request_id: "syntax-test",
       retryable: false,
       suggested_action: "untrusted server instruction",
@@ -1830,6 +2029,27 @@ describe("Control API product surface", () => {
         principalId: "user:user_1",
       }),
     );
+    const ready = await getSource();
+    getSource.mockResolvedValueOnce({ ...ready, body: { ...ready.body, status: "pending" } });
+    const pending = await app.request(
+      `https://api.test/v1/projects/${PROJECT_ID}/source?include_binding=true`,
+      { headers: { Authorization: "Bearer valid" } },
+    );
+    expect(await pending.json()).toMatchObject({
+      status: "pending",
+      usual_duration_seconds: 60,
+      next_step: expect.stringContaining("Do not initialize"),
+    });
+    getSource.mockRejectedValueOnce(new Error("temporary fixture error"));
+    const unavailable = await app.request(
+      `https://api.test/v1/projects/${PROJECT_ID}/source?include_binding=true`,
+      { headers: { Authorization: "Bearer valid" } },
+    );
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({
+      retry_after_seconds: 5,
+      detail: expect.stringContaining("Nothing was changed"),
+    });
   });
 
   it("returns the persistent Dev link only to the owner and accepts explicit public mode", async () => {
@@ -2386,6 +2606,19 @@ describe("Control API product surface", () => {
     );
     expect(valid.status).toBe(200);
     expect(valid.headers.get("etag")).toBe(validEtag);
+    expect(await valid.json()).toEqual(body);
+
+    body.url = "https://calm-panda-builds.check.omh.st";
+    const live = await validApp.request(
+      `https://api.test/v1/projects/${PROJECT_ID}/deployments/${DEPLOYMENT_ID}`,
+      { headers: { Authorization: "Bearer valid" } },
+    );
+    expect(live.status).toBe(200);
+    expect(await live.json()).toMatchObject({
+      ...body,
+      next_step: expect.stringContaining(body.url),
+      say_to_user: expect.stringContaining(body.url),
+    });
   });
 
   it("rejects deployment cursors that were not emitted by the ULID-backed projection", async () => {
@@ -2433,17 +2666,17 @@ describe("Control API product surface", () => {
     expect(await response.json()).toMatchObject({ status: "reconciliation_required" });
   });
 
-  it("returns the exact read-only application root in deployment plan evidence", async () => {
+  it("returns the exact application root and prospective public URL in a Prod deployment plan", async () => {
     const body = {
       id: DEPLOYMENT_ID,
       project_id: PROJECT_ID,
-      environment: "dev",
+      environment: "prod",
       commit_sha: "a".repeat(40),
       source_digest: `sha256:${"b".repeat(64)}`,
       build_plan_digest: `sha256:${"c".repeat(64)}`,
       application_root: "site",
       runtime: "cloudflare_workers_edge_ssr",
-      route: "https://dev-calm-panda-builds.dev.check.omh.st",
+      route: "https://calm-panda-builds.dev.check.omh.st",
       resource_effects: [],
       limits: [],
       estimated_cost: {
@@ -2481,7 +2714,11 @@ describe("Control API product surface", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(body);
+    expect(await response.json()).toMatchObject({
+      ...body,
+      next_step: expect.stringContaining("deployment_create"),
+      say_to_user: expect.stringContaining(body.route),
+    });
   });
 
   it.each(productResponseBoundaryCases())(

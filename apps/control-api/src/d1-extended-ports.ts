@@ -24,6 +24,7 @@ import {
 } from "./d1-project-data-changes.js";
 import {
   createD1ManagedSourceComposition,
+  createD1ManagedSourceStore,
   isD1ManagedSourceRuntime,
 } from "./d1-managed-source-store.js";
 import {
@@ -94,7 +95,6 @@ export interface D1ExtendedBindings {
   readonly SOURCE_INSPECTOR?: SourceInspectorBinding & Partial<ManagedSourcePrivateBinding>;
   readonly MANAGED_ARTIFACTS_NAMESPACE_US?: string;
   readonly MANAGED_ARTIFACTS_NAMESPACE_EU?: string;
-  readonly OPERATION_PUBLISHER?: { wake(): Promise<void> };
   readonly AUTH_STATUS?: unknown;
   readonly PROVIDER_RECONCILIATION?: ProviderReconciliationBinding;
   readonly CLOUDFLARE_DOMAIN_MANAGEMENT?: CloudflareDomainManagementBinding;
@@ -117,13 +117,6 @@ export function lazyPort<T extends object>(build: () => T): T {
 function required<T>(value: T | undefined, name: string): T {
   if (value === undefined || value === null) throw new Error(`${name}_binding_required`);
   return value;
-}
-
-/** Calls the publisher on its RPC binding as a method; a bound copy would reach it as the method "wake.bind". */
-export function wakeOperationPublisher(
-  bindings: Pick<D1ExtendedBindings, "OPERATION_PUBLISHER">,
-): () => Promise<void> {
-  return async () => required(bindings.OPERATION_PUBLISHER, "operation_publisher").wake();
 }
 
 /** Every Core-backed port of the Control API, built on first use. */
@@ -204,12 +197,15 @@ export function createD1ExtendedPorts(input: {
         us: bindings.MANAGED_ARTIFACTS_NAMESPACE_US,
         eu: bindings.MANAGED_ARTIFACTS_NAMESPACE_EU,
       },
-      wake: wakeOperationPublisher(bindings),
     });
   };
   return {
     previews: lazyPort(() => {
       const core = required(bindings.PREVIEW_API_RUNTIME, "preview_api");
+      const managedSourceRuntime = bindings.MANAGED_SOURCE_RUNTIME;
+      const managedSourceStore = isD1ManagedSourceRuntime(managedSourceRuntime)
+        ? createD1ManagedSourceStore({ runtime: managedSourceRuntime, clock })
+        : null;
       const source = sourceInspector() as SourceInspectorBinding & {
         resolvePreviewGithubHead(input: {
           installationId: string;
@@ -230,6 +226,18 @@ export function createD1ExtendedPorts(input: {
           source,
           notify: (scope) => notifyPreviewSources(core, bindings.PREVIEW_EXECUTION, scope),
         }),
+        ...(managedSourceStore === null
+          ? {}
+          : {
+              initialManagedSourcePending: async (scope) => {
+                const recipe = await managedSourceStore.pendingInitialization(scope);
+                return (
+                  recipe?.state === "waiting" ||
+                  recipe?.state === "queued" ||
+                  recipe?.state === "initializing"
+                );
+              },
+            }),
       });
     }) as NonNullable<ControlApiDependencies["previews"]>,
     publicEntry: lazyPort(() =>
@@ -250,6 +258,7 @@ export function createD1ExtendedPorts(input: {
         clock,
         ids,
         sourceInspector: sourceInspector(),
+        platform: input.publicOrigin === "https://app.ohmyho.st" ? "production" : "development",
         dataChanges: createD1ProjectDataChanges({
           runtime,
           clock,

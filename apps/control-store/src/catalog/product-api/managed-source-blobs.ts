@@ -281,6 +281,19 @@ export async function sealApiManagedSourceManifest(
               "UPDATE outbox_events SET available_at=?2 WHERE operation_id=?1 AND event_type='ManagedSourcePublicationRequestedV1' AND acknowledged_at IS NULL AND current_attempt_id IS NULL",
             )
             .bind(i.operationId, i.now),
+          ...(s.publication["mode"] === "initialize"
+            ? [
+                db
+                  .prepare(
+                    `UPDATE managed_source_initializations SET child_operation_id=?3,state='initializing',updated_at=?4
+               WHERE organization_id=?1 AND project_id=?2 AND state='queued' AND child_operation_id IS NULL
+               AND EXISTS(SELECT 1 FROM managed_source_publications p WHERE p.operation_id=?3 AND p.organization_id=?1 AND p.project_id=?2
+                 AND p.source_connection_id=managed_source_initializations.source_connection_id AND p.billing_epoch_id=managed_source_initializations.billing_epoch_id
+                 AND p.principal_id=managed_source_initializations.principal_id AND p.mode='initialize' AND p.state='sealed')`,
+                  )
+                  .bind(i.organizationId, i.projectId, i.operationId, i.now),
+              ]
+            : []),
         ],
         result: () => undefined,
       };

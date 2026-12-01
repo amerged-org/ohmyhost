@@ -6,7 +6,8 @@ import {
   type PreviewBackupGrantLedger,
 } from "./backup-transfer.js";
 
-export const BACKUP_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** A checkpoint is deleted with its preview, 24 hours after the preview's creation at the latest. */
+export const BACKUP_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const BACKUP_EXCLUDES = [
   "**/.next/",
   "**/.astro/",
@@ -255,22 +256,6 @@ export class PreviewBackups {
     const record = await this.current(now);
     if (record !== null) await this.sdk.restore(record.record);
     return record;
-  }
-
-  public async renew(now: number, publish: Publish): Promise<void> {
-    const state = await this.state();
-    if (state.pending !== null) throw new Error("preview_backup_reconciliation_required");
-    const current = state.records.find((value) => value.record.id === state.current);
-    if (!current || current.expiresAt <= now) return;
-    const next = { ...current, expiresAt: Math.max(current.expiresAt, now + BACKUP_RETENTION_MS) };
-    const pending: BackupState = {
-      ...state,
-      records: state.records.map((value) => (value.record.id === next.record.id ? next : value)),
-      pending: { kind: "handoff", generation: next.generation },
-    };
-    await this.save(pending);
-    await publish(next);
-    await this.save({ ...pending, pending: null });
   }
 
   public async expire(now: number, generation: number, publish: Publish): Promise<boolean> {

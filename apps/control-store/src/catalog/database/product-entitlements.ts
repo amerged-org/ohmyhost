@@ -11,7 +11,9 @@ import {
   type CatalogContext,
 } from "../common.js";
 import { paidDenial, readAccount, type AccountView } from "../credit/index.js";
+import { recoveryEnvironmentAllowedSql } from "../recovery/shared.js";
 import { currentDataEnvironment } from "./authority.js";
+import { MIGRATION_UNFINISHED } from "./product-common.js";
 
 const providerProject = z.string().regex(/^prj_[a-z0-9]{20}$/u),
   database = z.string().regex(/^[a-z][a-z0-9]{19}$/u);
@@ -97,11 +99,14 @@ const TARGET = `SELECT h.organization_id,h.project_id,h.physical_environment_id,
  AND NOT EXISTS(SELECT 1 FROM product_command_intents i JOIN operations op ON op.organization_id=i.organization_id AND op.project_id=i.project_id AND op.operation_id=i.operation_id WHERE i.organization_id=h.organization_id AND i.project_id=h.project_id AND i.event_type='ProjectDataChangeRequestedV1' AND op.state IN('queued','running'))`;
 const CURRENT = `${TARGET} AND h.organization_id=?1 AND h.project_id=?2 AND h.physical_environment_id=?3 AND r.provider_project_id=?4 AND r.database_id=?5`;
 /**
- * A queued or running export of the database's environment whose sealed input has not expired. While it can still run,
- * the database stays awake: an owned suspension is resumed for the export and no suspension is chosen. Parameters:
+ * A queued or running export with unexpired input holds every database currently assigned to Dev or Prod on its
+ * project. An entitlement suspension is resumed for the export and no suspension is chosen. Parameters:
  * ?1 organization, ?2 project, ?3 physical environment, ?4 the stored instant of the decision.
  */
-const EXPORT_HOLD = `EXISTS(SELECT 1 FROM project_recovery_jobs job JOIN operations op ON op.organization_id=job.organization_id AND op.operation_id=job.operation_id WHERE job.organization_id=?1 AND job.project_id=?2 AND op.state IN('queued','running') AND job.input_expires_at>?4 AND ${currentDataEnvironment("job.organization_id", "job.project_id", "job.environment_id")}=?3)`;
+const EXPORT_HOLD = `EXISTS(SELECT 1 FROM project_recovery_jobs job JOIN operations op ON op.organization_id=job.organization_id AND op.operation_id=job.operation_id WHERE job.organization_id=?1 AND job.project_id=?2 AND op.state IN('queued','running') AND job.input_expires_at>?4
+ AND EXISTS(SELECT 1 FROM environments env WHERE env.organization_id=job.organization_id AND env.project_id=job.project_id
+   AND ${recoveryEnvironmentAllowedSql("env")}
+   AND ${currentDataEnvironment("env.organization_id", "env.project_id", "env.environment_id")}=?3))`;
 const POLICY = `SELECT *,CAST(suspension_generation AS TEXT) generation_text,json_array(suspended_by_entitlement,suspension_operation_id,CAST(suspension_generation AS TEXT),last_checked_at) signature FROM pgcf_database_entitlement_policies WHERE ${WHERE_POLICY}`;
 const ACTION = `SELECT *,CAST(expected_generation AS TEXT) generation_text,CAST(target_version AS TEXT) target_text,CAST(provider_generation AS TEXT) provider_generation_text,json_array(action_id,organization_id,project_id,physical_environment_id,billing_epoch_id,CAST(target_version AS TEXT),provider_project_id,database_id,action,CAST(expected_generation AS TEXT),idempotency_key,state,provider_operation_id,CAST(provider_generation AS TEXT),claim_id,claim_expires_at,created_at,dispatched_at,observed_at) signature FROM pgcf_database_entitlement_actions`;
 interface Target {
@@ -150,6 +155,7 @@ interface Facts {
   pending: Action | null;
   named: Action | null;
   computePending: boolean;
+  migrating: boolean;
   exportHeld: boolean;
 }
 async function facts(
@@ -158,7 +164,7 @@ async function facts(
   actionId: string | null,
   now: string,
 ): Promise<Facts> {
-  const [target, policyRow, pending, named, compute, held] = await db.batch([
+  const [target, policyRow, pending, named, compute, migrating, held] = await db.batch([
     db.prepare(CURRENT).bind(...scopeArgs(s)),
     db.prepare(POLICY).bind(...policyArgs(s)),
     db
@@ -170,6 +176,7 @@ async function facts(
         "SELECT EXISTS(SELECT 1 FROM pgcf_database_compute_changes WHERE project_id=?1 AND completed_at IS NULL) pending",
       )
       .bind(s.projectId),
+    db.prepare(`SELECT ${MIGRATION_UNFINISHED("?1")} migrating`).bind(s.projectId),
     db
       .prepare(`SELECT ${EXPORT_HOLD} held`)
       .bind(s.organizationId, s.projectId, s.physicalEnvironmentId, now),
@@ -181,6 +188,7 @@ async function facts(
     pending: (pending?.results[0] as Action | undefined) ?? null,
     named: (named?.results[0] as Action | undefined) ?? null,
     computePending: (compute?.results[0] as { pending: number } | undefined)?.pending === 1,
+    migrating: (migrating?.results[0] as { migrating: number } | undefined)?.migrating === 1,
     exportHeld: (held?.results[0] as { held: number } | undefined)?.held === 1,
   };
 }
@@ -439,9 +447,14 @@ export async function claimProductEntitlement(
             : allowed && own
               ? "resume"
               : null;
-        if (action === null) result = { status: "idle" };
+        // A database migration job holds the project's database until it ends; the suspension waits for the next check.
+        if (action === null || (action === "suspend" && f.migrating)) result = { status: "idle" };
         else {
           if (f.named !== null) throw new ProductEntitlementConflictError();
+          if (action === "suspend")
+            writes.push(
+              guard(db, "precondition_changed", MIGRATION_UNFINISHED("?1"), [s.projectId]),
+            );
           writes.push(
             db
               .prepare(

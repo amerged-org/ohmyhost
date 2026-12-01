@@ -266,6 +266,7 @@ async function createComposedCloudflareRuntime(
   const binding = bindings.GENERAL_CF_RUNTIME as Binding;
   for (const method of [
     "claimAuthorization",
+    "readAuthorization",
     "consumeAuthorization",
     "putGrant",
     "readStatus",
@@ -437,8 +438,9 @@ async function createComposedCloudflareRuntime(
     ...reconciliation,
     ...paidRpc,
     completeAuthorization: async (raw: unknown) => {
-      const scoped = await completeScopedAuthorization(raw);
-      return scoped.status === "invalid" ? oauth.completeAuthorization(raw) : scoped;
+      return typeof raw === "object" && raw !== null && "confirmation" in raw
+        ? oauth.completeAuthorization(raw)
+        : completeScopedAuthorization(raw);
     },
     deleteProject: async (raw: unknown) => {
       await deleteProjectPaidDomain(raw);
@@ -471,13 +473,23 @@ export function createCloudflareDomainProviderPorts(input: {
   const refreshAccessToken = (token: string) => input.provider.refreshAccessToken(token);
   return Object.freeze({
     authorization: Object.freeze({
-      authorizationUrl: ({ state }: { readonly state: string }) =>
+      authorizationUrl: ({
+        state,
+        codeChallenge,
+      }: {
+        readonly state: string;
+        readonly codeChallenge?: string;
+      }) =>
         createCloudflareCustomerAuthorizationUrl({
           clientId: input.clientId,
           redirectUri: input.redirectUri,
           state,
+          ...(codeChallenge === undefined ? {} : { codeChallenge }),
         }),
-      exchangeAuthorizationCode: (code: string) => input.provider.exchangeAuthorizationCode(code),
+      exchangeAuthorizationCode: (code: string, codeVerifier?: string) =>
+        codeVerifier === undefined
+          ? input.provider.exchangeAuthorizationCode(code)
+          : input.provider.exchangeAuthorizationCode(code, codeVerifier),
       observeZone: async (accessToken: string, zone: string) => {
         const observed = await input.provider.observeZone(accessToken, zone);
         if (observed.zoneName !== zone) throw new Error("Cloudflare OAuth zone identity changed");

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parseUlid } from "@ohmyhost/platform";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -256,25 +257,79 @@ it("completes a GitHub organization connection only in the browser of the user w
     expect(exchanges).toBe(0);
 
     // A repository of an installation that was never legitimately bound still cannot be linked.
-    const link = await fetch(
-      new Request(`${connect.origin}/v1/projects/${f.project.projectId}/source:link`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${await f.sessionToken()}`,
-          "content-type": "application/json",
-          "idempotency-key": "link-1",
-        },
-        body: JSON.stringify({ repository_owner: "victim-org", repository_name: "private-repo" }),
-      }),
-    );
-    expect(link.status).toBe(409);
-    expect(await link.json()).toMatchObject({ code: "github_connection_required" });
+    const link = async () =>
+      fetch(
+        new Request(`${connect.origin}/v1/projects/${f.project.projectId}/source:link`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${await f.sessionToken()}`,
+            "content-type": "application/json",
+            "idempotency-key": "link-1",
+          },
+          body: JSON.stringify({ repository_owner: "victim-org", repository_name: "private-repo" }),
+        }),
+      );
+    const disconnected = await link();
+    expect(disconnected.status).toBe(409);
+    expect(await disconnected.json()).toMatchObject({ code: "github_connection_required" });
 
     // The initiator finishes, even with an access token that expired while GitHub was open.
     const done = await callback("code=initiator-code", initiatorExpired);
     expect(done.headers.get("location")).toBe("/github/authorized");
     expect(exchanges).toBe(1);
     expect(await connections()).toBe(1);
+
+    // A valid GitHub installation does not allow a link over an existing managed source.
+    const sourceConnectionId = newUlid(),
+      commit = "a".repeat(40),
+      at = "2026-10-28T10:00:00.000000Z";
+    const binding = control.core
+      .prepare(
+        "SELECT source_connection_id, provider, generation, commit_sha FROM project_source_bindings WHERE organization_id=?1 AND project_id=?2",
+      )
+      .bind(organizationId, f.project.projectId);
+    await control.core.batch([
+      control.core
+        .prepare(
+          "INSERT INTO source_connections(organization_id,source_connection_id,project_id,billing_epoch_id,provider,external_repository_id,created_at) VALUES(?1,?2,?3,?4,'managed','omh/fixture',?5)",
+        )
+        .bind(
+          organizationId,
+          sourceConnectionId,
+          f.project.projectId,
+          f.project.billingEpochId,
+          at,
+        ),
+      control.core
+        .prepare(
+          "INSERT INTO project_source_bindings(organization_id,project_id,source_connection_id,provider,generation,commit_sha,updated_at) VALUES(?1,?2,?3,'managed',1,?4,?5)",
+        )
+        .bind(organizationId, f.project.projectId, sourceConnectionId, commit, at),
+    ]);
+    const refused = await link();
+    const problem = await refused.json();
+    expect({ status: refused.status, problem }).toMatchObject({
+      status: 409,
+      problem: {
+        code: "source_switch_unsupported",
+        retryable: false,
+        suggested_action: expect.stringContaining("GitHub-backed project"),
+      },
+    });
+    expect(await binding.first()).toEqual({
+      source_connection_id: sourceConnectionId,
+      provider: "managed",
+      generation: 1,
+      commit_sha: commit,
+    });
+    expect(
+      await control.core
+        .prepare(
+          "SELECT count(*) n FROM product_command_intents WHERE project_id=?1 AND event_type='SourceLinkRequestedV1'",
+        )
+        .bind(f.project.projectId)
+        .first(),
+    ).toEqual({ n: 0 });
 
     // Replays complete nothing again; a stranger learns nothing about the finished state either.
     for (const [who, expected] of [
@@ -399,10 +454,10 @@ it("completes a project source authorization only in the browser of the user who
   }
 }, 180_000);
 
-it("completes a Cloudflare DNS authorization only in the browser of the user who started it", async () => {
+it("binds forwarded Cloudflare DNS consent to the signed-out administrator’s browser and the initiating project", async () => {
   const control = await createTestControl();
   try {
-    const { providerLog } = await import(
+    const { FakeCustomerDnsProvider, providerLog } = await import(
       "../../cloudflare-domain-management/test/support/cloudflare-fake.js"
     );
     vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
@@ -438,12 +493,37 @@ it("completes a Cloudflare DNS authorization only in the browser of the user who
         RUNTIME_PROBES: { beginProbe: async () => ({}) },
       } as never,
     );
-    const { f, fetch, cookie, session } = await harness(control, {
+    const { f, fetch, cookie, accessToken, bindings } = await harness(control, {
         CLOUDFLARE_DOMAIN_MANAGEMENT: service,
+        GROWTH_HEALTH: {
+          idFromName: () => "health",
+          get: () => ({ record: async () => undefined }),
+        },
+        GROWTH_ANALYTICS: { collect: async () => ({ accepted: true }) },
       }),
       { organizationId, projectId } = f.project,
-      initiator = await cookie(INITIATOR),
-      victim = await cookie(VICTIM);
+      initiator = await cookie(INITIATOR);
+    const workosFetch = bindings.AUTH_STATUS.fetch;
+    let identity: "verified" | "unverified" | "outage" = "verified";
+    bindings.AUTH_STATUS.fetch = async (request: Request) => {
+      if (!request.url.endsWith("/current-identity")) return workosFetch(request);
+      const body = (await request.json()) as {
+        user_id: string;
+        workos_organization_ids: string[];
+        verified_email_only?: boolean;
+      };
+      expect(body.verified_email_only).toBe(true);
+      if (identity === "outage") return new Response(null, { status: 503 });
+      return Response.json({
+        user_id: body.user_id,
+        email: identity === "verified" ? "mcp@example.invalid" : null,
+        organizations: body.workos_organization_ids.map((id) => ({
+          workos_id: id,
+          name: "Chat workspace",
+        })),
+      });
+    };
+    const exchange = vi.spyOn(FakeCustomerDnsProvider.prototype, "exchangeAuthorizationCode");
     await control.core
       .prepare(
         "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,'app.victim.test',NULL,'awaiting_deployment',?6,?3,?4,?5,?5,NULL)",
@@ -457,20 +537,92 @@ it("completes a Cloudflare DNS authorization only in the browser of the user who
         `user:${INITIATOR}`,
       )
       .run();
-    const digest = (label: string) => `sha256:${label.padEnd(64, "0")}`;
-    const begun = (await service.beginAuthorization({
-      organizationId,
-      projectId,
-      actorId: `user:${INITIATOR}`,
-      zone: "victim.test",
-      idempotencyKeySha256: digest("a1"),
-      requestSha256: digest("b1"),
-    })) as { authorizationUrl: string };
-    const state = new URL(begun.authorizationUrl).searchParams.get("state") as string;
-    const callback = (cookieHeader?: string) =>
+    const begin = async (key: string) =>
+      fetch(
+        new Request(`${connect.origin}/v1/projects/${projectId}/cloudflare-dns/authorization`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${await accessToken(INITIATOR)}`,
+            "content-type": "application/json",
+            "idempotency-key": key,
+          },
+          body: JSON.stringify({ zone: "victim.test" }),
+        }),
+      );
+    expect((await begin("unproven-reservation")).status).toBe(409);
+    await control.core
+      .prepare("UPDATE paid_project_domains SET hostname_proven_at=created_at WHERE project_id=?")
+      .bind(projectId)
+      .run();
+    const issuance = await begin("forwarded-authorization");
+    expect(issuance.status, await issuance.clone().text()).toBe(201);
+    type Handoff = {
+      authorization_id: string;
+      authorization_url: string;
+      verification_code: string;
+    };
+    const begun = (await issuance.json()) as Handoff;
+    identity = "unverified";
+    expect((await begin("unverified-requester")).status).toBe(403);
+    identity = "outage";
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const encoded = begun.authorization_url.replace("/authorize?", "/%61uthorize?");
+    const failedLookup = await fetch(new Request(encoded));
+    expect(failedLookup.status).toBe(503);
+    expect(await failedLookup.text()).toContain("Cloudflare authorization is unavailable");
+    expect(log).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    log.mockRestore();
+    warn.mockRestore();
+    identity = "verified";
+    expect(begun.verification_code).toMatch(/^[0-9A-F]{6}$/u);
+
+    const start = async (portalCookie?: string, handoff = begun) => {
+      const page = await fetch(
+        new Request(handoff.authorization_url, {
+          headers: portalCookie ? { cookie: portalCookie } : {},
+        }),
+      );
+      expect(page.status, await page.clone().text()).toBe(200);
+      const html = await page.text();
+      expect(html).toContain("Requested by");
+      expect(html).toContain("mcp@example.invalid");
+      expect(html).toContain(handoff.verification_code);
+      expect(html).toContain("a channel you trust");
+      const confirmationCookie = page.headers.get("set-cookie")?.split(";")[0] ?? "";
+      expect(confirmationCookie).toMatch(/^__Host-omh-cf-dns-/u);
+      const csrf = /name="csrf" value="([^"]+)"/u.exec(html)?.[1] ?? "";
+      const confirmed = await fetch(
+        new Request(`${connect.origin}/v1/cloudflare/oauth/authorize`, {
+          method: "POST",
+          headers: {
+            cookie: [portalCookie, confirmationCookie].filter(Boolean).join("; "),
+            origin: connect.origin,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            request: new URL(handoff.authorization_url).searchParams.get("request") ?? "",
+            csrf,
+          }),
+        }),
+      );
+      expect(confirmed.status, await confirmed.clone().text()).toBe(303);
+      const providerUrl = new URL(confirmed.headers.get("location") ?? "");
+      expect(providerUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      return {
+        state: providerUrl.searchParams.get("state") ?? "",
+        challenge: providerUrl.searchParams.get("code_challenge"),
+        cookie: confirmed.headers.get("set-cookie")?.split(";")[0] ?? "",
+      };
+    };
+    const operator = await start(initiator);
+    const administrator = await start();
+    expect(administrator.challenge).not.toEqual(operator.challenge);
+    const callback = (cookieHeader?: string, state = administrator.state) =>
       fetch(
         new Request(
-          `${connect.origin}/v1/cloudflare/oauth/callback?code=victim-zone-owner-code&state=${state}`,
+          `${connect.origin}/v1/cloudflare/oauth/callback?code=fixture-zone-code&state=${state}`,
           { headers: cookieHeader ? { cookie: cookieHeader } : {} },
         ),
       );
@@ -488,35 +640,69 @@ it("completes a Cloudflare DNS authorization only in the browser of the user who
           .prepare(
             "SELECT consumed_at FROM cloudflare_project_authorization_states WHERE authorization_id=?",
           )
-          .bind(state.slice(0, 26))
+          .bind(begun.authorization_id)
           .first<{ consumed_at: string | null }>()
       )?.consumed_at;
 
-    // A zone owner who follows the initiator's link in another browser grants nothing.
     providerLog.length = 0;
-    for (const stranger of [undefined, victim]) {
-      const refused = await callback(stranger);
+    for (const otherBrowser of [undefined, initiator, operator.cookie]) {
+      const refused = await callback(otherBrowser);
       expect(refused.status).toBe(409);
-      expect(await refused.json()).toMatchObject({ code: "confirmation_invalid" });
     }
     expect(providerLog).toEqual([]);
     expect(await grants()).toBe(0);
     expect(await consumedAt()).toBeNull();
 
-    // Fail closed: an outage of the session check is a 503 even for the initiator and an ended session is nobody;
-    // neither exchanges a code or consumes the state.
-    session.mode = "outage";
-    expect((await callback(initiator)).status).toBe(503);
-    session.mode = "ended";
-    expect((await callback(initiator)).status).toBe(409);
-    session.mode = "live";
-    expect(providerLog).toEqual([]);
+    const tenant = await control.core
+      .prepare("SELECT bucket FROM organizations WHERE organization_id=?")
+      .bind(organizationId)
+      .first<{ bucket: number }>();
+    if (!tenant) throw new Error("Expected the initiating organization");
+    const fence = (bucket: number) =>
+      control.core
+        .prepare("INSERT INTO bucket_fences VALUES (?1,'moving',?2,'2026-10-28T10:00:00.000000Z')")
+        .bind(bucket, newUlid())
+        .run();
+    await fence(tenant.bucket);
+    expect((await fetch(new Request(begun.authorization_url))).status).toBe(409);
+    expect((await callback(administrator.cookie)).status).toBe(409);
     expect(await consumedAt()).toBeNull();
+    await control.core
+      .prepare("DELETE FROM bucket_fences WHERE bucket=?")
+      .bind(tenant.bucket)
+      .run();
 
-    // The refusals consumed nothing: the initiator completes, once.
-    const done = await callback(initiator);
+    await fence((tenant.bucket + 1) % 1024);
+    expect((await fetch(new Request(begun.authorization_url))).status).toBe(200);
+    await control.core
+      .prepare("INSERT INTO cloudflare_general_grant_uses VALUES (?1,?2,?3,?4,?5,?6)")
+      .bind(
+        organizationId,
+        projectId,
+        newUlid(),
+        begun.authorization_id,
+        new Date().toISOString(),
+        new Date(Date.now() + 60_000).toISOString(),
+      )
+      .run();
+    const held = await callback(administrator.cookie);
+    expect(held.status).toBe(409);
+    expect(await held.text()).toContain("open the same link");
+    expect(await consumedAt()).toBeNull();
+    await control.core
+      .prepare("DELETE FROM cloudflare_general_grant_uses WHERE project_id=?")
+      .bind(projectId)
+      .run();
+    const done = await callback(administrator.cookie);
     expect(done.status, await done.clone().text()).toBe(200);
     expect(providerLog).toEqual(["exchange-code", "observe-zone"]);
+    expect(exchange).toHaveBeenCalledOnce();
+    const [, verifier] = exchange.mock.calls[0] ?? [];
+    expect(
+      createHash("sha256")
+        .update(verifier ?? "")
+        .digest("base64url"),
+    ).toBe(administrator.challenge);
     expect(await grants()).toBe(1);
     expect(
       await control.core
@@ -524,12 +710,35 @@ it("completes a Cloudflare DNS authorization only in the browser of the user who
         .bind(projectId)
         .first(),
     ).toEqual({ principal_id: `user:${INITIATOR}` });
-    for (const again of [initiator, victim, undefined]) {
-      expect((await callback(again)).status).toBe(409);
-    }
+    const spent = await callback(administrator.cookie);
+    expect(spent.status).toBe(409);
+    expect(await spent.text()).toContain("Ask the requester for a new link");
     expect(providerLog).toEqual(["exchange-code", "observe-zone"]);
     expect(await grants()).toBe(1);
+
+    const wrongAccount = (await (await begin("wrong-account")).json()) as Handoff;
+    const wrongApproval = await start(undefined, wrongAccount);
+    vi.spyOn(FakeCustomerDnsProvider.prototype, "observeZone").mockResolvedValueOnce({
+      state: "absent",
+      zoneName: "victim.test",
+    });
+    const revoke = vi
+      .spyOn(FakeCustomerDnsProvider.prototype, "revokeRefreshToken")
+      .mockRejectedValueOnce(new Error("private provider failure"));
+    const operatorLog = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const wrongZone = await callback(wrongApproval.cookie, wrongApproval.state);
+    expect(wrongZone.status).toBe(409);
+    const recovery = await wrongZone.text();
+    expect(recovery).toContain("Requested Cloudflare zone unavailable");
+    expect(recovery).toContain("revoke ohmyho.st");
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(operatorLog).toHaveBeenCalledWith("CLOUDFLARE_OAUTH_REVOCATION_FAILED", {
+      authorizationId: wrongAccount.authorization_id,
+      status: "wrong_zone",
+    });
+    expect(await grants()).toBe(1);
   } finally {
+    vi.restoreAllMocks();
     await control.dispose();
   }
 }, 180_000);

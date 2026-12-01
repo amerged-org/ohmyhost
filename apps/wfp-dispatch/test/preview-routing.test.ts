@@ -31,14 +31,35 @@ describe("preview ingress", () => {
     expect(requests[0]?.headers.get("x-ohmyhost-preview-client-address")).toBe("203.0.113.5");
     for (const header of ["x-ohmyhost-project", "cf-connecting-ip", "x-forwarded-host"])
       expect(requests[0]?.headers.has(header)).toBe(false);
-    expect(
-      (
-        await routePreviewRequest(new Request("https://short.preview.dev.omh.st/"), {
-          PREVIEW_HOST_SUFFIX: "preview.dev.omh.st",
-          PREVIEW_RUNTIME: binding,
-        })
-      )?.status,
-    ).toBe(404);
+    const environment = { PREVIEW_HOST_SUFFIX: "preview.dev.omh.st", PREVIEW_RUNTIME: binding };
+    // A miscopied link answers with a short explanation, a branded page for a browser navigation.
+    const api = await routePreviewRequest(
+      new Request("https://short.preview.dev.omh.st/"),
+      environment,
+    );
+    expect(api?.status).toBe(404);
+    expect(api?.headers.get("cache-control")).toBe("no-store");
+    expect(api?.headers.get("x-ohmyhost-preview-status")).toBe("malformed_link");
+    expect(await api?.text()).toContain("incomplete or damaged");
+    for (const headers of [{ "sec-fetch-mode": "navigate" }, { accept: "text/html,*/*" }]) {
+      const page = await routePreviewRequest(
+        new Request("https://short.preview.dev.omh.st/", { headers }),
+        environment,
+      );
+      expect(page?.status).toBe(404);
+      expect(page?.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(page?.headers.get("cache-control")).toBe("no-store");
+      expect(page?.headers.get("x-ohmyhost-preview-status")).toBe("malformed_link");
+      expect(await page?.text()).toContain("Ask your assistant to give you the preview link again");
+    }
+    const refused = await routePreviewRequest(
+      new Request("https://short.preview.dev.omh.st/", {
+        headers: { accept: "text/plain, text/html;q=0" },
+      }),
+      environment,
+    );
+    expect(refused?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(requests).toHaveLength(1);
     expect(
       await routePreviewRequest(new Request("https://example.com/"), {
         PREVIEW_HOST_SUFFIX: "preview.dev.omh.st",

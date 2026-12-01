@@ -494,6 +494,139 @@ export async function syncResendMail(env: ResendGatewayBindings) {
   }).sync();
   return { billing, delivery, warnings };
 }
+/** Bound only by Control API's Owner-authenticated local runtime bridge. */
+export class MailLocalBridgeEntrypoint extends WorkerEntrypoint<ResendGatewayBindings> {
+  public async send(
+    request: Request,
+    scope: {
+      readonly organizationId: string;
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly domain: string;
+    },
+  ): Promise<Response> {
+    const idempotencyKey = request.headers.get("idempotency-key");
+    if (
+      request.method !== "POST" ||
+      !idempotencyKey ||
+      request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json"
+    )
+      return Response.json({ code: "invalid_request" }, { status: 400 });
+    let body: Record<string, unknown>;
+    try {
+      const bytes = await boundedMailBody(request, 262144);
+      body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Record<
+        string,
+        unknown
+      >;
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).some(
+          (key) =>
+            !["project_id", "from", "reply_to", "to", "subject", "text", "html"].includes(key),
+        ) ||
+        !["project_id", "to", "subject", "text"].every((key) => typeof body[key] === "string") ||
+        Object.values(body).some((value) => typeof value !== "string")
+      )
+        throw Error();
+    } catch {
+      return Response.json({ code: "invalid_request" }, { status: 400 });
+    }
+    if (body["project_id"] !== scope.projectId)
+      return Response.json({ code: "unauthorized" }, { status: 401 });
+    const clock = new SystemClock(),
+      ids = createUlidFactory({ clock, entropy: new SystemEntropy() });
+    let phase: MailSendPhase = "readiness";
+    let runtimeNotConfigured = false;
+    try {
+      if (this.env.RUNTIME_CONFIGURATION_STATE !== "configured") {
+        runtimeNotConfigured = true;
+        throw new Error("Mail runtime unavailable");
+      }
+      phase = "initialization";
+      const persistence = await createD1ResendSendPersistence(this.env.MAIL_SEND_RUNTIME);
+      const sender = createResendMailSender({
+        persistence,
+        sendingKeyEncryptionKey: this.env.MAIL_DOMAIN_KEY_ENCRYPTION_KEY_BASE64,
+        ids,
+        now: () => clock.now(),
+      });
+      phase = "send";
+      const result = await sender.send(
+        {
+          projectId: scope.projectId,
+          to: String(body["to"]),
+          subject: String(body["subject"]),
+          text: String(body["text"]),
+          idempotencyKey,
+          ...(typeof body["from"] === "string" ? { from: body["from"] } : {}),
+          ...(typeof body["reply_to"] === "string" ? { replyTo: body["reply_to"] } : {}),
+          ...(typeof body["html"] === "string" ? { html: body["html"] } : {}),
+        },
+        {
+          organizationId: parseUlid(scope.organizationId),
+          projectId: parseUlid(scope.projectId),
+          environmentId: parseUlid(scope.environmentId),
+          domain: scope.domain,
+        },
+      );
+      if (result.status === "unauthorized")
+        return Response.json({ code: "unauthorized" }, { status: 401 });
+      if (result.status === "rejected")
+        return Response.json(
+          { code: "mail_rejected", request_id: result.requestId },
+          { status: 502 },
+        );
+      return Response.json(
+        {
+          state: result.status,
+          request_id: result.requestId,
+          ...(result.status === "accepted" ? { message_id: result.providerMessageId } : {}),
+        },
+        { status: 202, headers: { "cache-control": "no-store" } },
+      );
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? String(error.code)
+          : "mail_gateway_unavailable";
+      const statuses: Record<string, number> = {
+        paid_plan_required: 402,
+        insufficient_organization_credits: 402,
+        project_budget_exceeded: 402,
+        mail_send_daily_limit: 429,
+        mail_reputation_suspended: 423,
+        mail_send_conflict: 409,
+      };
+      const status = statuses[code] ?? (error instanceof TypeError ? 400 : 503);
+      if (status === 503) reportMailSendUnavailable(phase, error, runtimeNotConfigured);
+      return Response.json(
+        {
+          code: statuses[code]
+            ? code
+            : error instanceof TypeError
+              ? "invalid_request"
+              : "mail_gateway_unavailable",
+        },
+        { status },
+      );
+    }
+  }
+  public async downloadAttachment(
+    request: Request,
+    scope: {
+      readonly organizationId: string;
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly domain: string;
+    },
+  ): Promise<Response> {
+    return readRuntimeAttachmentRequest(request, this.env, scope.projectId);
+  }
+}
+
 export const MailEgressEntrypoint = createMailEntrypoint(sendResendRequest, MAIL_EGRESS_CALLER);
 export const DatabaseMailEntrypoint = createMailEntrypoint(sendResendRequest, DATABASE_MAIL_CALLER);
 export default {

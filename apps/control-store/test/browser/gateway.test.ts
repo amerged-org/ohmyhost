@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   admitBrowser,
   authorizeBrowserKey,
@@ -6,6 +6,7 @@ import {
   settleBrowser,
   sweepBrowser,
 } from "../../src/catalog/browser/index.js";
+import { bucketOf } from "../../src/router.js";
 import { setProjectBudget } from "../../src/catalog/credit/index.js";
 import { createTestControl, type TestControl } from "../support/control-d1.js";
 import { sourceFrameworkPlan, seedDeploymentPlan } from "../support/provider-fixtures.js";
@@ -72,6 +73,23 @@ async function project(paid = true) {
   });
   if (scope === null) throw new Error("browser key fixture is not authorized");
   return { p, key, scope, ctx };
+}
+function withSweepClock(originalDirectory: CatalogContext["directory"], now: string) {
+  return {
+    prepare(sql: string) {
+      const actual = originalDirectory.prepare(sql);
+      return sql.startsWith("SELECT(strftime('%Y-%m-%dT%H:%M:%f','now')")
+        ? {
+            bind: (...values: unknown[]) => actual.bind(...values),
+            first: async <Row>() => ({ now }) as Row,
+            all: <Row>() => actual.all<Row>(),
+            run: () => actual.run(),
+          }
+        : actual;
+    },
+    batch: (statements: Parameters<typeof originalDirectory.batch>[0]) =>
+      originalDirectory.batch(statements),
+  };
 }
 async function replaceHead(
   project: Awaited<ReturnType<typeof newOrganization>>,
@@ -472,6 +490,87 @@ describe("browser gateway Core", () => {
       measurement: "missing",
     });
   });
+  it("skips a fenced bucket and continues after one tenant's release path fails", async () => {
+    const [first, failed, last] = [id(), id(), id()];
+    const fenced = await project();
+    expect(
+      await admitBrowser(fenced.ctx, { scope: fenced.scope, reservationId: first }),
+    ).toMatchObject({ admitted: true });
+    const unavailable = await project();
+    expect(
+      await admitBrowser(unavailable.ctx, { scope: unavailable.scope, reservationId: failed }),
+    ).toMatchObject({ admitted: true });
+    const live = await project();
+    expect(await admitBrowser(live.ctx, { scope: live.scope, reservationId: last })).toMatchObject({
+      admitted: true,
+    });
+    const org = (p: typeof fenced) => p.scope.organizationId;
+    const context = {
+      ...fenced.ctx,
+      directory: withSweepClock(
+        fenced.ctx.directory,
+        new Date(Date.now() + 120_000).toISOString().replace("Z", "000Z"),
+      ),
+    };
+    const bucket = await bucketOf(org(fenced));
+    expect(await bucketOf(org(unavailable))).not.toBe(bucket);
+    expect(await bucketOf(org(live))).not.toBe(bucket);
+    await control.core
+      .prepare(
+        "INSERT INTO bucket_fences(bucket,state,move_id,fenced_at) VALUES(?1,'moving',?2,'2026-10-29T00:00:00.000000Z')",
+      )
+      .bind(bucket, newUlid())
+      .run();
+    const originalRoute = context.router.routeOrganization.bind(context.router);
+    const route = vi
+      .spyOn(context.router, "routeOrganization")
+      .mockImplementation(async (organizationId) => {
+        if (organizationId === org(unavailable)) throw new Error("test tenant route failure");
+        return originalRoute(organizationId);
+      });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await sweepBrowser(context, { olderThanMs: 60_000, limit: 2 })).toEqual({
+        released: 1,
+        skipped: 1,
+      });
+      expect(route).not.toHaveBeenCalledWith(org(fenced));
+      expect(warn).toHaveBeenCalledOnce();
+      expect(
+        (
+          await control.core
+            .prepare(
+              "SELECT reservation_id,state FROM browser_gateway_reservations WHERE reservation_id IN (?1,?2,?3) ORDER BY created_at",
+            )
+            .bind(first, failed, last)
+            .all()
+        ).results,
+      ).toEqual([
+        { reservation_id: first, state: "open" },
+        { reservation_id: failed, state: "open" },
+        { reservation_id: last, state: "swept" },
+      ]);
+    } finally {
+      route.mockRestore();
+      warn.mockRestore();
+      await control.core.prepare("DELETE FROM bucket_fences WHERE bucket=?1").bind(bucket).run();
+      for (const [p, reservationId] of [
+        [fenced, first],
+        [unavailable, failed],
+        [live, last],
+      ] as const)
+        await releaseBrowser(p.ctx, {
+          scope: {
+            organizationId: org(p),
+            projectId: p.scope.projectId,
+            environmentId: p.scope.environmentId,
+          },
+          reservationId,
+          reason: "provider_error",
+        });
+    }
+  });
+
   it("releases a hold and settles once after a swept orphan", async () => {
     const p = await project(),
       released = id();
@@ -503,23 +602,7 @@ describe("browser gateway Core", () => {
     await admitBrowser(p.ctx, { scope: p.scope, reservationId: swept });
     await admitBrowser(p.ctx, { scope: p.scope, reservationId: open });
     const future = new Date(Date.now() + 120_000).toISOString().replace("Z", "000Z");
-    const originalDirectory = p.ctx.directory;
-    const sweepDirectory = {
-      ...originalDirectory,
-      prepare(sql: string) {
-        const actual = originalDirectory.prepare(sql);
-        return sql.startsWith("SELECT(strftime('%Y-%m-%dT%H:%M:%f','now')")
-          ? {
-              bind: (...values: unknown[]) => actual.bind(...values),
-              first: async <Row>() => ({ now: future }) as Row,
-              all: <Row>() => actual.all<Row>(),
-              run: () => actual.run(),
-            }
-          : actual;
-      },
-      batch: (statements: Parameters<typeof originalDirectory.batch>[0]) =>
-        originalDirectory.batch(statements),
-    };
+    const sweepDirectory = withSweepClock(p.ctx.directory, future);
     // The earlier reservation is swept first; the second stays open across the price change.
     expect(
       await sweepBrowser(

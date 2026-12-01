@@ -1,5 +1,23 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants as fsConstants,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { Miniflare } from "miniflare";
@@ -11,6 +29,192 @@ import { coreBootstrapWorker, initializeCoreFixture } from "./core-bootstrap.js"
 
 const MIGRATIONS = new URL("../../migrations/", import.meta.url);
 const REPOSITORY = fileURLToPath(new URL("../../../../", import.meta.url));
+function readMiniflareVersion(): string {
+  try {
+    const resolved = fileURLToPath(import.meta.resolve("miniflare/package.json"));
+    const pkg = JSON.parse(readFileSync(resolved, "utf8")) as { version?: string };
+    if (typeof pkg.version === "string" && pkg.version !== "") return pkg.version;
+  } catch {
+    // Fallback to declared control-store pin if bundled outside node_modules.
+  }
+  try {
+    const pkg = JSON.parse(
+      readFileSync(path.join(REPOSITORY, "apps/control-store/package.json"), "utf8"),
+    ) as { devDependencies?: Record<string, string>; dependencies?: Record<string, string> };
+    return pkg.devDependencies?.["miniflare"] ?? pkg.dependencies?.["miniflare"] ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+const MINIFLARE_VERSION = readMiniflareVersion();
+const migrationFilesCache = new Map<MigrationKind, readonly { name: string; sql: string }[]>();
+const templateDirPromises = new Map<string, Promise<string>>();
+const sweptRoots = new Set<string>();
+const activeRunDirs = new Set<string>();
+let exitCleanupRegistered = false;
+
+function registerExitCleanup(): void {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const dir of activeRunDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of leaked per-test D1 directories on abnormal exit.
+      }
+    }
+    activeRunDirs.clear();
+  });
+}
+
+function ephemeralFixtureRoot(): string {
+  const override = process.env["OHMYHOST_D1_TMPDIR"];
+  if (override !== undefined && override.trim() !== "") return override.trim();
+  if (process.platform === "linux") {
+    try {
+      accessSync("/dev/shm", fsConstants.W_OK);
+      return "/dev/shm/ohmyho-d1-fixtures";
+    } catch {
+      // Fall back to os.tmpdir() when /dev/shm is unavailable.
+    }
+  }
+  return path.join(tmpdir(), "ohmyho-d1-fixtures");
+}
+
+function coreTemplateDigest(
+  files: readonly { name: string; sql: string }[],
+  activated: boolean,
+): string {
+  const hash = createHash("sha256");
+  hash.update(
+    `core-d1-template:v2:miniflare=${MINIFLARE_VERSION}:activated=${activated ? "1" : "0"}\n`,
+  );
+  if (activated) {
+    hash.update(activateTestCore.toString());
+    hash.update("\0");
+  }
+  for (const file of files) {
+    hash.update(file.name);
+    hash.update("\0");
+    hash.update(file.sql);
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 24);
+}
+
+function touchTemplateDir(dir: string): void {
+  try {
+    const now = new Date();
+    utimesSync(dir, now, now);
+  } catch {
+    // Best-effort mtime refresh so active templates stay protected from eviction.
+  }
+}
+
+async function ensureCoreTemplateDir(activated: boolean): Promise<string> {
+  const files = migrationFiles("core");
+  const digest = coreTemplateDigest(files, activated);
+  const siblingDigest = coreTemplateDigest(files, !activated);
+  const root = ephemeralFixtureRoot();
+  const templateDir = path.join(root, `tpl-${digest}`);
+  const keepNames = new Set([`tpl-${digest}`, `tpl-${siblingDigest}`]);
+  const readyMarker = path.join(templateDir, ".ready");
+  if (!sweptRoots.has(root)) {
+    sweptRoots.add(root);
+    evictStaleEntries(root, keepNames);
+  }
+  if (existsSync(readyMarker)) {
+    touchTemplateDir(templateDir);
+    return templateDir;
+  }
+
+  const inflight = templateDirPromises.get(templateDir);
+  if (inflight !== undefined) return inflight;
+
+  const build = (async (): Promise<string> => {
+    mkdirSync(root, { recursive: true });
+    if (existsSync(readyMarker)) {
+      touchTemplateDir(templateDir);
+      return templateDir;
+    }
+
+    const stagingDir = path.join(root, `staging-${digest}-${String(process.pid)}-${randomUUID()}`);
+    mkdirSync(stagingDir, { recursive: true });
+    const miniflare = new Miniflare({
+      modules: true,
+      script: coreBootstrapWorker,
+      d1Databases: { CONTROL_CORE: "core" },
+      d1Persist: stagingDir,
+    });
+    let disposed = false;
+    try {
+      await initializeCoreFixture(miniflare, () => files, activated ? activateTestCore : undefined);
+      await miniflare.dispose();
+      disposed = true;
+    } catch (error) {
+      if (!disposed) {
+        await miniflare.dispose().catch(() => undefined);
+      }
+      rmSync(stagingDir, { recursive: true, force: true });
+      throw error;
+    }
+
+    // Mark complete only after Miniflare cleanly flushed and closed SQLite.
+    writeFileSync(path.join(stagingDir, ".ready"), "ok\n");
+    try {
+      renameSync(stagingDir, templateDir);
+      evictStaleEntries(root, keepNames);
+    } catch {
+      rmSync(stagingDir, { recursive: true, force: true });
+      if (!existsSync(readyMarker)) {
+        throw new Error(`Core D1 template publish failed for ${templateDir}`);
+      }
+    }
+    touchTemplateDir(templateDir);
+    return templateDir;
+  })();
+
+  templateDirPromises.set(templateDir, build);
+  try {
+    return await build;
+  } finally {
+    templateDirPromises.delete(templateDir);
+  }
+}
+
+function evictStaleEntries(root: string, keepNames: ReadonlySet<string>): void {
+  const templateCutoffMs = Date.now() - 30 * 60 * 1000;
+  const orphanCutoffMs = Date.now() - 60 * 60 * 1000;
+  try {
+    const names = readdirSync(root);
+    const templates: { full: string; mtimeMs: number }[] = [];
+    for (const name of names) {
+      if (keepNames.has(name)) continue;
+      const full = path.join(root, name);
+      let mtimeMs: number;
+      try {
+        mtimeMs = statSync(full).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (name.startsWith("tpl-")) {
+        templates.push({ full, mtimeMs });
+      } else if (
+        (name.startsWith("staging-") || name.startsWith("run-")) &&
+        mtimeMs < orphanCutoffMs
+      ) {
+        rmSync(full, { recursive: true, force: true });
+      }
+    }
+    templates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const entry of templates.slice(2)) {
+      if (entry.mtimeMs < templateCutoffMs) rmSync(entry.full, { recursive: true, force: true });
+    }
+  } catch {
+    // Best-effort cleanup of old schema templates and abandoned run directories in /dev/shm or tmpdir.
+  }
+}
 
 export type MigrationKind = "core" | "directory" | "shard";
 
@@ -33,11 +237,13 @@ export interface TestControl {
 }
 
 export function migrationFiles(kind: MigrationKind): { name: string; sql: string }[] {
+  const cached = migrationFilesCache.get(kind);
+  if (cached !== undefined) return cached.map((entry) => ({ ...entry }));
   const dir = new URL(`${kind}/`, MIGRATIONS);
   // The shared checkout may retain explicitly ignored work from parked branches. Such files
   // are not part of this candidate's schema. Include every tracked migration and every new,
   // non-ignored migration, using the same source boundary as the verification runner.
-  return execFileSync(
+  const loaded = execFileSync(
     "git",
     [
       "ls-files",
@@ -51,10 +257,12 @@ export function migrationFiles(kind: MigrationKind): { name: string; sql: string
     { cwd: REPOSITORY, encoding: "utf8" },
   )
     .split("\0")
-    .map((path) => path.slice(path.lastIndexOf("/") + 1))
+    .map((entry) => entry.slice(entry.lastIndexOf("/") + 1))
     .filter((name) => name.endsWith(".sql"))
     .sort()
     .map((name) => ({ name, sql: readFileSync(new URL(name, dir), "utf8") }));
+  migrationFilesCache.set(kind, loaded);
+  return loaded.map((entry) => ({ ...entry }));
 }
 
 /** Applies every migration of one kind statement by statement, the way D1 itself executes them. */
@@ -97,6 +305,70 @@ export async function createTestControl(
   aliases = 2,
   options: { readonly activated?: boolean } = {},
 ): Promise<TestControl> {
+  const activated = options.activated !== false;
+  if (process.env["OHMYHOST_D1_TEMPLATE"] !== "0") {
+    registerExitCleanup();
+    const templateDir = await ensureCoreTemplateDir(activated);
+    const root = ephemeralFixtureRoot();
+    mkdirSync(root, { recursive: true });
+    const runDir = mkdtempSync(path.join(root, "run-"));
+    activeRunDirs.add(runDir);
+    let miniflare: Miniflare | undefined;
+    try {
+      cpSync(templateDir, runDir, {
+        recursive: true,
+        filter: (source) => path.basename(source) !== ".ready",
+      });
+      miniflare = new Miniflare({
+        modules: true,
+        script: coreBootstrapWorker,
+        d1Databases: { CONTROL_CORE: "core" },
+        d1Persist: runDir,
+      });
+      const core = (await miniflare.getD1Database("CONTROL_CORE")) as unknown as D1Database;
+      const instance = miniflare;
+      return {
+        core,
+        bindings: {
+          CONTROL_CORE: core,
+          CONTROL_NATIVE_AUTH_LAUNCH_POLICY: '{"mode":"password-general-availability"}',
+        },
+        directory: core,
+        shards: Object.fromEntries(
+          Array.from({ length: aliases }, (_, index) => [shardBinding(index), core]),
+        ),
+        dispose: async () => {
+          try {
+            await instance.dispose();
+          } finally {
+            activeRunDirs.delete(runDir);
+            rmSync(runDir, { recursive: true, force: true });
+          }
+        },
+      };
+    } catch (error) {
+      let disposeError: unknown;
+      try {
+        await miniflare?.dispose();
+      } catch (cleanupError) {
+        disposeError = cleanupError;
+      } finally {
+        activeRunDirs.delete(runDir);
+        rmSync(runDir, { recursive: true, force: true });
+      }
+      if (disposeError !== undefined) {
+        throw new AggregateError(
+          [error, disposeError],
+          "Core D1 fixture clone and disposal failed",
+          {
+            cause: error,
+          },
+        );
+      }
+      throw error;
+    }
+  }
+
   const miniflare = new Miniflare({
     modules: true,
     script: coreBootstrapWorker,
@@ -106,7 +378,7 @@ export async function createTestControl(
   const core = await initializeCoreFixture(
     miniflare,
     () => migrationFiles("core"),
-    options.activated === false ? undefined : activateTestCore,
+    activated ? activateTestCore : undefined,
   );
   return {
     core,

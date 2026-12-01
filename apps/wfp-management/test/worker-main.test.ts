@@ -494,6 +494,23 @@ describe("WFP management Worker entrypoints", () => {
     expect(serialized).not.toContain("index.html");
     expect(serialized).toContain("runtime-only-secret");
 
+    const authorizeManifest = vi.fn(async ({ environmentId }: { environmentId: string }) => ({
+      authorized: environmentId === PROD_ENVIRONMENT,
+    }));
+    workerState.env = { ...bindings, RUNTIME_SECRET_AUTHORITY: { authorizeManifest } };
+    const scopedService = new WfpManagementService({} as never, workerState.env as never);
+    const providerCalls = invokeWfp.mock.calls.length;
+    await expect(scopedService.stageVerifiedArtifact(stageInput as never)).rejects.toMatchObject({
+      code: "invalid_wfp_management_input",
+    });
+    expect(authorizeManifest).toHaveBeenCalledExactlyOnceWith({
+      organizationId: ORGANIZATION,
+      projectId: PROJECT,
+      environmentId: ENVIRONMENT,
+      secrets: [{ name: "API_TOKEN", revision: 1 }],
+    });
+    expect(invokeWfp).toHaveBeenCalledTimes(providerCalls);
+
     const browser = {
       connect: ["https://browser.example.test", "wss://browser.example.test"],
       scripts: ["https://browser.example.test"],
@@ -1103,8 +1120,7 @@ describe("WFP management Worker entrypoints", () => {
     expect(JSON.stringify(result)).not.toContain("private body");
     expect(dispatchFetch).toHaveBeenCalledTimes(4);
 
-    // A CPU-limit exception is deterministic and the gateway explains it with the same sentence,
-    // so the verdict is the explained unhealthy one, not an unknown that needs reconciliation.
+    // The private probe uses the same non-specific resource-limit response as the gateway.
     dispatchFetch.mockClear();
     invokeWfp.mockResolvedValueOnce({
       status: "activated",
@@ -1119,10 +1135,10 @@ describe("WFP management Worker entrypoints", () => {
       status: "unhealthy",
       gateway: gatewayReceipt,
       health: {
-        status: 429,
+        status: 503,
         path: "/",
         excerpt:
-          "Runtime limit exceeded: this request used more than 50 ms of CPU time. This is not a rate limit; reduce the work per request.",
+          "Runtime resource limit exceeded: the Worker may have run out of CPU time or memory.",
         truncated: false,
       },
     });

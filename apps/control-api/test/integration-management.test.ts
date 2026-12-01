@@ -252,3 +252,79 @@ test("management returns bounded metadata, preserves caller authority and never 
     mutationAuthority: { kind: "session", sessionId: "session_owner" },
   });
 });
+
+test("a plugin import and action binding use the proof of the target project", async () => {
+  const organizationId = "01K00000000000000000000001",
+    projectId = "01K00000000000000000000002",
+    environmentId = "01K00000000000000000000003",
+    grantId = "01K00000000000000000000004",
+    importId = "01K00000000000000000000005";
+  const principal = {
+    actorId: "user:user_owner",
+    authorizationPrincipal: { kind: "user" },
+    connectUser: { userId: "user_owner" },
+  } as unknown as AuthenticatedPrincipal;
+  const scopes: unknown[] = [];
+  const saved: unknown[] = [];
+  const proof = {
+    grantId: "00000000-0000-4000-8000-000000000001",
+    clientId: "client_plugin",
+    consentHash: "a".repeat(64),
+    action: "integrations:manage" as const,
+  };
+  const port = createIntegrationManagement({
+    origin: "https://dev.app.ohmyho.st",
+    secret: "x".repeat(32),
+    registration: "make-development-1",
+    resolveOrganization: async () => organizationId,
+    store: {
+      async createConnectionImport(value: unknown) {
+        saved.push(value);
+        return { importId };
+      },
+      async createMakeActionBinding(value: unknown) {
+        saved.push(value);
+        return { bindingId: (value as { bindingId: string }).bindingId };
+      },
+    } as never,
+    broker: {
+      async listConnectionCatalog() {
+        return { organizations: [], teams: [], connections: [{ id: 3, name: "CRM" }] };
+      },
+    } as never,
+    readiness: async () => true,
+    delegation: async (...args: unknown[]) => {
+      scopes.push(args[2]);
+      return proof;
+    },
+  });
+  if (!port.importConnection || !port.bindMakeAction) throw new Error("Missing methods");
+  await port.importConnection({
+    organizationId,
+    principal,
+    grantId,
+    projectId,
+    environmentId,
+    providerOrganizationId: 1,
+    teamId: 2,
+    connectionId: 3,
+    idempotencyKey: "import-one",
+  });
+  await port.bindMakeAction({
+    organizationId,
+    principal,
+    projectId,
+    environmentId,
+    importId,
+    idempotencyKey: "bind-one",
+    action: { kind: "endpoint", appName: "google-sheets", appVersion: 2, endpointName: "list" },
+  });
+  expect(scopes).toEqual([
+    { projectId, environmentId },
+    { projectId, environmentId },
+  ]);
+  expect(saved).toMatchObject([
+    { mutationAuthority: { kind: "mcp", grantId: proof.grantId } },
+    { mutationAuthority: { kind: "mcp", grantId: proof.grantId } },
+  ]);
+});

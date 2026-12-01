@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { CatalogContext } from "../common.js";
 import { instant, newUlid, routeOrganization, ulid } from "../common.js";
 import { guard } from "../../guards.js";
-import { nativeAuthLaunchAllowed } from "../identity/native-auth-launch-policy.js";
+import { assertNativeAuthLaunchAllowed } from "../identity/native-auth-launch-policy.js";
 import { nativeAuthEffectGuards } from "../identity/native-auth-resource-operations.js";
 import { readNativeAuthRegistration } from "../identity/native-auth-registration.js";
 import { authorizePreviewRuntime } from "./runtime.js";
@@ -96,12 +96,12 @@ export async function queuePreviewNativePreparation(context: CatalogContext, raw
   if (
     !current ||
     !row ||
-    !nativeAuthLaunchAllowed(context, current.organizationId, current.projectId) ||
-    !current.paidUntil ||
-    current.paidUntil <= now ||
+    current.rowVersion !== row["row_version"] ||
     JSON.stringify(current.targetSource) !== JSON.stringify(i.source)
   )
     fail("native_prepare_unavailable");
+  assertNativeAuthLaunchAllowed(context, current.organizationId, current.projectId);
+  if (!current.paidUntil || current.paidUntil <= now) throw new Error("paid_plan_required");
   const operationId = newUlid(),
     claimId = newUlid();
   await db.batch([

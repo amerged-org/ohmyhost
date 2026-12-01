@@ -19,7 +19,7 @@ import {
   GithubProviderUncertainError,
 } from "./errors.js";
 import { requestGithubInstallationToken } from "./installation-token.js";
-import { readBoundedProviderText } from "./provider-json.js";
+import { classifyGithubRepositoryResponse, readBoundedProviderText } from "./provider-json.js";
 import { StreamingSha256 } from "./sha256.js";
 import { isLowercaseNonzeroSha, requireSafePositiveInteger } from "./validation.js";
 
@@ -177,12 +177,16 @@ function committedReceiptMatches(
   );
 }
 
-function remainingTimeout(input: CreateGitHubSourceArchiveProviderInput, deadline: Date): number {
+function remainingTimeout(
+  input: CreateGitHubSourceArchiveProviderInput,
+  deadline: Date,
+  limit = input.requestTimeoutMs,
+): number {
   const remaining = deadline.getTime() - input.clock.now().getTime();
   if (!Number.isFinite(remaining) || remaining <= 0) {
     throw new GithubProviderTransportError("github_request_timeout");
   }
-  return Math.max(1, Math.min(input.requestTimeoutMs, Math.floor(remaining)));
+  return Math.max(1, Math.min(limit, Math.floor(remaining)));
 }
 
 async function githubRequest(
@@ -190,8 +194,9 @@ async function githubRequest(
   deadline: Date,
   url: string,
   init: RequestInit,
+  timeoutLimit?: number,
 ): Promise<Readonly<{ response: Response; signal: AbortSignal }>> {
-  const signal = AbortSignal.timeout(remainingTimeout(input, deadline));
+  const signal = AbortSignal.timeout(remainingTimeout(input, deadline, timeoutLimit));
   try {
     return { response: await input.fetch(url, { ...init, signal }), signal };
   } catch {
@@ -223,14 +228,15 @@ async function resolveExactCommit(
     `https://api.github.com/repos/${repositoryPath}/commits/${source.requestedCommitSha}`,
     {
       method: "GET",
+      redirect: "manual",
       headers: {
         ...githubHeaders(token, input.userAgent),
         Accept: "application/vnd.github.sha",
       },
     },
   );
-  if (response.status === 422) throw new GithubProviderInputError("requested_commit_not_found");
-  if (response.status !== 200) classifyGithubResponse(response, false);
+  if (response.status !== 200)
+    await classifyGithubRepositoryResponse(response, { commitSha: source.requestedCommitSha });
   const resolvedSha = await readBoundedProviderText(response, EXACT_COMMIT_SHA_BYTES).catch(
     (error: unknown) => {
       if (signal.aborted) throw new GithubProviderTransportError("github_request_timeout");
@@ -289,6 +295,8 @@ async function archiveRedirect(
     `https://api.github.com/repos/${repositoryPath}/tarball/${source.requestedCommitSha}`,
     { method: "GET", headers: githubHeaders(token, input.userAgent), redirect: "manual" },
   );
+  if (response.status === 301 || response.status >= 400)
+    await classifyGithubRepositoryResponse(response, "archive");
   return exactRedirect(response, source);
 }
 
@@ -299,9 +307,7 @@ function declaredArchiveLength(response: Response, maximumBytes: number): number
     throw new GithubProviderContractError("archive_content_length_invalid");
   }
   const length = Number(value);
-  if (!Number.isSafeInteger(length) || length > maximumBytes) {
-    throw new GithubProviderContractError("archive_content_length_invalid");
-  }
+  if (length > maximumBytes) throw new GithubProviderContractError("archive_stream_too_large");
   return length;
 }
 
@@ -329,6 +335,7 @@ async function streamArchive(
       await writer.write(result.value);
     }
   } catch (error) {
+    void reader.cancel().catch(() => undefined);
     if (error instanceof GithubProviderContractError) throw error;
     if (signal.aborted) throw new GithubProviderTransportError("github_request_timeout");
     throw error;
@@ -407,11 +414,18 @@ export function createGitHubSourceArchiveProvider(
       const writer = await sink.begin(input.identity);
       let metadata: SourceArchiveCommit;
       try {
-        const { response, signal } = await githubRequest(dependencies, input.deadline, redirect, {
-          method: "GET",
-          headers: { Accept: "application/octet-stream", "User-Agent": dependencies.userAgent },
-          redirect: "manual",
-        });
+        // Codeload prepares and streams the archive under the remaining acquisition deadline.
+        const { response, signal } = await githubRequest(
+          dependencies,
+          input.deadline,
+          redirect,
+          {
+            method: "GET",
+            headers: { Accept: "application/octet-stream", "User-Agent": dependencies.userAgent },
+            redirect: "manual",
+          },
+          Number.POSITIVE_INFINITY,
+        );
         if (response.status !== 200) classifyGithubResponse(response, false);
         metadata = {
           archiveFormat: "tar.gz",

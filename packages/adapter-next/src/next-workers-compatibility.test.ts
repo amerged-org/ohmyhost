@@ -163,7 +163,7 @@ describe("Next.js Workers compatibility analysis", () => {
     ).toEqual(["pages/api/report.js", "proxy.ts", "src/app/page.tsx"]);
     expect(() =>
       analyzeNextWorkersCompatibility([
-        { path: "src/app/page.tsx", source: "x".repeat(256 * 1024 + 1) },
+        { path: "src/app/page.tsx", source: "x".repeat(1024 * 1024 + 1) },
       ]),
     ).toThrow("exceeds inspection limits");
     expect(() =>

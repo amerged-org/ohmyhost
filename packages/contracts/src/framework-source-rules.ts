@@ -15,9 +15,11 @@ import {
   frameworkVersionDiagnostic,
   isResolvedFrameworkVersion,
   managedCustomerAuthAdmissionIssue,
+  PACKAGE_MANAGER_CONTRACTS,
   parseFrameworkConversionDiagnostic,
   resolveFrameworkConfig,
   resolvePackageManager,
+  type ConfigurationExample,
   type FrameworkConversionDiagnostic,
   type FrameworkVersionAdmission,
   type FrameworkVersionPackage,
@@ -124,6 +126,85 @@ const BUILD_OUTPUTS: Readonly<Partial<Record<FrameworkSourceFramework, string>>>
   "vite-static": "dist",
   "tanstack-start": "dist/client",
 });
+/** Picks a minimal configuration from the manifest, lockfile and inspected framework config. */
+export function detectConfigurationExample(
+  files: readonly string[],
+  inspection: ReadonlyMap<string, string | null>,
+  requestedMode: unknown,
+): ConfigurationExample | null {
+  const manifest = parsePackageManifest(inspection.get(PACKAGE_MANIFEST));
+  if (manifest === null) return null;
+  try {
+    const { manager: package_manager } = resolvePackageManager({
+      packageManager: packageManagerDeclaration(manifest),
+      files,
+    });
+    const family = classifyFrameworkFamily(declaredDependencyNames(manifest));
+    if (
+      requestedMode === "functions" ||
+      (family === "unknown" && files.includes(WORKER_MODULE_PATH))
+    )
+      return { framework: "functions", package_manager, runtime: "functions" };
+    if (family === "nextjs") return { framework: family, package_manager, runtime: "edge" };
+    if (family === "astro") {
+      const path = resolveFrameworkConfig("astro.config", files);
+      const text = path === null ? null : (inspection.get(path) ?? null);
+      const runtime =
+        path !== null && text !== null && astroConfigFindings(text, path, "edge").length === 0
+          ? "edge"
+          : "static";
+      return { framework: family, package_manager, runtime };
+    }
+    if (family === "tanstack-start") {
+      const path = resolveFrameworkConfig("vite.config", files);
+      const text = path === null ? null : (inspection.get(path) ?? null);
+      const runtime =
+        (text === null ? null : tanStackViteConfigRuntime(text)) ??
+        (requestedMode === "edge" ? "edge" : "static");
+      return { framework: family, package_manager, runtime };
+    }
+    if (family === "vite")
+      return {
+        framework: "vite-static",
+        package_manager,
+        runtime:
+          requestedMode === "edge" && files.includes(VITE_COMPANION_ENTRY_PATH) ? "edge" : "static",
+      };
+    return null;
+  } catch (error) {
+    if (error instanceof FrameworkAdmissionError) return null;
+    throw error;
+  }
+}
+
+export function renderConfigurationExample(example: ConfigurationExample): string {
+  const { framework, package_manager, runtime } = example;
+  const { installCommand, buildCommand } = PACKAGE_MANAGER_CONTRACTS[package_manager];
+  const output =
+    framework === "nextjs" ? ".open-next/assets" : frameworkBuildOutput(framework, runtime);
+  return [
+    "version: 1",
+    "project: example-app",
+    "build:",
+    `  install: ${installCommand}`,
+    ...(runtime === "functions" ? [] : [`  command: ${buildCommand}`, `  output: ${output}`]),
+    "runtime:",
+    `  mode: ${runtime}`,
+    "",
+  ].join("\n");
+}
+
+function frameworkBuildOutput(
+  framework: FrameworkSourceFramework,
+  mode: string,
+): string | undefined {
+  return framework === "astro"
+    ? mode === "edge"
+      ? "dist/client"
+      : "dist"
+    : BUILD_OUTPUTS[framework];
+}
+
 const REQUIRED_CONFIG_PATHS: Readonly<Partial<Record<FrameworkSourceFramework, string>>> =
   Object.freeze({
     astro: "astro.config.mjs",
@@ -233,7 +314,8 @@ export function viteCompanionRequired(configuration: OhmyhostConfig): boolean {
 
 /**
  * The admission of every governed framework package the application declares where the framework
- * needs it. The lockfile resolution decides when the lockfile names one; otherwise the declaration.
+ * needs it. A pnpm v9 importer with a stale specifier leaves the decision to the declaration.
+ * The installed-version check still runs before the framework starts.
  */
 export function frameworkVersionAdmissions(
   framework: FrameworkSourceFramework,
@@ -241,7 +323,7 @@ export function frameworkVersionAdmissions(
   lockfile: FrameworkSourceLockfile | null,
 ): readonly FrameworkVersionAdmission[] {
   const admissions: FrameworkVersionAdmission[] = [];
-  let locked: ((packageName: string) => string | null) | undefined;
+  let locked: ReturnType<typeof lockedPackageVersions> | undefined;
   for (const [name, placement] of framework === "astro" &&
   declaredDependency(manifest, "@astrojs/cloudflare", "build") !== null
     ? [...REQUIRED_DEPENDENCIES.astro, ["@astrojs/cloudflare", "build"] as const]
@@ -250,7 +332,7 @@ export function frameworkVersionAdmissions(
     const declared = declaredDependency(manifest, name, placement);
     if (declared === null) continue;
     locked ??= lockfile === null ? () => null : lockedPackageVersions(lockfile);
-    admissions.push(classifyFrameworkVersion(name, declared, locked(name)));
+    admissions.push(classifyFrameworkVersion(name, declared, locked(name, declared)));
   }
   return Object.freeze(admissions);
 }
@@ -265,7 +347,7 @@ export function frameworkVersionAdmissions(
  */
 export function lockedPackageVersions(
   lockfile: Readonly<{ name: string; text: string }>,
-): (packageName: string) => string | null {
+): (packageName: string, declared?: string) => string | null {
   const { name, text } = lockfile;
   const npm = name === "package-lock.json";
   if (
@@ -275,10 +357,10 @@ export function lockedPackageVersions(
   )
     return () => null;
   const document = npm ? parseJsonLockfile(text) : parsePnpmLockfileHead(text);
-  return (packageName) => {
+  return (packageName, declared) => {
     const version = npm
       ? npmLockedVersion(document, packageName)
-      : pnpmLockedVersion(document, packageName);
+      : pnpmLockedVersion(document, packageName, declared);
     return isResolvedFrameworkVersion(version) ? version : null;
   };
 }
@@ -726,12 +808,7 @@ function configurationFindings(input: FrameworkSourceRuleInput): FrameworkConver
     (build.ssg_cache_max_mib !== undefined || build.next_revalidate_path === true)
   )
     findings.push(diagnostic({ code: "build_option_unsupported", path: REPOSITORY_CONFIG }));
-  const output =
-    framework === "astro"
-      ? configuration.runtime.mode === "edge"
-        ? "dist/client"
-        : "dist"
-      : BUILD_OUTPUTS[framework];
+  const output = frameworkBuildOutput(framework, configuration.runtime.mode);
   if (build !== null && output !== undefined && build.output !== output)
     findings.push(
       diagnostic({ code: "build_output_unsupported", path: REPOSITORY_CONFIG, framework }),
@@ -951,7 +1028,7 @@ function npmLockedVersion(document: unknown, packageName: string): unknown {
     : null;
 }
 
-function pnpmLockedVersion(document: unknown, packageName: string): unknown {
+function pnpmLockedVersion(document: unknown, packageName: string, declared?: string): unknown {
   if (!isRecord(document)) return null;
   const lockfileVersion = document["lockfileVersion"];
   if (typeof lockfileVersion !== "string" || !PNPM_LOCKFILE_VERSION.test(lockfileVersion))
@@ -967,9 +1044,15 @@ function pnpmLockedVersion(document: unknown, packageName: string): unknown {
     const dependencies = root[group];
     if (!isRecord(dependencies) || !Object.hasOwn(dependencies, packageName)) continue;
     const entry = dependencies[packageName];
-    return isRecord(entry) && typeof entry["version"] === "string"
-      ? (PNPM_RESOLVED_VERSION.exec(entry["version"])?.[1] ?? null)
-      : null;
+    if (!isRecord(entry) || typeof entry["version"] !== "string") return null;
+    if (
+      lockfileVersion === "9.0" &&
+      declared !== undefined &&
+      typeof entry["specifier"] === "string" &&
+      entry["specifier"] !== declared
+    )
+      return null;
+    return PNPM_RESOLVED_VERSION.exec(entry["version"])?.[1] ?? null;
   }
   return null;
 }

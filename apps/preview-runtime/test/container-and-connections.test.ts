@@ -104,7 +104,7 @@ it("launches pinned commands directly in the selected project VM with bounded co
   ).toBe(true);
   const install = calls.find((call) => call.command.includes("--ignore-pnpmfile"));
   if (!source.install) throw new Error("missing install plan");
-  expect(install?.command).toEqual(installArgv(source.install));
+  expect(install?.command.slice(5)).toEqual(installArgv(source.install));
   expect(install?.options).toMatchObject({
     user: "10001:10001",
     cwd: "/workspace/app/apps/web",
@@ -157,6 +157,7 @@ it("launches pinned commands directly in the selected project VM with bounded co
             "--",
             "npm",
             "ci",
+            "--prefix=/workspace/app",
             "--cache=/workspace/home/npm-cache",
             "--prefer-offline",
             "--ignore-scripts",
@@ -189,6 +190,46 @@ it("launches pinned commands directly in the selected project VM with bounded co
   for (const call of calls) expect(call.options.signal?.aborted).toBe(call === serve);
 });
 
+it("runs the shared install once and bounds the seed and install by one deadline", async () => {
+  const source = {
+    install: { applicationRoot: ".", manager: "pnpm", version: "10.28.2" },
+  } as PreviewSourceResult;
+  for (const [status, message] of [
+    [20, "preview_install_lockfile_outdated"],
+    [21, "preview_install_lockfile_update_failed"],
+    [22, "preview_install_lockfile_update_refused"],
+    [125, "preview_container_command_failed"],
+  ] as const) {
+    const exec = vi.fn<PreviewContainer["exec"]>(async (command) => ({
+      stdin: null,
+      exitCode: Promise.resolve(command[0] === "/bin/sh" ? 0 : status),
+    }));
+    await expect(
+      installDependencies({ exec } as unknown as PreviewContainer, source),
+    ).rejects.toThrow(message);
+    expect(exec).toHaveBeenCalledTimes(2);
+    expect(exec.mock.calls[1]?.[0].slice(2, 5)).toEqual(["install", "pnpm", "preview"]);
+    expect(exec.mock.calls[1]?.[1]).toMatchObject({ stdout: "ignore", stderr: "ignore" });
+  }
+  vi.useFakeTimers();
+  try {
+    const exec = vi.fn<PreviewContainer["exec"]>(async (command) => ({
+      stdin: null,
+      exitCode: new Promise((resolve) => {
+        if (command[0] === "/bin/sh") setTimeout(() => resolve(0), 90_000);
+      }),
+    }));
+    const result = expect(
+      installDependencies({ exec } as unknown as PreviewContainer, source),
+    ).rejects.toThrow("preview_install_timeout");
+    await vi.advanceTimersByTimeAsync(240_000);
+    await result;
+    expect(exec.mock.calls[1]?.[1].signal?.aborted).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("reports direct execution failures and cancels pending guest operations", async () => {
   const report = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const source = {
@@ -218,6 +259,7 @@ it("reports direct execution failures and cancels pending guest operations", asy
         return { fetch: async () => new Response(null, { status: 503 }) };
       },
     } as unknown as PreviewContainer;
+    await expect(prepareWorkspace(failing)).rejects.toThrow(/^preview_container_command_failed$/u);
     vi.useFakeTimers();
     const outcome = expect(startFramework(failing, "https://preview.example", ".")).rejects.toThrow(
       "preview_framework_failed",
@@ -486,6 +528,10 @@ it("keeps status and capability identity responses private", async () => {
   const headers = new Headers();
   headers.append("set-cookie", "safe=1; Path=/");
   headers.append("set-cookie", "unsafe=1; Domain=example.test");
+  headers.append("set-cookie", "__Host-omh_native_preview_fixture.session_token=fixture; Path=/");
+  headers.append("set-cookie", "  __Secure-OMH_NATIVE.session_token  =fixture; Path=/");
+  headers.append("set-cookie", "omh_native.session_token=fixture; Path=/");
+  headers.append("set-cookie", "nameless; Path=/");
   const connections = new PreviewConnections();
   const stream = new ReadableStream<Uint8Array>({
     cancel() {

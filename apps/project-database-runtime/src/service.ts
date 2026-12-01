@@ -1,4 +1,10 @@
 import { DatabaseError, types as postgresTypes, type ClientConfig } from "pg";
+import {
+  GUEST_DATABASE_LIMIT_MESSAGE,
+  GUEST_DATABASE_LIMIT_SQLSTATE,
+  GUEST_DATABASE_MAX_BYTES,
+  GUEST_DATABASE_MAX_TABLES,
+} from "@ohmyhost/contracts/previews";
 import { isWorkerPostgresDatabaseError } from "@ohmyhost/database";
 import { normalizeRlsIdentity } from "@ohmyhost/customer-runtime/database-rls";
 
@@ -36,6 +42,44 @@ export class ProjectDatabaseOutcomeUnknownError extends DatabaseError {
   public constructor() {
     super("database_transaction_outcome_unknown", 0, "error");
     this.code = "08007";
+  }
+}
+
+/** Deterministic per-draft Postgres limit for unclaimed guest previews (custom SQLSTATE OH001). */
+export class GuestDatabaseLimitError extends DatabaseError {
+  public constructor() {
+    super(GUEST_DATABASE_LIMIT_MESSAGE, 0, "error");
+    this.code = GUEST_DATABASE_LIMIT_SQLSTATE;
+  }
+}
+
+const GUEST_DATABASE_USAGE_SQL = `SELECT count(*)::int AS table_count,
+  COALESCE(sum(pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))), 0)::bigint AS total_bytes
+FROM pg_tables
+WHERE schemaname = 'public' AND tablename <> '_ohmyhost_migrations'`;
+
+const WRITE_SQL_COMMANDS = new Set([
+  "WITH",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "CREATE",
+  "ALTER",
+  "COPY",
+]);
+
+/** Enforces the 5-table / 5-MiB ceiling on unclaimed guest-pool Postgres databases before commit. */
+export async function assertGuestDatabaseWithinLimits(
+  client: ProjectDatabaseClient,
+): Promise<void> {
+  const usage = await client.query({ text: GUEST_DATABASE_USAGE_SQL, values: [] });
+  const row = usage.rows[0];
+  if (
+    Number(row?.["table_count"] ?? 0) > GUEST_DATABASE_MAX_TABLES ||
+    Number(row?.["total_bytes"] ?? 0) > GUEST_DATABASE_MAX_BYTES
+  ) {
+    throw new GuestDatabaseLimitError();
   }
 }
 
@@ -137,15 +181,18 @@ export async function executePreviewDatabase(
   input: unknown,
   authorize: () => Promise<void>,
   deadline: DatabaseOperationDeadline,
+  beforeCommit?: (client: ProjectDatabaseClient) => Promise<void>,
 ): Promise<ProjectDatabaseQueryResult | readonly ProjectDatabaseQueryResult[]> {
   if (!connectionString) throw new ProjectDatabaseInputError();
   const queries = operation === "query" ? [readStandaloneQuery(input)] : readTransaction(input);
   const query = queries[0] as ProjectDatabaseQuery;
   const first = leadingSqlWords(query.text)[0] ?? "";
+  const isWrite = WRITE_SQL_COMMANDS.has(first);
   const transactional =
     operation === "transaction" ||
     first === "WITH" ||
-    ["INSERT", "UPDATE", "DELETE", "MERGE"].includes(first);
+    ["INSERT", "UPDATE", "DELETE", "MERGE"].includes(first) ||
+    (beforeCommit !== undefined && isWrite);
   const results = await execute(
     connectionString,
     dependencies,
@@ -153,6 +200,7 @@ export async function executePreviewDatabase(
     transactional,
     authorize,
     deadline,
+    beforeCommit,
   );
   return operation === "query" ? (results[0] as ProjectDatabaseQueryResult) : results;
 }
@@ -202,6 +250,7 @@ export async function connectRlsProjectDatabase(
   identity: unknown,
   authorize: () => Promise<unknown>,
   clock: () => number = () => Date.now(),
+  beforeCommit?: (client: ProjectDatabaseClient) => Promise<void>,
 ): Promise<RlsProjectDatabaseConnection> {
   if (typeof connectionString !== "string" || connectionString.length === 0)
     throw new ProjectDatabaseInputError();
@@ -213,10 +262,12 @@ export async function connectRlsProjectDatabase(
   let status: "active" | "failed" | "committed" | "unknown" = "active";
   let transactionOpen = false;
   let released = false;
+  let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
   const settle = () => undefined;
   const release = async (destroy: boolean) => {
     if (released) return;
     released = true;
+    clearTimeout(lifetimeTimer);
     try {
       if (destroy && client.terminate) await client.terminate();
       else await client.end();
@@ -237,6 +288,11 @@ export async function connectRlsProjectDatabase(
       transactionOpen = false;
       await release(true);
     }
+  };
+  const abort = async () => {
+    if (status === "active") status = "failed";
+    transactionOpen = false;
+    await release(true);
   };
   client.on?.("error", () => {
     if (status === "active") status = "failed";
@@ -265,9 +321,13 @@ export async function connectRlsProjectDatabase(
   };
   try {
     await client.connect();
+    if (released) throw new ProjectDatabaseRlsError();
     openedAt = clock();
     lastUsedAt = openedAt;
+    lifetimeTimer = setTimeout(() => void abort().catch(settle), HELD_CONNECTION_MAX_LIFETIME_MS);
+    if (typeof lifetimeTimer === "object") lifetimeTimer.unref?.();
     await authorize();
+    if (released) throw new ProjectDatabaseRlsError();
     // Once BEGIN is dispatched its acknowledgement can be lost; cleanup must still roll back.
     transactionOpen = true;
     await control("BEGIN");
@@ -309,10 +369,18 @@ export async function connectRlsProjectDatabase(
           check();
           if (statements >= HELD_CONNECTION_MAX_STATEMENTS) throw new ProjectDatabaseInputError();
           const statement = readStandaloneQuery(input);
-          if (["CALL", "DO"].includes(leadingSqlWords(statement.text)[0] ?? ""))
+          if (
+            ["CREATE", "ALTER", "DROP", "DO", "CALL"].includes(
+              leadingSqlWords(statement.text)[0] ?? "",
+            )
+          )
             throw new ProjectDatabaseInputError();
+          rejectConfigurationCall(statement.text);
           statements += 1;
-          const result = await executeQuery(client, statement);
+          const result = await executeQuery(client, statement, true);
+          if (beforeCommit && WRITE_SQL_COMMANDS.has(leadingSqlWords(statement.text)[0] ?? "")) {
+            await beforeCommit(client);
+          }
           if (released) throw new ProjectDatabaseRlsError();
           return result;
         } catch (error) {
@@ -332,6 +400,7 @@ export async function connectRlsProjectDatabase(
           check();
           dispatched = true;
           const result = await control("COMMIT");
+          if (released) throw new ProjectDatabaseRlsError();
           transactionOpen = false;
           if (result.command !== "COMMIT") {
             status = "failed";
@@ -357,11 +426,7 @@ export async function connectRlsProjectDatabase(
       });
     },
     close: () => serial(rollback),
-    async abort() {
-      if (status === "active") status = "failed";
-      transactionOpen = false;
-      await release(true);
-    },
+    abort,
   });
 }
 
@@ -371,6 +436,7 @@ export async function connectBoundedProjectDatabase(
   slotKey: number,
   clock: () => number = () => Date.now(),
   authorize: () => Promise<unknown> = async () => undefined,
+  beforeCommit?: (client: ProjectDatabaseClient) => Promise<void>,
 ): Promise<BoundedProjectDatabaseConnection> {
   if (typeof connectionString !== "string" || connectionString.length === 0)
     throw new ProjectDatabaseInputError();
@@ -382,10 +448,23 @@ export async function connectBoundedProjectDatabase(
   let closed = false;
   let transactionOpen = false;
   const settle = () => undefined;
+  const abort = async () => {
+    if (closed) return;
+    closed = true;
+    transactionOpen = false;
+    clearTimeout(lifetimeTimer);
+    await (client.terminate ? client.terminate() : client.end());
+  };
+  const lifetimeTimer = setTimeout(
+    () => void abort().catch(settle),
+    HELD_CONNECTION_MAX_LIFETIME_MS,
+  );
+  if (typeof lifetimeTimer === "object") lifetimeTimer.unref?.();
   client.on?.("error", () => {
     // Server-side idle/lifetime expiry may arrive between RPC calls, with no pending query.
     closed = true;
     transactionOpen = false;
+    clearTimeout(lifetimeTimer);
     void client.end().catch(settle);
   });
   let pending = Promise.resolve();
@@ -394,22 +473,30 @@ export async function connectBoundedProjectDatabase(
     pending = result.then(settle, settle);
     return result;
   };
-  const query = (input: ProjectDatabaseQuery) => executeQuery(client, input, true);
+  const query = async (input: ProjectDatabaseQuery) => {
+    if (closed) throw new Error("project_database_connection_closed");
+    const result = await executeQuery(client, input, true);
+    if (closed) throw new Error("project_database_connection_closed");
+    return result;
+  };
   const control = (text: string) => query({ text, values: [] });
   const rollback = async () => {
     try {
-      await control("ROLLBACK");
+      if (!closed) await control("ROLLBACK");
     } finally {
       transactionOpen = false;
     }
   };
   const close = async () => {
     if (closed) return;
-    closed = true;
     try {
       if (transactionOpen) await rollback();
     } finally {
-      await client.end();
+      if (!closed) {
+        closed = true;
+        clearTimeout(lifetimeTimer);
+        await client.end();
+      }
     }
   };
   const acquire = async () => {
@@ -464,6 +551,7 @@ export async function connectBoundedProjectDatabase(
           if (closed) throw new Error("project_database_connection_closed");
           const statement = readQuery(input);
           await authorize();
+          rejectConfigurationCall(statement.text);
           const words = leadingSqlWords(statement.text);
           const first = words[0];
           const starts = first === "BEGIN" || (first === "START" && words[1] === "TRANSACTION");
@@ -471,8 +559,8 @@ export async function connectBoundedProjectDatabase(
           const finishes =
             ["COMMIT", "END", "ROLLBACK", "ABORT"].includes(first ?? "") && !rollsBackTo;
           if (
-            ["SET", "RESET", "DISCARD"].includes(first ?? "") ||
-            (first === "PREPARE" && words[1] === "TRANSACTION") ||
+            ["SET", "RESET", "DISCARD", "DO", "CALL", "PREPARE"].includes(first ?? "") ||
+            isRoutineDdl(words) ||
             (finishes && words.includes("CHAIN"))
           )
             throw new ProjectDatabaseInputError();
@@ -485,6 +573,18 @@ export async function connectBoundedProjectDatabase(
             first === "SAVEPOINT" ||
             first === "RELEASE"
           ) {
+            if (transactionOpen && beforeCommit && (first === "COMMIT" || first === "END")) {
+              try {
+                await beforeCommit(client);
+              } catch (error) {
+                try {
+                  await rollback();
+                } catch {
+                  await close().catch(settle);
+                }
+                throw error;
+              }
+            }
             const result = await query(statement);
             if (finishes) transactionOpen = false;
             return result;
@@ -493,6 +593,9 @@ export async function connectBoundedProjectDatabase(
           await begin({ text: "BEGIN", values: [] });
           try {
             const result = await query(statement);
+            if (beforeCommit && WRITE_SQL_COMMANDS.has(first ?? "")) {
+              await beforeCommit(client);
+            }
             await authorize();
             await control("COMMIT");
             transactionOpen = false;
@@ -512,31 +615,19 @@ export async function connectBoundedProjectDatabase(
       });
     },
     close: () => serial(close),
-    async abort() {
-      if (closed) return;
-      closed = true;
-      transactionOpen = false;
-      await (client.terminate ? client.terminate() : client.end());
-    },
+    abort,
   });
 }
 
-/** Transaction keywords may follow whitespace and nested PostgreSQL comments. The extended
- * query protocol independently rejects multiple statements before any of them executes. */
-function leadingSqlWords(text: string): readonly string[] {
-  const words: string[] = [];
-  let offset = 0;
-  while (offset < text.length && words.length < 6) {
-    if (/\s/u.test(text[offset] ?? "")) {
+/** Skip PostgreSQL whitespace and comments without changing the next significant token. */
+function skipSqlTrivia(text: string, offset: number): number {
+  while (offset < text.length) {
+    if (/[ \t\r\n\f\v]/u.test(text[offset] ?? "")) {
       offset += 1;
-      continue;
-    }
-    if (text.startsWith("--", offset)) {
-      const end = text.indexOf("\n", offset + 2);
-      offset = end < 0 ? text.length : end + 1;
-      continue;
-    }
-    if (text.startsWith("/*", offset)) {
+    } else if (text.startsWith("--", offset)) {
+      const end = text.slice(offset + 2).search(/[\r\n]/u);
+      offset = end < 0 ? text.length : offset + 2 + end;
+    } else if (text.startsWith("/*", offset)) {
       let depth = 1;
       offset += 2;
       while (offset < text.length && depth > 0) {
@@ -549,8 +640,17 @@ function leadingSqlWords(text: string): readonly string[] {
         } else offset += 1;
       }
       if (depth !== 0) throw new ProjectDatabaseInputError();
-      continue;
-    }
+    } else break;
+  }
+  return offset;
+}
+
+/** The extended query protocol rejects multiple statements before any of them executes. */
+function leadingSqlWords(text: string): readonly string[] {
+  const words: string[] = [];
+  let offset = 0;
+  while (offset < text.length && words.length < 6) {
+    offset = skipSqlTrivia(text, offset);
     if (words.length === 0 && text[offset] === ";") throw new ProjectDatabaseInputError();
     const word = /^[a-z_]+/iu.exec(text.slice(offset))?.[0];
     if (!word) break;
@@ -558,6 +658,44 @@ function leadingSqlWords(text: string): readonly string[] {
     offset += word.length;
   }
   return words;
+}
+
+function isRoutineDdl(words: readonly string[]): boolean {
+  const command = words[0];
+  if (command !== "CREATE" && command !== "ALTER" && command !== "DROP") return false;
+  let index = 1;
+  if (command === "CREATE") {
+    if (words[1] === "OR" && words[2] === "REPLACE") index += 2;
+    if (["TEMP", "TEMPORARY"].includes(words[index] ?? "")) index += 1;
+    if (words[index] === "CONSTRAINT") index += 1;
+  }
+  return ["AGGREGATE", "FUNCTION", "PROCEDURE", "ROUTINE", "TRIGGER", "EVENT"].includes(
+    words[index] ?? "",
+  );
+}
+
+/** Check significant tokens before dispatch. The runtime itself sets RLS claims through its private query path. */
+function rejectConfigurationCall(text: string): void {
+  const token =
+    /(?:[uU]&"|[eE]'(?:[^'\\]|''|\\[\s\S])*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|\$(?:[a-zA-Z_\u0080-\u{10ffff}][a-zA-Z_0-9\u0080-\u{10ffff}]*)?\$|[a-zA-Z_\u0080-\u{10ffff}][a-zA-Z_0-9$\u0080-\u{10ffff}]*|[\s\S])/uy;
+  let offset = skipSqlTrivia(text, 0);
+  let configuration = false;
+  while (offset < text.length) {
+    token.lastIndex = offset;
+    const word = token.exec(text)?.[0] ?? "";
+    offset += word.length;
+    if (configuration && word === "(") throw new ProjectDatabaseInputError();
+    // Unicode-escaped identifiers permit a custom escape character. Refuse that syntax on held connections.
+    if (word.toLowerCase() === 'u&"') throw new ProjectDatabaseInputError();
+    if (word.startsWith("$") && word.endsWith("$") && word.length > 1) {
+      const end = text.indexOf(word, offset);
+      if (end < 0) throw new ProjectDatabaseInputError();
+      offset = end + word.length;
+    }
+    const identifier = word.startsWith('"') ? word.slice(1, -1) : word.toLowerCase();
+    configuration = /^(?:set_config|query_to_xml(?:schema|_and_xmlschema)?)$/u.test(identifier);
+    offset = skipSqlTrivia(text, offset);
+  }
 }
 
 export async function connectProjectDatabase(
@@ -590,6 +728,7 @@ async function execute(
   transactional: boolean,
   authorize?: () => Promise<void>,
   deadline?: DatabaseOperationDeadline,
+  beforeCommit?: (client: ProjectDatabaseClient) => Promise<void>,
 ): Promise<readonly ProjectDatabaseQueryResult[]> {
   const client = dependencies.createClient(clientConfiguration(connectionString));
   let connected = false;
@@ -607,6 +746,7 @@ async function execute(
     const results: ProjectDatabaseQueryResult[] = [];
     for (const query of queries) results.push(await run(() => executeQuery(client, query)));
     if (transactional) {
+      if (beforeCommit) await run(() => beforeCommit(client));
       if (authorize) await run(authorize);
       await run(() => executeControl(client, "COMMIT"));
     }

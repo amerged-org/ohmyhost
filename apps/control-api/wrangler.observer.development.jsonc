@@ -223,7 +223,8 @@
     },
   ],
   "routes": [{ "pattern": "dev.app.ohmyho.st", "custom_domain": true }],
-  "tail_consumers": [{ "service": "ohmyho-diagnostic-tail-poc-private-fullstack" }],
+  // Fetch invocation events can include private OAuth query strings.
+  "tail_consumers": [],
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,

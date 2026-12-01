@@ -1,14 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { newUlid } from "../../src/catalog/common.js";
-import { ensureStatement } from "../../src/catalog/credit/account.js";
+import { ensureStatement, renewIfDue } from "../../src/catalog/credit/account.js";
 import { FREE_MONTHLY_MICROS, readAccount, runChargeOrg } from "../../src/catalog/credit/index.js";
 import { createControlStore } from "../../src/store.js";
 import { accountOf, all, credits, first, logOf, newOrganization } from "../credit/support.js";
 import { createTestControl, type TestControl } from "../support/control-d1.js";
 import { endPaid, makePaid } from "../support/credit-fixtures.js";
 import { clawBackReferralReward } from "../../src/catalog/billing/payment-referral-plan.js";
-import { ulidOf } from "../support/platform-fixtures.js";
+import { admitConsentingUser, ulidOf } from "../support/platform-fixtures.js";
 
 let control: TestControl;
 let store: ReturnType<typeof createControlStore>;
@@ -73,12 +73,12 @@ const recharge = (organizationId: string, extra: Record<string, unknown> = {}) =
 };
 const customerOf = (organizationId: string) => `cus_${organizationId}`;
 /** The Stripe customer of an organization, as the Billing Worker confirmed it. */
-async function withCustomer(organizationId: string) {
+async function withCustomer(organizationId: string, mode: "test" | "live" = "test") {
   await control.core
     .prepare(
-      "INSERT INTO stripe_billing_customers(organization_id, request_id, account_id, mode, created_by, created_at, provider_id, provider_confirmed_at) VALUES (?1, ?2, 'acct_payments', 'test', 'user:test', ?3, ?4, ?3)",
+      "INSERT INTO stripe_billing_customers(organization_id, request_id, account_id, mode, created_by, created_at, provider_id, provider_confirmed_at) VALUES (?1, ?2, 'acct_payments', ?5, 'user:test', ?3, ?4, ?3)",
     )
-    .bind(organizationId, newUlid(), STORED(NOW), customerOf(organizationId))
+    .bind(organizationId, newUlid(), STORED(NOW), customerOf(organizationId), mode)
     .run();
 }
 const observation = (
@@ -152,6 +152,56 @@ describe("a paid invoice", () => {
     });
     expect(await accountOf(control.core, org)).toEqual(before);
     expect(await logOf(control.core, org)).toEqual(log);
+  });
+
+  it("keeps Stripe grace access through month-end without renewing Paid credits", async () => {
+    const org = (await newOrganization(control)).organizationId;
+    await store.stripeBilling.grantStripePayment(invoice(org));
+    for (const now of ["2026-11-30T10:00:00.000Z", "2026-12-01T00:00:00.000Z"]) {
+      const plan = renewIfDue(control.core, { organizationId: org, now });
+      const read = await readAccount(control.core, org, now);
+      const written = plan.read(await control.core.batch(plan.statements));
+      expect(read).toMatchObject({ paid: true, monthlyMicros: 0 });
+      expect(written.account).toMatchObject({ paid: true, monthlyMicros: 0 });
+    }
+    const next = invoice(org, {
+      periodStart: "2026-11-30T09:00:00.000Z",
+      periodEnd: "2026-12-30T09:00:00.000Z",
+      paidAt: "2026-11-30T09:00:05.000Z",
+    });
+    const paidAt = "2026-12-02T00:00:00.000Z";
+    const charge = (key: string, amount: number, now: string) =>
+      runChargeOrg(control.core, { organizationId: org, key, amountMicros: credits(amount), now });
+    await charge("use:grace", 10, "2026-12-01T10:00:00.000Z");
+    expect(await readAccount(control.core, org, paidAt)).toMatchObject({
+      overrunMonthMicros: credits(10),
+      overrunMicros: credits(10),
+    });
+
+    await store.stripeBilling.grantStripePayment({ ...next, now: paidAt });
+    expect(await accountOf(control.core, org)).toMatchObject({
+      monthly_micros: credits(1000),
+      monthly_ends_at: "2026-12-30T09:00:00.000000Z",
+    });
+    expect.soft(await readAccount(control.core, org, paidAt)).toMatchObject({
+      overrunMonthMicros: 0,
+      overrunMicros: credits(10),
+    });
+
+    await charge("use:new-period", 1003, paidAt);
+    const { periodStart, periodEnd, paidAt: invoicePaidAt } = next.payment;
+    for (const payment of [
+      invoice(org),
+      invoice(org, { periodStart, periodEnd, paidAt: invoicePaidAt }),
+    ]) {
+      expect(
+        (await store.stripeBilling.grantStripePayment({ ...payment, now: paidAt })).granted,
+      ).toBe(true);
+      expect.soft(await readAccount(control.core, org, paidAt)).toMatchObject({
+        overrunMonthMicros: credits(3),
+        overrunMicros: credits(13),
+      });
+    }
   });
 
   it("gives a project with the powered-by flag 250 credits more", async () => {
@@ -850,6 +900,46 @@ describe("a granted or bounded access under a subscription", () => {
 });
 
 describe("a kept access after an operator or a later invoice", () => {
+  it("keeps a manual fallback when refunding the newest invoice while an earlier one still covers the account", async () => {
+    const org = (await newOrganization(control)).organizationId;
+    await withCustomer(org);
+    await makePaid(control.core, org, "2026-12-06T00:00:00.000Z", NOW, "manual");
+    await store.stripeBilling.grantStripePayment(invoice(org));
+    const latest = invoice(org, {
+      periodStart: "2026-11-30T09:00:00.000Z",
+      periodEnd: "2026-12-30T09:00:00.000Z",
+      paidAt: "2026-11-30T09:00:05.000Z",
+    });
+    const refundAt = "2026-12-01T00:00:00.000Z";
+    await store.stripeBilling.grantStripePayment({ ...latest, now: refundAt });
+    await store.stripeBilling.reverseStripePayment({
+      organizationId: org,
+      payment: {
+        kind: "invoice",
+        invoiceId: latest.payment.invoiceId,
+        paymentIntentId: latest.payment.paymentIntentId,
+      },
+      observation: observation(org, latest.payment.paymentIntentId, 1100, [
+        { id: "re_latest", amountMinor: 1100, status: "succeeded" },
+      ]),
+      now: refundAt,
+    });
+    expect(await accountOf(control.core, org)).toMatchObject({
+      paid_until: "2026-12-14T09:00:00.000000Z",
+      paid_source: "stripe",
+    });
+    await store.stripeBilling.recordStripeSubscriptionEnd({
+      organizationId: org,
+      subscriptionId: latest.payment.subscriptionId,
+      endedAt: refundAt,
+      now: refundAt,
+    });
+    expect(await accountOf(control.core, org)).toMatchObject({
+      paid_until: "2026-12-06T00:00:00.000000Z",
+      paid_source: "manual",
+    });
+  });
+
   it("is dropped when an operator ends the coverage, so a later subscription end cannot bring it back", async () => {
     const org = (await newOrganization(control)).organizationId;
     await makePaid(control.core, org, "2026-12-06T00:00:00.000Z", NOW, "granted");
@@ -1353,4 +1443,117 @@ describe("a granted access that a refunded invoice overwrote", () => {
       paid_source: "granted",
     });
   });
+});
+
+it("claims only a recent unreversed first paid Live checkout for its current owner once per consented provider", async () => {
+  const org = (await newOrganization(control)).organizationId;
+  const userId = "user_paidbuyer";
+  await admitConsentingUser(control, org, userId);
+  await admitConsentingUser(control, org, "user_anotherowner");
+  await withCustomer(org, "live");
+  const checkoutId = newUlid();
+  const start = "2026-10-30T08:00:00.000Z";
+  await store.stripeBilling.recordPaidCheckoutActor({
+    organizationId: org,
+    checkoutId,
+    userId,
+    now: start,
+  });
+  const scope = { organizationId: org, userId, provider: "ga4", now: NOW, eligibleSince: start };
+  const claim = (extra: Record<string, unknown> = {}) =>
+    store.accountMetadata.claimFirstPaidConversion({ ...scope, ...extra });
+  expect(await claim()).toBeNull();
+  // A later renewal can arrive before Stripe delivers the original subscription invoice.
+  await store.stripeBilling.grantStripePayment(invoice(org));
+  expect(await claim()).toBeNull();
+  const initial = invoice(org, { firstPaidCheckoutId: checkoutId });
+  await store.stripeBilling.grantStripePayment(initial);
+  await store.stripeBilling.grantStripePayment(initial);
+  expect(await claim({ userId: "user_anotherowner" })).toBeNull();
+  expect(await claim({ eligibleSince: NOW })).toBeNull();
+  expect(await claim({ now: "2026-11-09T10:00:00.000Z" })).toBeNull();
+  await control.core
+    .prepare("INSERT INTO user_signup(workos_user_id,origin_present,recorded_at) VALUES (?1,1,?2)")
+    .bind(userId, STORED(start))
+    .run();
+  await control.core
+    .prepare(
+      "INSERT INTO signup_conversion_claims(organization_id,workos_user_id,provider,claimed_at,acquisition_creative,acquisition_context) VALUES (?1,?2,'ga4',?3,'one_tiny_app_three_bills','indie_builders')",
+    )
+    .bind(org, userId, STORED(start))
+    .run();
+  const receipts = await Promise.all([claim(), claim()]);
+  const delivered = receipts.filter((r) => r !== null);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toEqual({
+    receiptId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    acquisition_creative: "one_tiny_app_three_bills",
+    acquisition_context: "indie_builders",
+    valueMinor: 1000,
+    currency: "USD",
+  });
+  expect(await claim({ provider: "openai_ads" })).toEqual({
+    receiptId: delivered[0]?.receiptId,
+    valueMinor: 1000,
+    currency: "USD",
+  });
+  expect(await claim({ provider: "openai_ads" })).toBeNull();
+  const refundedOrg = (await newOrganization(control)).organizationId;
+  await withCustomer(refundedOrg, "live");
+  await admitConsentingUser(control, refundedOrg, userId);
+  const candidate = newUlid();
+  await store.stripeBilling.recordPaidCheckoutActor({
+    organizationId: refundedOrg,
+    userId,
+    checkoutId: candidate,
+    now: start,
+  });
+  const refunded = invoice(refundedOrg, { firstPaidCheckoutId: candidate });
+  await store.stripeBilling.grantStripePayment(refunded);
+  // A new consent grant can cover this purchase without reviving an older signup cohort.
+  expect(
+    await claim({ organizationId: refundedOrg, eligibleSince: "2026-10-30T08:30:00.000Z" }),
+  ).toEqual({ receiptId: expect.any(String), currency: "USD", valueMinor: 1000 });
+  await store.stripeBilling.reverseStripePayment({
+    organizationId: refundedOrg,
+    now: NOW,
+    payment: {
+      kind: "invoice",
+      invoiceId: refunded.payment.invoiceId,
+      paymentIntentId: refunded.payment.paymentIntentId,
+    },
+    observation: {
+      ...observation(refundedOrg, refunded.payment.paymentIntentId, 1100, [
+        { id: "re_conversion", amountMinor: 5, status: "succeeded" },
+      ]),
+      mode: "live",
+    },
+  });
+  expect(await claim({ organizationId: refundedOrg, provider: "openai_ads" })).toBeNull();
+  await store.stripeBilling.recordPaidCheckoutActor({
+    organizationId: refundedOrg,
+    userId,
+    checkoutId: newUlid(),
+    now: NOW,
+  });
+  expect(
+    await first(
+      control.core,
+      "SELECT count(*) n FROM paid_checkout_conversions WHERE organization_id=?",
+      refundedOrg,
+    ),
+  ).toEqual({ n: 1 });
+  await control.core
+    .prepare(
+      "UPDATE organization_memberships SET state='revoked', revoked_at=?2 WHERE organization_id=?1 AND workos_user_id=?3",
+    )
+    .bind(refundedOrg, STORED(NOW), userId)
+    .run();
+  expect(
+    await first(
+      control.core,
+      "SELECT count(*) n FROM paid_checkout_conversions WHERE organization_id=?",
+      refundedOrg,
+    ),
+  ).toEqual({ n: 0 });
 });

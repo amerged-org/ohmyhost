@@ -10,6 +10,9 @@ export interface GeneralCloudflareRuntimeBinding {
   claimAuthorization(
     input: Parameters<CloudflareDomainManagementPersistence["claimAuthorization"]>[0],
   ): ReturnType<CloudflareDomainManagementPersistence["claimAuthorization"]>;
+  readAuthorization(
+    input: Parameters<CloudflareDomainManagementPersistence["readAuthorization"]>[0],
+  ): ReturnType<CloudflareDomainManagementPersistence["readAuthorization"]>;
   consumeAuthorization(
     input: Parameters<CloudflareDomainManagementPersistence["consumeAuthorization"]>[0],
   ): ReturnType<CloudflareDomainManagementPersistence["consumeAuthorization"]>;
@@ -66,6 +69,7 @@ export function createD1CloudflareDomainManagementPersistence(input: {
           expiresAt: request.expiresAt,
         }),
       ),
+    readAuthorization: (request) => invoke(() => input.binding.readAuthorization(request)),
     consumeAuthorization: (request) => invoke(() => input.binding.consumeAuthorization(request)),
     putGrant: (request) => invoke(() => input.binding.putGrant(request)),
     readStatus: (request) =>

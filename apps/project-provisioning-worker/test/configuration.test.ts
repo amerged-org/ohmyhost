@@ -206,17 +206,29 @@ describe("project provisioning Worker deployment boundaries", () => {
 
   it("separates publisher capabilities and keeps checked-in execution disabled", async () => {
     const config = await readConfig("publisher");
+    const consumer = await readConfig("consumer");
     expect(config).toMatchObject({
       main: "src/publisher-main.ts",
       compatibility_date: "2026-08-19",
       workers_dev: false,
       preview_urls: false,
       vars: { RUNTIME_CONFIGURATION_STATE: "disabled" },
-      queues: { producers: [{ binding: "PROJECT_PROVISIONING_QUEUE" }] },
       triggers: { crons: ["*/1 * * * *"] },
     });
-    expect(config.queues.consumers).toBeUndefined();
-    expect(config.workflows).toBeUndefined();
+    expect(config.queues).toBeUndefined();
+    expect(config.workflows).toEqual(consumer.workflows);
+    expect(config.services).toEqual([
+      {
+        binding: "MANAGED_SOURCE_PROCESSOR",
+        service: "ohmyho-control-api-disabled",
+        entrypoint: "ManagedSourceProcessor",
+      },
+      {
+        binding: "PROJECT_DISPATCH_RUNTIME",
+        service: "ohmyho-control-store-disabled",
+        entrypoint: "ProjectDispatchRuntime",
+      },
+    ]);
   });
 
   it("separates consumer capabilities with bounded retry and external Workflow binding", async () => {
@@ -452,20 +464,7 @@ async function createBuiltBoundaryFixture() {
 
   for (const name of ["publisher", "consumer", "workflow", "deployment-workflow"] as const) {
     const main = name === "deployment-workflow" ? "deployment-workflow-main.ts" : `${name}-main.ts`;
-    const config = {
-      main: `src/${main}`,
-      compatibility_date: "2026-08-19",
-      workers_dev: false,
-      preview_urls: false,
-      vars: { RUNTIME_CONFIGURATION_STATE: "disabled" },
-      ...(name === "publisher" ? { queues: { producers: [{}] } } : {}),
-      ...(name === "consumer"
-        ? {
-            queues: { consumers: [{}] },
-            workflows: [{ script_name: "ohmyhost-project-provisioning-workflow" }],
-          }
-        : {}),
-    };
+    const config = await readConfig(name);
     const bundleRoot = path.join(appRoot, "dist", `${name}-bundle`);
     await mkdir(bundleRoot, { recursive: true });
     await writeFile(path.join(appRoot, `wrangler.${name}.jsonc`), JSON.stringify(config));

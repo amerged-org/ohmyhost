@@ -110,9 +110,17 @@ export function createD1EnvironmentSecretsPort(input: {
         now = input.clock.now().toISOString();
       const result = await mutation({
         ...scope(request),
-        ...(request.delegation === undefined
+        ...(request.delegation === undefined && request.secretRequest === undefined
           ? {}
-          : { principalId: request.principalId, handoffDelegation: request.delegation }),
+          : {
+              principalId: request.principalId,
+              ...(request.delegation === undefined
+                ? {}
+                : { handoffDelegation: request.delegation }),
+              ...(request.secretRequest === undefined
+                ? {}
+                : { secretRequest: request.secretRequest }),
+            }),
         action: "set",
         name: request.name,
         ...encrypted,

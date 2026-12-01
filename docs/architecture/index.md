@@ -2,6 +2,8 @@
 
 The platform is a strict TypeScript pnpm modular monolith with separate deployables at concrete runtime and trust boundaries. The public contract is REST `/v1`; the SDK is generated from OpenAPI, and product CLI, MCP and the portal use that contract. Public product changes are coordinated with schema and exact-record client parsers. [Decisions](decisions/index.md) preserve accepted policy and historical reasons without presenting old infrastructure as current.
 
+A **preview** is the private live preview of saved source, available on Free and Paid without a deployment. A **Dev site** is the deployed test site for Paid workspaces and is private by default. A **live site** is the public Prod deployment. [Live Preview API and terminology](api-and-mcp.md#live-preview-source-candidate).
+
 ## System boundaries
 
 ```mermaid
@@ -20,6 +22,7 @@ flowchart LR
   Publish -->|Secret manifest names and revisions authorized| Control
   Publish --> Runtime[Customer Workers for Platforms]
   Runtime --> Database[Scoped private database service]
+  Database -->|"Authorized project/environment and bounded password RPC"| Password[Private stateless password Worker]
   Database --> Target[Versioned provider target]
   Target --> PGCF[(Live application databases: PGCF via WSS)]
   Target -.-> Neon[(Neon origin metadata: history only, no application fallback)]
@@ -61,7 +64,7 @@ A private Credit Service bills usage into the Core credit account: hourly it tur
 
 ## Sources and evidence
 
-[Control composition](https://github.com/amerged-org/ohmyhost/blob/main/apps/control-api/src/worker-main.ts#L46), [private database runtime](https://github.com/amerged-org/ohmyhost/blob/main/apps/project-database-runtime/src/worker-service.ts#L73), [secret delivery](https://github.com/amerged-org/ohmyhost/blob/main/apps/runtime-secret-delivery/src/worker-main.ts#L109), and actual Wrangler declarations are current source facts. Release claims cite the plan evidence. CI and the source review ledger establish source verification, not a live provider inventory.
+[Control composition](https://github.com/amerged-org/ohmyhost/blob/main/apps/control-api/src/worker-main.ts#L48), [private database runtime](https://github.com/amerged-org/ohmyhost/blob/main/apps/project-database-runtime/src/worker-service.ts#L73), [secret delivery](https://github.com/amerged-org/ohmyhost/blob/main/apps/runtime-secret-delivery/src/worker-main.ts#L109), and actual Wrangler declarations are current source facts. Release claims cite [the plan evidence](../../PLAN.md#historical-decisions). CI and the source review ledger establish source verification, not a live provider inventory.
 
 ## Explicit future work
 

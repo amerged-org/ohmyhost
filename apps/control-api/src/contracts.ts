@@ -28,6 +28,8 @@ export const ACTION_CONFIRMATION_TTL_SECONDS = 600;
 export interface AuthenticatedPrincipal {
   readonly connectionDisconnected?: boolean;
   readonly handoffDelegation?: import("@ohmyhost/database").McpHandoffAuthority;
+  /** Only the internal write of a spent CLI or token secret form carries it: one submission, its own names. */
+  readonly secretRequestSubmission?: { readonly requestHash: string; readonly id: string };
   readonly connectUser?: import("./workos-authenticator.js").VerifiedWorkosConnectPrincipal["connectUser"];
   readonly userApiKey?: import("@ohmyhost/workos-auth-contracts").WorkosUserApiKeyMetadata;
   readonly session?: WorkosSessionStatusRequest;
@@ -48,7 +50,7 @@ export interface CreateProjectPersistenceInput {
   readonly organizationId: Ulid;
   readonly name: string;
   readonly dataMode: "shared" | "isolated";
-  /** Omitted preserves the normal Dev and Prod pair. */
+  /** Omitted lets Core apply the workspace plan default. */
   readonly includeDevelopmentEnvironment?: boolean;
   readonly devAccessMode?: "protected" | "public";
   readonly region: HostingRegion;
@@ -163,6 +165,8 @@ export class ProjectIdentityAllocationExhaustedError extends Error {
 }
 
 export type OperationView = Operation & {
+  readonly kind?: import("@ohmyhost/contracts/chat-guidance").OperationWorkKind;
+  readonly providerObservationStep?: string;
   readonly blockingOperationId?: Ulid;
   /** The typed refusal stored with an auto-deploy planning rejection; rendered as error.detail. */
   readonly failureDiagnostic?: OperationFailureDiagnostic;
@@ -257,6 +261,16 @@ export interface ProductSurfaceMutationContext extends ProductSurfaceContext {
   readonly canonicalRequestDigest: Uint8Array;
 }
 
+/** Applies the migration files of one saved version to an environment's database; its answer is an operation. */
+export interface DatabaseMigrationsPort {
+  migrate(
+    input: ProductSurfaceMutationContext & {
+      readonly environment: "dev" | "prod";
+      readonly commitSha: string;
+    },
+  ): Promise<ProductSurfaceResult>;
+}
+
 export interface EnvironmentSecretMetadataView {
   readonly name: string;
   readonly revision: number;
@@ -276,6 +290,7 @@ export interface RuntimeSecretDeliveryMetadataView {
 
 export interface EnvironmentSecretContext extends ProductSurfaceContext {
   readonly delegation?: import("@ohmyhost/database").McpHandoffAuthority;
+  readonly secretRequest?: { readonly requestHash: string; readonly id: string };
   readonly environmentId: Ulid;
 }
 
@@ -369,6 +384,10 @@ export interface CloudflareDnsAuthorizationStatusView {
 export type CloudflareDomainAuthorizationCompletion =
   | "authorized"
   | "invalid"
+  | "refresh_in_progress"
+  | "wrong_zone"
+  | "wrong_zone_revocation_failed"
+  | "revocation_failed"
   | "token_exchange_failed"
   | "zone_observe_failed"
   | "token_encrypt_failed"
@@ -411,6 +430,15 @@ export interface PaidDomainView {
   readonly url: string | null;
 }
 
+export interface CloudflareDnsConfirmationView {
+  readonly principalId: string;
+  readonly organizationId: Ulid;
+  readonly projectId: Ulid;
+  readonly workosOrganizationId: string;
+  readonly projectName: string;
+  readonly zone: string;
+}
+
 export interface CloudflareDomainManagementPort {
   beginAuthorization(
     input: ProductSurfaceMutationContext & { readonly zone: string },
@@ -431,12 +459,19 @@ export interface CloudflareDomainManagementPort {
   deletePaidDomain(
     input: ProductSurfaceMutationContext & { readonly hostname: string },
   ): Promise<PaidDomainView>;
-  /** `principalId` is the user signed in to the portal in this browser; only the initiating user completes the state. */
-  completeAuthorization(input: {
-    readonly code: string;
-    readonly state: string;
-    readonly principalId: string;
-  }): Promise<CloudflareDomainAuthorizationCompletion>;
+  readAuthorization(input: {
+    readonly request: string;
+  }): Promise<CloudflareDnsConfirmationView | null>;
+  startAuthorization(input: {
+    readonly request: string;
+    readonly confirmation: string;
+  }): Promise<string | null>;
+  completeAuthorization(
+    input: { readonly code: string; readonly state: string } & (
+      | { readonly confirmation: string }
+      | { readonly principalId: string }
+    ),
+  ): Promise<CloudflareDomainAuthorizationCompletion>;
 }
 
 export interface DevAccessTicketsPort {
@@ -703,6 +738,8 @@ export interface ProductSurfacePort {
   planDeployment(
     input: ProductSurfaceContext & {
       readonly commitSha: string;
+      /** Wall-clock deadline for the synchronous API route, including response and persistence. */
+      readonly deadlineMs?: number;
       readonly sourceConnectionId?: Ulid;
       /** Dev unless the customer builds straight into Prod (D312). */
       readonly environment?: "dev" | "prod";
@@ -754,6 +791,8 @@ export interface ProductSurfacePort {
 }
 
 export interface ControlApiDependencies {
+  readonly containerJobs?: import("./container-jobs.js").ContainerJobServices;
+  readonly localRuntimeBridge?: import("./local-runtime-bridge.js").LocalRuntimeBridgeServices;
   readonly integrations?: import("./integrations.js").IntegrationManagementPort;
   readonly usageLog?: {
     readonly report: import("./usage-log.js").UsageReporter;
@@ -797,6 +836,8 @@ export interface ControlApiDependencies {
   readonly remoteDelegation?: (
     principal: AuthenticatedPrincipal,
     projectId: string,
+    /** Set for a read only, so a project that is being deleted can still be read. */
+    readAction?: AuthorizationAction,
   ) => Promise<{
     readonly grantId: string;
     readonly clientId: string;
@@ -814,6 +855,7 @@ export interface ControlApiDependencies {
   readonly databaseCompute?: ReturnType<
     typeof import("./database-compute.js").createD1DatabaseComputePort
   >;
+  readonly databaseMigrations?: DatabaseMigrationsPort;
   readonly projectNotes?: import("./project-context.js").ProjectNotesPort;
   readonly poweredByFlag?: import("./powered-by-flag.js").PoweredByFlagPort;
   readonly projectExports?: import("./project-exports.js").ProjectExportsPort;
@@ -843,6 +885,7 @@ export interface ControlApiDependencies {
   readonly productSurface: ProductSurfacePort;
   readonly providerReconciliation: ProviderReconciliationPort;
   readonly environmentSecrets: EnvironmentSecretsPort;
+  readonly secretInputRequests?: import("./secret-input-request-port.js").SecretInputRequestsPort;
   readonly projectMailDomains: ProjectMailDomainsPort;
   readonly managedMail?: ManagedMailPort;
   readonly sharedMail?: import("./shared-mail.js").SharedMailPort;
@@ -853,6 +896,10 @@ export interface ControlApiDependencies {
     organizationId: Ulid,
   ) => Promise<readonly string[]>;
   readonly cloudflareDomains?: CloudflareDomainManagementPort;
+  readonly cloudflareRequesterIdentity?: (
+    principalId: string,
+    workosOrganizationId?: string,
+  ) => Promise<{ email: string; workspaceName?: string | undefined } | null>;
   readonly devAccessTickets: DevAccessTicketsPort;
   readonly devAccessManagement?: import("./dev-access-management.js").DevAccessManagementPort;
   readonly deploymentDiagnostics?: DeploymentDiagnosticsPort;
@@ -893,6 +940,8 @@ export interface SafeErrorReporter {
     readonly requestId: string;
     readonly code: string;
     readonly route: string;
+    /** The error class and its own snake_case code, never its message. */
+    readonly cause?: string;
   }): Promise<void> | void;
 }
 
@@ -932,6 +981,11 @@ export type ProductSurfaceConflictReason =
   | "production_deployment_required"
   | "framework_conversion_required"
   | "source_commit_not_found"
+  | "deployment_source_not_ready"
+  | "deployment_source_changed"
+  | "github_source_access_denied"
+  | "source_archive_too_large"
+  | "source_archive_unsupported"
   | "domain_hostname_taken"
   | "domain_ownership_required"
   | "domain_dns_conflict"
@@ -943,8 +997,13 @@ export type ProductSurfaceConflictReason =
   | "data_change_not_applicable"
   | "rollback_target_data_changed"
   | "native_domain_sync_pending"
+  | "native_auth_launch_unavailable"
   | "repository_configuration_missing"
   | "migration_filename_noncanonical"
+  | "database_migrate_no_files"
+  | "database_migrate_files_invalid"
+  | "database_migrate_paid_required"
+  | "database_migrate_publication_required"
   | "workers_runtime_incompatible"
   | "project_handle_invalid"
   | "project_handle_taken"
@@ -952,6 +1011,7 @@ export type ProductSurfaceConflictReason =
   | "project_rename_blocked"
   | "database_limit_reached"
   | "auto_deploy_source_unavailable"
+  | "source_switch_unsupported"
   | "cutover_pending"
   | "project_operation_in_progress";
 

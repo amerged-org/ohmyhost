@@ -65,7 +65,9 @@ async function gatewayHarness() {
     headers.append("set-cookie","app-session=foreign; Domain=example.com; Path=/; Secure");
     headers.append("set-cookie","__Host-ohmyhost_dev_access=private; Path=/; Secure; HttpOnly");
     if(url.pathname==="/http"){headers.delete("upgrade");headers.set("content-type","text/plain; charset=utf-8");return new Response("ordinary UTF-8 ✓ response",{status:201,headers});}
-    if(request.headers.get("origin")!==${JSON.stringify(clientOrigin)})return new Response("application origin denied",{status:403});
+    const expectedOrigin =
+      url.searchParams.get("scope") === "isolated" ? ${JSON.stringify(origin)} : ${JSON.stringify(clientOrigin)};
+    if(request.headers.get("origin")!==expectedOrigin)return new Response("application origin denied",{status:403});
     const pair=new WebSocketPair();pair[1].accept();pair[1].addEventListener("message",event=>pair[1].send(event.data));
     pair[1].addEventListener("close",()=>{if(pair[1].readyState!==3)pair[1].close(1000,"closed");});
     return new Response(null,{status:101,headers,webSocket:pair[0]});
@@ -138,7 +140,7 @@ test("real Workerd preserves upgrade, echo and security headers through both gat
   try {
     for (const scope of ["shared", "isolated"]) {
       const response = await harness.mf.dispatchFetch(origin + "/socket?scope=" + scope, {
-        headers: { origin: clientOrigin, upgrade: "websocket" },
+        headers: { origin: scope === "shared" ? clientOrigin : origin, upgrade: "websocket" },
       });
       assert.equal(response.status, 101, scope);
       assert.ok(response.webSocket, scope);
@@ -171,7 +173,12 @@ test("upgrades retain route, private Dev, credit and application authorization f
           {
             headers: {
               upgrade: "websocket",
-              origin: scenario === "foreign-origin" ? "https://foreign.example.com" : clientOrigin,
+              origin:
+                scenario === "foreign-origin"
+                  ? "https://foreign.example.com"
+                  : scope === "shared"
+                    ? clientOrigin
+                    : origin,
             },
           },
         );
@@ -187,10 +194,10 @@ test("upgrades retain route, private Dev, credit and application authorization f
           scope + " " + scenario,
         );
         assert.equal(response.webSocket, null);
-        // The shared gateway refuses a foreign Origin on an upgrade before any dispatch.
-        const refusedBeforeDispatch =
-          ["foreign-host", "private-dev"].includes(scenario) ||
-          (scope === "shared" && scenario === "foreign-origin");
+        // Both shared and isolated gateways refuse a foreign Origin on an upgrade before any dispatch.
+        const refusedBeforeDispatch = ["foreign-host", "private-dev", "foreign-origin"].includes(
+          scenario,
+        );
         assert.equal(
           response.headers.get("x-local-dispatches"),
           refusedBeforeDispatch ? "0" : "1",

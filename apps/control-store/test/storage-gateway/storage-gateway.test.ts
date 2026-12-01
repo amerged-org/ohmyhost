@@ -36,9 +36,10 @@ import { seedAcceptedOperation, seedCleanupRun } from "../support/accepted-opera
 import { createTestControl, losingNthResponse, type TestControl } from "../support/control-d1.js";
 import { projectInput, seedOrganization } from "../support/seed.js";
 
-const TIME = "2026-10-28T12:00:00.000000Z";
-const EXPIRES = "2026-10-28T12:05:00.000Z";
-const UPLOADED = new Date("2026-10-28T12:00:30Z");
+const started = Date.now() - 60_000;
+const TIME = new Date(started).toISOString().replace("Z", "000Z");
+const EXPIRES = new Date(started + 300_000).toISOString();
+const UPLOADED = new Date(started + 30_000);
 
 let control: TestControl;
 let db: D1Database;
@@ -191,7 +192,7 @@ async function proofOf(
     objectKey,
     physicalObjectKey: claimed.physicalObjectKey,
     markerSha256: Uint8Array.from(marker.match(/../gu) ?? [], (pair) => parseInt(pair, 16)),
-    erasedAt: "2026-10-28T12:10:00.000Z",
+    erasedAt: new Date(started + 600_000).toISOString(),
   };
 }
 
@@ -306,10 +307,39 @@ describe("storage gateway uploads", () => {
         scope: g.scope,
         input: {
           ...receiptOf(g, claimed, "late-receipt.bin"),
-          uploadedAt: new Date("2026-10-28T12:05:00.001Z"),
+          uploadedAt: new Date(Date.parse(EXPIRES) + 1),
         },
       }),
     ).rejects.toBeInstanceOf(StorageGatewayConflictError);
+  });
+
+  it("refuses an in-window receipt received after expiry and a stale sweep claim for a confirmed object", async () => {
+    const g = await seedGateway();
+    const expired = await claimStorageUpload(context, {
+      scope: g.scope,
+      input: uploadOf(g, "expired.bin", {
+        requestedAt: "2026-10-01T00:00:00.000Z",
+        expiresAt: "2026-10-01T00:05:00.000Z",
+      }),
+    });
+    await expect(
+      completeStorageUpload(context, {
+        scope: g.scope,
+        input: {
+          ...receiptOf(g, expired, "expired.bin"),
+          uploadedAt: new Date("2026-10-01T00:00:01Z"),
+        },
+      }),
+    ).rejects.toBeInstanceOf(StorageGatewayConflictError);
+
+    const completed = await stored(g, "confirmed.bin");
+    await expect(
+      claimStorageDelete(context, {
+        scope: g.scope,
+        input: deleteOf(g, "confirmed.bin", { idempotencyKey: `sweep:${completed.transferId}` }),
+      }),
+    ).rejects.toBeInstanceOf(StorageGatewayConflictError);
+    expect(await count("project_r2_delete_requests", g)).toBe(0);
   });
 
   it("refuses a claim of an object key already reserved under another idempotency key, with a conflict", async () => {
@@ -344,14 +374,14 @@ describe("storage gateway uploads", () => {
       input: uploadOf(g, "abandoned.bin", { expectedBytes: 1073741824 }),
     });
     // an hour later the abandoned claim has expired, but its bytes may still be in the bucket
-    const later = "2026-10-28T13:00:00.000000Z";
+    const later = new Date(started + 3_600_000).toISOString();
     await expect(
       claimStorageUpload(context, {
         scope: g.scope,
         input: uploadOf(g, "next.bin", {
           expectedBytes: 3,
           requestedAt: later,
-          expiresAt: "2026-10-28T13:05:00.000Z",
+          expiresAt: new Date(started + 3_900_000).toISOString(),
         }),
       }),
     ).rejects.toBeInstanceOf(StorageGatewayQuotaError);

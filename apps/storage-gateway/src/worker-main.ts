@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   createCoreStoragePersistence,
   markUnconfirmedStorageClaimAttempts,
@@ -44,6 +45,7 @@ import {
   createStorageEgressEntrypoint,
   createStorageGatewayRelayEntrypoint,
 } from "./egress-entrypoint.js";
+export { JobProjectFileReader } from "./job-project-file.js";
 export { StorageDataManagementEntrypoint } from "./management-entrypoint.js";
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -281,6 +283,159 @@ export function createProductionRuntime(
 }
 
 const entrypoint = createStorageGatewayEntrypoint();
+
+/** Bound only by Control API's Owner-authenticated local runtime bridge. */
+export class StorageLocalBridgeEntrypoint extends WorkerEntrypoint<StorageGatewayBindings> {
+  public async fetchTrusted(
+    request: Request,
+    trusted: {
+      readonly organizationId: string;
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly bucketName: string;
+      readonly jurisdiction: "eu" | "us";
+      readonly quotaBytes: number;
+      readonly dataEnvironmentId: string;
+    },
+  ): Promise<Response> {
+    const route = routeFor(request);
+    if (route === null) return response(404, { code: "resource_not_found" });
+    if (request.headers.get("content-type")?.split(";", 1)[0]?.trim() !== "application/json")
+      return response(400, { code: "invalid_request" });
+    let body: unknown;
+    try {
+      const bytes = await readBoundedGatewayBody(
+        request,
+        route === "readMany" || route === "deleteMany" ? MAX_BATCH_BODY_BYTES : MAX_BODY_BYTES,
+        FORWARDED_BODY_DEADLINE_MILLISECONDS,
+      );
+      if (bytes === null) return response(413, { code: "payload_too_large" });
+      body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      return response(400, { code: "invalid_request" });
+    }
+    if (typeof body !== "object" || body === null || Array.isArray(body))
+      return response(400, { code: "invalid_request" });
+    const parsedBody = body as Record<string, unknown>;
+    if (
+      parsedBody["projectId"] !== trusted.projectId ||
+      parsedBody["environmentId"] !== trusted.environmentId
+    )
+      return response(401, { code: "unauthorized" });
+    if (!(await withinProjectLimit(this.env, trusted.projectId)))
+      return response(429, { code: "rate_limited" });
+    try {
+      const bindings = requireStorageGatewayBindings(this.env);
+      const scope: StorageGatewayScope = {
+        organizationId: trusted.organizationId,
+        projectId: trusted.projectId,
+        environmentId: trusted.environmentId,
+        dataEnvironmentId: trusted.dataEnvironmentId,
+      };
+      const authorizedProject = {
+        organizationId: parseUlid(trusted.organizationId),
+        projectId: parseUlid(trusted.projectId),
+        environmentId: parseUlid(trusted.environmentId),
+        bucketName: trusted.bucketName,
+        jurisdiction: trusted.jurisdiction,
+        quotaBytes: trusted.quotaBytes,
+        dataEnvironmentId: trusted.dataEnvironmentId,
+      };
+      const corePersistence = createCoreStoragePersistence(
+        requireStorageCore(bindings.STORAGE_GATEWAY_RUNTIME),
+        scope,
+      );
+      const clock = new SystemClock();
+      const runtime = createStorageGateway(
+        {
+          ...corePersistence,
+          authenticate: async (projectId, environmentId) =>
+            projectId === authorizedProject.projectId &&
+            environmentId === authorizedProject.environmentId
+              ? authorizedProject
+              : null,
+          provider: createCloudflareR2ObjectTransferProvider({
+            accountId: bindings.CLOUDFLARE_ACCOUNT_ID,
+            apiToken: bindings.CLOUDFLARE_R2_API_TOKEN,
+            parentAccessKeyId: bindings.CLOUDFLARE_R2_PARENT_ACCESS_KEY_ID,
+            fetch: globalThis.fetch,
+          }),
+          sha256: async (value) =>
+            new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))),
+          ids: createUlidFactory({ clock, entropy: new SystemEntropy() }),
+          now: () => clock.now(),
+        },
+        { signal: request.signal },
+      );
+      const syntheticKey = "0".repeat(43);
+      const common = { ...parsedBody, key: syntheticKey };
+      const result =
+        route === "upload"
+          ? await runtime.upload({
+              ...common,
+              idempotencyKey: request.headers.get("idempotency-key"),
+            })
+          : route === "complete"
+            ? await runtime.complete(common)
+            : route === "delete"
+              ? await runtime.delete({
+                  ...common,
+                  idempotencyKey: request.headers.get("idempotency-key"),
+                })
+              : route === "readMany"
+                ? await runtime.readMany(common)
+                : route === "deleteMany"
+                  ? await runtime.deleteMany(common)
+                  : await runtime.download(common);
+      if (result.status === "stream")
+        return new Response(result.body, {
+          headers: { "content-type": STORAGE_BATCH_CONTENT_TYPE, "cache-control": "no-store" },
+        });
+      if (result.status === "batch")
+        return response(200, { state: result.state, results: result.results });
+      if (result.status === "unauthorized") return response(401, { code: "unauthorized" });
+      if (result.status === "not_found") return response(404, { code: "object_not_found" });
+      if (result.status === "expired")
+        return response(409, { code: "upload_expired", transfer_id: result.transferId });
+      if (result.status === "pending")
+        return response(202, { state: "pending", transfer_id: result.transferId });
+      if (result.status === "completed")
+        return response(200, {
+          state: "completed",
+          ...(!("transferId" in result) ? {} : { transfer_id: result.transferId }),
+          ...(!("deletionId" in result) ? {} : { deletion_id: result.deletionId }),
+        });
+      return response(200, {
+        state: "ready",
+        ...(!("transferId" in result) ? {} : { transfer_id: result.transferId }),
+        capability: result.capability,
+      });
+    } catch (error) {
+      if (error instanceof StorageGatewayDeletePendingError)
+        return response(409, { code: error.code, retry_at: error.retryAt });
+      if (
+        error instanceof StorageGatewayBindingChangedError ||
+        error instanceof StorageGatewayDataChangeInProgressError
+      )
+        return response(409, { code: error.code });
+      if (error instanceof StorageGatewayInputError) return response(400, { code: error.code });
+      if (error instanceof StorageGatewayQuotaError) return response(413, { code: error.code });
+      if (
+        error instanceof StorageGatewayConflictError ||
+        error instanceof StorageErasureConflictError
+      )
+        return response(409, { code: error.code });
+      if (error instanceof CloudflareR2TransferRejectedError)
+        return response(502, { code: error.code });
+      if (
+        error instanceof CloudflareR2TransferInputError ||
+        error instanceof CloudflareR2TransferContractError
+      )
+        return response(500, { code: error.code });
+      return response(503, { code: "storage_gateway_unavailable" });
+    }
+  }
+}
 
 /** Bound only by the egress policy Worker, with the marker as static props. */
 export const StorageEgressEntrypoint = createStorageEgressEntrypoint(entrypoint);

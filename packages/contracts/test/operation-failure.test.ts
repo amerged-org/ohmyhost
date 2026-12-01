@@ -9,6 +9,29 @@ import {
 } from "../src/operation-failure.js";
 
 describe("public operation failure", () => {
+  it("keeps catalog actions within the published wire limit and points migration failures to their guide", async () => {
+    const api = JSON.parse(
+      await readFile(new URL("../generated/openapi.json", import.meta.url), "utf8"),
+    );
+    const schema = api.components.schemas.OperationFailure.properties;
+    for (const code of schema.code.enum as string[]) {
+      expect(publicOperationFailure(code).suggested_action.length, code).toBeLessThanOrEqual(
+        schema.suggested_action.maxLength,
+      );
+    }
+    for (const code of ["DATABASE_MIGRATION_FAILED", "DATABASE_MIGRATE_FAILED"]) {
+      const failure = publicOperationFailure(code, {
+        reason: "catalog_changed",
+        file: "migrations/20261125000000_schema.sql",
+      });
+      expect(failure.migration?.reason).toBe("catalog_changed");
+      expect(failure.suggested_action).toContain("https://docs.ohmyho.st/migrations");
+    }
+    expect(publicOperationFailure("DATABASE_MIGRATE_FAILED").suggested_action).toContain(
+      "database_migrate again with its commit_sha",
+    );
+  });
+
   it("preserves only validated migration location metadata and never PostgreSQL messages or SQL", () => {
     const diagnostic = {
       reason: "execution_failed",

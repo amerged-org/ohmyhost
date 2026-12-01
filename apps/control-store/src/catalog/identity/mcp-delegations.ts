@@ -155,7 +155,7 @@ export const insertMcpHandoffInput = z
             (value.kind === "secret" &&
             value.secretTarget !== null &&
             value.secretTarget.nativeProvider === undefined
-              ? 3_600_000
+              ? 86_400_000
               : 600_000),
         )
           .toISOString()
@@ -846,15 +846,26 @@ export async function completeMcpGithub(context: CatalogContext, rawInput: unkno
   await completeHandoff(context, rawInput, "github");
 }
 
-/** Creates durable identity evidence after the API has authorized the concrete action. */
+/**
+ * Creates durable identity evidence after the API has authorized the concrete action. A project in
+ * `deleting` is provable only for a read (`readable`), so a connector can follow the deletion it
+ * started; `readable: "deleted"` (operation reads only) also accepts the `deleted` project so the
+ * final operation state can be read. Every write proof still needs an `active` project.
+ */
 export async function ensureMcpConnectionProof(
   context: CatalogContext,
   rawInput: unknown,
 ): Promise<McpDelegationGrant | null> {
   const input = z
-    .strictObject({ ...identity.shape, projectId: ulid.nullable(), now: instant })
+    .strictObject({
+      ...identity.shape,
+      projectId: ulid.nullable(),
+      now: instant,
+      readable: z.enum(["deleting", "deleted"]).optional(),
+    })
     .parse(rawInput);
-  const { projectId, now, ...who } = input;
+  const { projectId, now, readable, ...who } = input;
+  const reads = readable === "deleted" ? 2 : readable === "deleting" ? 1 : 0;
   const db = (await routeOrganization(context, who.organizationId)).db;
   const grantId = await derivedUuid(
     `mcp-proof|${who.organizationId}|${who.userId}|${who.clientId}|${who.consentHash}|${projectId ?? ""}|${crypto.randomUUID()}`,
@@ -869,26 +880,35 @@ export async function ensureMcpConnectionProof(
       AND NOT EXISTS(SELECT 1 FROM revocations r WHERE r.kind='user' AND r.resource_id=?2)
       AND NOT EXISTS(SELECT 1 FROM mcp_client_revocations r WHERE r.organization_id=?1 AND r.user_id=?2 AND r.client_id=?3 AND r.consent_hash=?4)
       AND NOT EXISTS(SELECT 1 FROM mcp_connection_revocations r WHERE r.user_id=?2 AND r.client_id=?3 AND r.consent_hash=?4)
-      AND (?5 IS NULL OR (p.owner_state='active' AND p.lifecycle_state='active'))
+      AND (?5 IS NULL OR (p.owner_state='active' AND (p.lifecycle_state='active' OR (?8>=1 AND p.lifecycle_state='deleting') OR (?8>=2 AND p.lifecycle_state='deleted'))))
     ON CONFLICT (organization_id,user_id,client_id,consent_hash,COALESCE(project_id,''),COALESCE(ownership_version,-1),COALESCE(billing_epoch_id,''))
     DO UPDATE SET revoked_at=NULL
     WHERE mcp_client_grants.ownership_version IS excluded.ownership_version
       AND mcp_client_grants.billing_epoch_id IS excluded.billing_epoch_id
       AND mcp_client_grants.revoked_at IS NOT NULL`,
     )
-    .bind(who.organizationId, who.userId, who.clientId, who.consentHash, projectId, grantId, now)
+    .bind(
+      who.organizationId,
+      who.userId,
+      who.clientId,
+      who.consentHash,
+      projectId,
+      grantId,
+      now,
+      reads,
+    )
     .run();
   const row = await db
     .prepare(
       `SELECT g.grant_id,g.project_id,g.allow_publish,g.created_at,g.revoked_at FROM mcp_client_grants g
     WHERE g.organization_id=?1 AND g.user_id=?2 AND g.client_id=?3 AND g.consent_hash=?4 AND g.project_id IS ?5 AND g.revoked_at IS NULL
     AND EXISTS(SELECT 1 FROM organization_memberships m JOIN organizations o ON o.organization_id=m.organization_id WHERE m.organization_id=?1 AND m.workos_user_id=?2 AND m.state='active' AND o.state='active' AND o.beta_admitted_at IS NOT NULL AND ${BARRIER_FREE_MEMBERSHIP_SQL})
-    AND (?5 IS NULL OR EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=?1 AND p.project_id=?5 AND p.owner_state='active' AND p.lifecycle_state='active' AND p.ownership_version=g.ownership_version AND p.active_billing_epoch_id=g.billing_epoch_id))
+    AND (?5 IS NULL OR EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=?1 AND p.project_id=?5 AND p.owner_state='active' AND (p.lifecycle_state='active' OR (?6>=1 AND p.lifecycle_state='deleting') OR (?6>=2 AND p.lifecycle_state='deleted')) AND p.ownership_version=g.ownership_version AND p.active_billing_epoch_id=g.billing_epoch_id))
     AND NOT EXISTS(SELECT 1 FROM revocations r WHERE r.kind='user' AND r.resource_id=?2)
     AND NOT EXISTS(SELECT 1 FROM mcp_client_revocations r WHERE r.organization_id=?1 AND r.user_id=?2 AND r.client_id=?3 AND r.consent_hash=?4)
     AND NOT EXISTS(SELECT 1 FROM mcp_connection_revocations r WHERE r.user_id=?2 AND r.client_id=?3 AND r.consent_hash=?4)`,
     )
-    .bind(who.organizationId, who.userId, who.clientId, who.consentHash, projectId)
+    .bind(who.organizationId, who.userId, who.clientId, who.consentHash, projectId, reads)
     .first<{
       grant_id: string;
       project_id: string | null;

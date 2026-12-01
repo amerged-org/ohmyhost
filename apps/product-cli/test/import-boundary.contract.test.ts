@@ -68,7 +68,7 @@ describe("Product CLI production dependency graph", () => {
     });
   });
 
-  it("lets login read only the account profile and never mutate a product resource", async () => {
+  it("lets login read the account and create nothing except the first workspace of an account that has none", async () => {
     const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
     const source = await readFile(resolve(packageRoot, "src/cli.ts"), "utf8");
     const login = source.slice(
@@ -84,6 +84,10 @@ describe("Product CLI production dependency graph", () => {
     expect([...login.matchAll(/api\.([A-Za-z]+)\(/gu)].map(([, method]) => method)).toEqual([]);
     expect(login).not.toMatch(/authenticatedApi|productApi|GeneratedSdkProductApi/u);
     expect(login).toMatch(/this\.dependencies\.accountProfile\(/u);
+    // The one request login may send goes through one injected operation: the portal's own
+    // first-workspace request. Login names no organization-creation call itself.
+    expect(login).toMatch(/this\.dependencies\.firstWorkspace\(/u);
+    expect(login).not.toMatch(/createOrganization/u);
     // The fresh login is verified through the same kind of narrow read-only dependency.
     expect(login).toMatch(/this\.dependencies\.currentIdentity/u);
     // The selection itself stays free of HTTP and product-resource detail.

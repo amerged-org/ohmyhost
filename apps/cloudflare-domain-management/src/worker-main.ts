@@ -53,6 +53,8 @@ function createOperations<B>(
     method: keyof Pick<
       Runtime,
       | "beginAuthorization"
+      | "readAuthorization"
+      | "startAuthorization"
       | "getStatus"
       | "configureDomains"
       | "completeAuthorization"
@@ -178,6 +180,10 @@ function createOperations<B>(
     getStatus: (bindings: unknown, input: unknown) => invoke(bindings, "getStatus", input),
     configureDomains: (bindings: unknown, input: unknown) =>
       invoke(bindings, "configureDomains", input),
+    readAuthorization: (bindings: unknown, input: unknown) =>
+      invoke(bindings, "readAuthorization", input),
+    startAuthorization: (bindings: unknown, input: unknown) =>
+      invoke(bindings, "startAuthorization", input),
     completeAuthorization: (bindings: unknown, input: unknown) =>
       invoke(bindings, "completeAuthorization", input),
     ensureEnvironment: (bindings: unknown, input: unknown) =>
@@ -254,6 +260,14 @@ export function createCloudflareDomainManagementService<B>(
     }
 
     /* v8 ignore next -- Cloudflare invokes this WorkerEntrypoint delegation wrapper */
+    public async readAuthorization(input: unknown) {
+      return entrypoint.readAuthorization(this.env, input);
+    }
+
+    public async startAuthorization(input: unknown) {
+      return entrypoint.startAuthorization(this.env, input);
+    }
+
     public async completeAuthorization(input: unknown) {
       return entrypoint.completeAuthorization(this.env, input);
     }

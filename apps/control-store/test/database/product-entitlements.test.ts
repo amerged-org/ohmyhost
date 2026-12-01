@@ -24,6 +24,7 @@ import {
 } from "../../../../packages/provider-pgcf/src/pgcf-provider.js";
 import { coreRouter, createTestControl, type TestControl } from "../support/control-d1.js";
 import { exhaust, makePaid } from "../support/credit-fixtures.js";
+import { openMigrationJob } from "../support/migration-job-fixture.js";
 import {
   seedProject,
   NOW,
@@ -54,15 +55,19 @@ const query = (sql: string, ...args: unknown[]) =>
     .prepare(sql)
     .bind(...args)
     .run();
-async function fixture(free = false) {
-  const p = await seedProject(control, { handle: `calm-otter-entitlement-${seq++}` }),
-    s = {
-      organizationId: p.organizationId,
-      projectId: p.projectId,
-      physicalEnvironmentId: p.devEnvironmentId,
-      providerProjectId,
-      databaseId: "a" + String(seq++).padStart(19, "0"),
-    };
+async function fixture(
+  free = false,
+  project?: Awaited<ReturnType<typeof seedProject>>,
+  environment?: "prod",
+) {
+  const p = project ?? (await seedProject(control, { handle: `calm-otter-entitlement-${seq++}` }));
+  const s = {
+    organizationId: p.organizationId,
+    projectId: p.projectId,
+    physicalEnvironmentId: environment === "prod" ? p.prodEnvironmentId : p.devEnvironmentId,
+    providerProjectId,
+    databaseId: "a" + String(seq++).padStart(19, "0"),
+  };
   await query(
     "INSERT INTO project_data_environments(organization_id,project_id,data_environment_id,created_at) VALUES(?1,?2,?3,?4)",
     s.organizationId,
@@ -191,6 +196,10 @@ const LATER = "2026-10-28T10:02:00.000000Z";
 it("decides policy and action from the observation: provider identity, current claims and generation ownership", async () => {
   const f = await fixture();
   expect(await readProductEntitlementTargets(context(), { providerProjectId })).toEqual([f.s]);
+  // A suspension waits for an unfinished database migration job of the project and is reserved once it has ended.
+  const endJob = await openMigrationJob(control.core, f.p, f.s.physicalEnvironmentId);
+  expect(await claim(f)).toEqual({ status: "idle" });
+  await endJob();
   const suspend = action(await claim(f));
   expect(suspend.action).toBe("suspend");
   expect(await claim(f)).toEqual({ status: "waiting" });
@@ -301,7 +310,7 @@ it("decides policy and action from the observation: provider identity, current c
 async function queueExport(f: Awaited<ReturnType<typeof fixture>>): Promise<string> {
   const exportOperation = next();
   await query(
-    "INSERT INTO environment_data_assignments(organization_id,environment_id,assignment_version,project_id,data_environment_id,assigned_at) VALUES(?1,?2,1,?3,?4,?5)",
+    "INSERT OR IGNORE INTO environment_data_assignments(organization_id,environment_id,assignment_version,project_id,data_environment_id,assigned_at) VALUES(?1,?2,1,?3,?4,?5)",
     f.s.organizationId,
     f.s.physicalEnvironmentId,
     f.s.projectId,
@@ -376,6 +385,40 @@ it("holds a lapsed database awake while a queued export runs, resumes its entitl
   await finishExport(exportOperation, "succeeded");
   const again = action(await claim(f, running, "2026-10-28T10:04:00.000Z"));
   expect(again).toMatchObject({ action: "suspend", expectedGeneration: 3 });
+}, 240_000);
+
+it("wakes both isolated databases when a project export is anchored in Dev", async () => {
+  const dev = await fixture();
+  const prod = await fixture(false, dev.p, "prod");
+  for (const f of [dev, prod])
+    await query(
+      "INSERT INTO environment_data_assignments(organization_id,environment_id,assignment_version,project_id,data_environment_id,assigned_at) VALUES(?1,?2,1,?3,?2,?4)",
+      f.s.organizationId,
+      f.s.physicalEnvironmentId,
+      f.s.projectId,
+      STORED_NOW,
+    );
+  await query("UPDATE projects SET data_mode='isolated' WHERE project_id=?1", dev.p.projectId);
+  for (const f of [dev, prod]) {
+    const suspend = action(await claim(f));
+    expect(suspend.action).toBe("suspend");
+    expect(await begin(suspend, f.observation)).toBe(true);
+    await record(suspend, "succeeded");
+  }
+  await queueExport(dev);
+  for (const f of [dev, prod]) {
+    const stopped = {
+      ...f.observation,
+      generation: 2,
+      observedGeneration: 2,
+      desiredState: "suspended" as const,
+      suspensionReason: "manual" as const,
+      observedState: "hibernated",
+    };
+    const resume = action(await claim(f, stopped, CLOCK_LATER));
+    expect(resume.action).toBe("resume");
+    expect(await begin(resume, stopped, CLOCK_LATER)).toBe(true);
+  }
 }, 240_000);
 
 it("cancels a suspension still waiting for dispatch while an export holds the database, and holds nothing once the export input expired", async () => {

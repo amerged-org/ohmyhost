@@ -314,7 +314,7 @@ test("regional Native Workers join their own Core train and absent profiles can 
     );
     const absent = await buildCoreTrainManifest({
       ...base,
-      developmentReference: undefined,
+      ...productionReference(environment),
       exclude: [excluded.config, `apps/preview-runtime/wrangler.${environment}.jsonc`],
       workerExists: async (name) =>
         ![excluded.configuration.name, preview.workerName].includes(name),
@@ -902,6 +902,40 @@ test("the cutover manifest is generated from the checked-in profiles: Core first
         manifest.steps.some((step) => step.config === config),
         config,
       );
+  }
+});
+
+test("the matching diagnostic Tail is an ordinary step after the consumer and Control API and before Shared Gateway", async () => {
+  const { buildCoreTrainManifest } = await import("../scripts/control-core-manifest.mjs");
+  for (const environment of ["development", "production"]) {
+    const manifest = await buildCoreTrainManifest({
+      repositoryRoot: SOURCE,
+      environment,
+      accountId: ACCOUNT,
+      sourceCommit: SHA,
+      core: core(environment),
+      rehearsal: "/private/rehearsal.json",
+      imagesDirectory: "/private/images",
+      ...productionReference(environment),
+      workerExists: async () => true,
+    });
+    const suffix = environment === "development" ? "poc-private-fullstack" : "production";
+    const indexOf = (name) => manifest.steps.findIndex((step) => step.workerName === name);
+    const consumerIndex = indexOf(`ohmyho-diagnostic-consumer-${suffix}`);
+    const controlIndex = indexOf(`ohmyho-control-api-${suffix}`);
+    const tailIndex = indexOf(`ohmyho-diagnostic-tail-${suffix}`);
+    const gatewayIndex = indexOf(`ohmyho-gateway-${suffix}`);
+    assert.ok(consumerIndex > 0 && controlIndex > 0 && tailIndex > 0, environment);
+    assert.ok(consumerIndex < tailIndex && controlIndex < tailIndex && tailIndex < gatewayIndex);
+    const tail = manifest.steps[tailIndex];
+    assert.equal(tail.kind, "worker");
+    assert.equal(tail.config, `apps/diagnostic-ingestion/wrangler.${environment}.tail.jsonc`);
+    assert.equal(tail.configSha256, releaseHash(await readFile(join(SOURCE, tail.config))));
+    assert.equal(tail.action, undefined);
+    assert.equal(tail.secretsFile, undefined);
+    assert.ok(tail.dependsOn.includes(manifest.steps[consumerIndex].id));
+    assert.ok(tail.dependsOn.includes(manifest.steps[controlIndex].id));
+    assert.ok(manifest.steps[gatewayIndex].dependsOn.includes(tail.id));
   }
 });
 

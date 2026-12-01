@@ -55,6 +55,7 @@ const failure = exact.extend({
     "PROJECT_PROVISIONING_QUEUE_CLASSIFIER_CONTRACT_INVALID",
     "PRODUCT_COMMAND_QUEUE_SEND_UNCERTAIN",
     "MANAGED_SOURCE_QUEUE_SEND_UNCERTAIN",
+    "MANAGED_SOURCE_PROCESSOR_UNCERTAIN",
     "INVALID_PROJECT_PROVISIONING_MESSAGE",
   ]),
   cause: z.string().optional(),
@@ -129,10 +130,10 @@ export async function failProjectDispatch(
     family === "provisioning"
       ? input.errorCode.startsWith("PROJECT_PROVISIONING_") ||
         input.errorCode === "INVALID_PROJECT_PROVISIONING_MESSAGE"
-      : input.errorCode ===
-        (family === "product"
-          ? "PRODUCT_COMMAND_QUEUE_SEND_UNCERTAIN"
-          : "MANAGED_SOURCE_QUEUE_SEND_UNCERTAIN");
+      : family === "product"
+        ? input.errorCode === "PRODUCT_COMMAND_QUEUE_SEND_UNCERTAIN"
+        : input.errorCode === "MANAGED_SOURCE_QUEUE_SEND_UNCERTAIN" ||
+          input.errorCode === "MANAGED_SOURCE_PROCESSOR_UNCERTAIN";
   if (!allowed) throw new TypeError("Dispatch diagnostic family differs");
   const audit = {
     auditEventId: input.auditEventId,

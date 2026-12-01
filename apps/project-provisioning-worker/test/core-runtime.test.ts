@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createControlStore } from "../../control-store/src/store.js";
 import { newUlid } from "../../control-store/src/catalog/common.js";
 import {
@@ -9,6 +9,7 @@ import { grantOneTime, reserveBuild } from "../../control-store/test/support/cre
 import { losingWriteResponses } from "../../control-store/test/support/platform-fixtures.js";
 import { projectInput, seedOrganization } from "../../control-store/test/support/seed.js";
 import { createCoreScheduledPublisher, createCoreQueueConsumer } from "../src/core-composition.js";
+import * as workflowAdapters from "../src/cloudflare-adapters.js";
 import {
   runWorkflowEntrypoint,
   runScheduledPublisher,
@@ -19,8 +20,31 @@ import {
   createCoreProvisioningOutbox,
   type ProjectDispatchRuntimeBinding,
 } from "../src/core-persistence.js";
-import { createUlidFactory, SystemEntropy } from "@ohmyhost/platform";
+import { createUlidFactory, parseUlid, SystemEntropy } from "@ohmyhost/platform";
 import { readCorePublisherBindings, readCoreConsumerBindings } from "../src/core-bindings.js";
+function directTargets(onCreate: (message: string) => void = () => {}) {
+  const created = new Set<string>();
+  const running = { status: async () => ({ status: "running" }) };
+  const workflow = {
+    create: async ({ id, params }: { id: string; params: unknown }) => {
+      onCreate(JSON.stringify(params));
+      created.add(id);
+      return running;
+    },
+    get: async (id: string) => {
+      if (!created.has(id)) throw new Error("Workflow instance is unavailable");
+      return running;
+    },
+  };
+  return {
+    PROJECT_PROVISIONING_WORKFLOW: workflow,
+    DEPLOYMENT_WORKFLOW: workflow,
+    MANAGED_SOURCE_PROCESSOR: {
+      initialize: async () => ({ state: "pending" as const }),
+      process: async () => ({ state: "staging" as const }),
+    },
+  };
+}
 function required<T>(value: T | null | undefined): T {
   if (value === null || value === undefined)
     throw new Error("Required native fixture value is absent");
@@ -93,11 +117,9 @@ it("runs actual publisher, Queue consumer and pinned provisioning completion on 
     {
       RUNTIME_CONFIGURATION_STATE: "configured",
       PROJECT_DISPATCH_RUNTIME: runtime,
-      PROJECT_PROVISIONING_QUEUE: {
-        send: async (message) => {
-          messages.push(message);
-        },
-      },
+      ...directTargets((message) => {
+        messages.push(message);
+      }),
     },
     1,
   ).publishOne();
@@ -167,7 +189,7 @@ it("runs actual publisher, Queue consumer and pinned provisioning completion on 
   const publisherEnv = {
     ...env,
     PROJECT_DISPATCH_RUNTIME: runtime,
-    PROJECT_PROVISIONING_QUEUE: { send: async () => {} },
+    ...directTargets(),
   };
   expect(readCorePublisherBindings(publisherEnv).PROJECT_DISPATCH_RUNTIME).toBe(runtime);
   const consumerEnv = {
@@ -267,28 +289,39 @@ it("runs actual publisher, Queue consumer and pinned provisioning completion on 
     env,
   );
   // Real initialization handoff from the parent creates an exact queued child event in the same batch.
-  const emitted: string[] = [];
+  const processorCalls: string[] = [];
   const pubenv = {
     ...publisherEnv,
-    PROJECT_PROVISIONING_QUEUE: {
-      send: async (body: string) => {
-        emitted.push(body);
+    MANAGED_SOURCE_PROCESSOR: {
+      initialize: async ({ operationId }: { operationId: string }) => {
+        processorCalls.push(operationId);
+        return { state: "pending" as const };
+      },
+      process: async ({ operationId }: { operationId: string }) => {
+        processorCalls.push(operationId);
+        return { state: "staging" as const };
       },
     },
   };
   await runScheduledPublisher(pubenv, 1);
-  const init = emitted
-    .map((v) => JSON.parse(v))
-    .find((v) => v.eventType === "ManagedSourceInitializationRequestedV1");
-  expect(init?.eventId).toBe(initializationEvent);
+  expect(processorCalls).toEqual([managed.p.operation.operationId]);
+  const init = {
+    version: 1,
+    eventType: "ManagedSourceInitializationRequestedV1",
+    eventId: initializationEvent,
+    organizationId: managed.p.organizationId,
+    projectId: managed.p.projectId,
+    operationId: managed.p.operation.operationId,
+    billingEpochId: managed.p.billingEpochId,
+    environmentId: managed.p.developmentEnvironmentId,
+  };
   const managedConsumer = createCoreQueueConsumer({
     ...consumerEnv,
-    MANAGED_SOURCE_PROCESSOR: {
-      initialize: async () => ({ state: "pending" as const }),
-      process: async () => ({ state: "staging" as const }),
-    },
+    MANAGED_SOURCE_PROCESSOR: pubenv.MANAGED_SOURCE_PROCESSOR,
   });
-  expect(await managedConsumer.consume(JSON.stringify(init))).toMatchObject({ status: "pending" });
+  await expect(managedConsumer.consume(JSON.stringify(init))).resolves.toMatchObject({
+    status: "pending",
+  });
   await c.core
     .prepare(
       "UPDATE managed_source_initializations SET state='failed',error_code='FIXTURE_FAILED' WHERE parent_operation_id=?",
@@ -358,34 +391,70 @@ it("runs actual publisher, Queue consumer and pinned provisioning completion on 
   const uncertain = await createCoreScheduledPublisher(
     {
       ...pubenv,
-      PROJECT_PROVISIONING_QUEUE: {
-        send: async () => {
-          throw new Error("Queue reply lost");
+      MANAGED_SOURCE_PROCESSOR: {
+        ...pubenv.MANAGED_SOURCE_PROCESSOR,
+        process: async () => {
+          throw new Error("Processor reply lost");
         },
       },
     },
-    1,
+    10,
   ).publishOne();
   expect(uncertain.managedSource.status).toBe("retry_scheduled");
   await c.core
     .prepare("UPDATE outbox_events SET available_at=? WHERE event_id=?")
     .bind(stamp, publicationEvent)
     .run();
-  emitted.length = 0;
+  // A lost processor reply can follow a Git push. A final dispatch refusal must preserve its candidate.
+  await c.core
+    .prepare(
+      "UPDATE managed_source_publications SET commit_sha=?2,tree_sha=?3 WHERE operation_id=?1",
+    )
+    .bind(publication, "a".repeat(40), "b".repeat(40))
+    .run();
+  expect(
+    await managed.store.managedSource.rejectProcessorManagedSourcePublication({
+      organizationId: managed.p.organizationId,
+      projectId: managed.p.projectId,
+      operationId: publication,
+      principalId: "user:user_seed",
+      eventId: newUlid(),
+      now: new Date().toISOString(),
+      errorCode: "MANAGED_SOURCE_DISPATCH_FAILED",
+    }),
+  ).toBe(false);
+  expect(
+    await managed.store.managedSource.rejectProcessorManagedSourcePublication({
+      organizationId: managed.p.organizationId,
+      projectId: managed.p.projectId,
+      operationId: publication,
+      principalId: "user:user_seed",
+      eventId: newUlid(),
+      now: new Date().toISOString(),
+      errorCode: "SOURCE_COMMIT_CONFLICT",
+    }),
+  ).toBe(true);
   expect((await createCoreScheduledPublisher(pubenv, 1).publishOne()).managedSource.status).toBe(
     "published",
   );
-  const publicationMessage = emitted
-    .map((v) => JSON.parse(v))
-    .find((v) => v.eventType === "ManagedSourcePublicationRequestedV1");
-  expect(publicationMessage?.operationId).toBe(publication);
+  const publicationMessage = {
+    ...init,
+    version: 1 as const,
+    eventType: "ManagedSourcePublicationRequestedV1" as const,
+    operationId: parseUlid(publication),
+    eventId: parseUlid(publicationEvent),
+  };
   expect(await managedConsumer.consume(JSON.stringify(publicationMessage))).toMatchObject({
-    status: "pending",
+    status: "completed",
+    durable: "managed_source_terminal",
   });
   await expect(
     runtime.readManagedSourceDispatchState({
       ...publicationMessage,
-      environmentId: managed.p.productionEnvironmentId,
+      organizationId: parseUlid(publicationMessage.organizationId),
+      projectId: parseUlid(publicationMessage.projectId),
+      billingEpochId: parseUlid(publicationMessage.billingEpochId),
+      environmentId: parseUlid(managed.p.productionEnvironmentId),
     }),
   ).rejects.toThrow("provenance");
 });
@@ -533,11 +602,9 @@ it("retains original attempt history through Queue uncertainty, accepts one immu
     {
       RUNTIME_CONFIGURATION_STATE: "configured",
       PROJECT_DISPATCH_RUNTIME: runtime,
-      PROJECT_PROVISIONING_QUEUE: {
-        send: async () => {
-          throw new Error("must not send invalid");
-        },
-      },
+      ...directTargets(() => {
+        throw new Error("must not send invalid");
+      }),
     },
     1,
   ).publishOne();
@@ -641,11 +708,9 @@ it("retains original attempt history through Queue uncertainty, accepts one immu
     {
       RUNTIME_CONFIGURATION_STATE: "configured",
       PROJECT_DISPATCH_RUNTIME: runtime,
-      PROJECT_PROVISIONING_QUEUE: {
-        send: async () => {
-          throw new Error("lost reply");
-        },
-      },
+      ...directTargets(() => {
+        throw new Error("lost reply");
+      }),
     },
     1,
   ).publishOne();
@@ -656,6 +721,34 @@ it("retains original attempt history through Queue uncertainty, accepts one immu
       .bind(uncertainProject.p.outbox.eventId)
       .first(),
   ).toEqual({ status: "retry_scheduled" });
+  // A rejected transport call provides no evidence that its Workflow failed to start.
+  const interrupted = await fixture("core-dispatch-interrupted");
+  const lostDispatch = vi.spyOn(workflowAdapters, "createDirectProjectProvisioningDispatch");
+  try {
+    lostDispatch.mockReturnValueOnce({
+      send: vi.fn().mockRejectedValue(new Error("Direct dispatch was interrupted")),
+    });
+    const retry = await createCoreScheduledPublisher(
+      {
+        RUNTIME_CONFIGURATION_STATE: "configured",
+        PROJECT_DISPATCH_RUNTIME: runtime,
+        ...directTargets(),
+      },
+      1,
+    ).publishOne();
+    expect(retry.provisioning.status).toBe("retry_scheduled");
+    expect(
+      await c.core
+        .prepare("SELECT status, error_code FROM delivery_attempts WHERE event_id=?")
+        .bind(interrupted.p.outbox.eventId)
+        .first(),
+    ).toEqual({
+      status: "retry_scheduled",
+      error_code: "PROJECT_PROVISIONING_QUEUE_SEND_UNCERTAIN",
+    });
+  } finally {
+    lostDispatch.mockRestore();
+  }
   expect(await c.core.prepare("PRAGMA foreign_key_check").all()).toMatchObject({ results: [] });
 });
 
@@ -672,11 +765,9 @@ it("keeps publishing provisioning, product and managed-source work when one expi
           throw new Error("native auth create outcome unresolved");
         },
       },
-      PROJECT_PROVISIONING_QUEUE: {
-        send: async (message) => {
-          messages.push(message);
-        },
-      },
+      ...directTargets((message) => {
+        messages.push(message);
+      }),
     },
     1,
   ).publishOne();
@@ -763,11 +854,9 @@ it("the minute publisher claims a never-woken product event once across a racing
       {
         RUNTIME_CONFIGURATION_STATE: "configured",
         PROJECT_DISPATCH_RUNTIME: lossy,
-        PROJECT_PROVISIONING_QUEUE: {
-          send: async (message) => {
-            sent.push(message);
-          },
-        },
+        ...directTargets((message) => {
+          sent.push(message);
+        }),
       },
       1,
     ).publishOne();
@@ -922,7 +1011,7 @@ it("ends a managed publication whose dispatch exhausted on the publisher tick, b
     {
       RUNTIME_CONFIGURATION_STATE: "configured",
       PROJECT_DISPATCH_RUNTIME: binding(managed.store),
-      PROJECT_PROVISIONING_QUEUE: { send: async () => undefined },
+      ...directTargets(),
     },
     1,
   );

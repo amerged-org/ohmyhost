@@ -10,7 +10,7 @@ import { HMR_OVERLAY_FIXTURES, hmrOverlaySha256 } from "./container/hmr-probe.mj
 
 // A pinned Git archive, not the local checkout, is the only fixture input to Docker.
 // The builder never receives .env.local, worktree credentials, or unrelated project files.
-const commit = "67c2c0cc04c4a257dcb82b062b61b30ae6c250fd";
+const commit = "96972ed16709ee0714a2ad785dba618088956117";
 const root = dirname(fileURLToPath(import.meta.url));
 
 // Never seed from arbitrary files: these exact public inputs are extracted from the

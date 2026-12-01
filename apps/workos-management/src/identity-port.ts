@@ -53,13 +53,14 @@ export type UserApiKeyFinishOutcome =
 export interface WorkosUserKeyIdentityPort {
   /** Refuses with `resource_not_found` unless the user, organization and session are all currently allowed. */
   authorizeUserApiKeyScope(input: UserKeyScopeInput): Promise<void>;
-  /** Commits the request BEFORE any provider key is created. The permissions are never caller input. */
+  /** Commits the request BEFORE any provider key is created. Optional permissions narrow the closed grantable set. */
   claimUserApiKeyCreation(
     input: UserKeyScopeInput & {
       readonly requestId: string;
       readonly auditEventId: string;
       readonly name: string;
       readonly idempotencyKey: string;
+      readonly permissions?: readonly string[];
     },
   ): Promise<UserApiKeyClaim>;
   finishUserApiKeyCreation(

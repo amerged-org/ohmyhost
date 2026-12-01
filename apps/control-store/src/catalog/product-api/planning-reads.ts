@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { GUEST_POOL_ORGANIZATION_ID } from "@ohmyhost/contracts/previews";
 import { parseHostingRegion, parseNewProductionFrameworkPlan, parseUlid } from "@ohmyhost/platform";
 import { parseProjectHandle, projectEnvironmentAddress } from "@ohmyhost/project-handles";
 import { routeOrganization, ulid, instant, type CatalogContext } from "../common.js";
@@ -17,13 +18,13 @@ const API_PLANNING_SOURCE_SQL = `SELECT project.handle,project.region,project.da
  grant_record.source_connection_id,grant_record.grant_id,grant_record.provider,grant_record.github_installation_id,
  grant_record.external_repository_id,grant_record.repository_owner,grant_record.repository_name,grant_record.granted_at,binding.generation source_generation
  FROM projects project JOIN environments environment USING(organization_id,project_id)
- JOIN cloudflare_project_domains domain USING(organization_id,project_id)
+ LEFT JOIN cloudflare_project_domains domain ON domain.organization_id=project.organization_id AND domain.project_id=project.project_id
+  AND domain.deleted_at IS NULL AND domain.handle=project.handle AND domain.zone_name='omh.st'
  JOIN project_sources source USING(organization_id,project_id)
  JOIN repository_grants grant_record ON grant_record.organization_id=source.organization_id AND grant_record.project_id=source.project_id AND grant_record.grant_id=source.grant_id
  JOIN project_source_bindings binding ON binding.organization_id=grant_record.organization_id AND binding.project_id=grant_record.project_id AND binding.source_connection_id=grant_record.source_connection_id
  WHERE project.organization_id=?1 AND project.project_id=?2 AND project.owner_state='active' AND project.lifecycle_state='active'
  AND environment.name=COALESCE(?3,CASE WHEN EXISTS(SELECT 1 FROM environments preferred WHERE preferred.organization_id=project.organization_id AND preferred.project_id=project.project_id AND preferred.name='dev') THEN 'dev' ELSE 'prod' END)
- AND domain.deleted_at IS NULL AND domain.handle=project.handle AND domain.zone_name='omh.st'
  AND source.state='ready' AND (?4 IS NULL OR grant_record.source_connection_id=?4)
  AND NOT EXISTS(SELECT 1 FROM repository_grant_revocations revoked WHERE revoked.grant_id=grant_record.grant_id)
  ORDER BY source.updated_at DESC LIMIT 1`;
@@ -42,6 +43,8 @@ export async function readApiPlanningSource(context: CatalogContext, raw: unknow
   ]);
   const r = result?.results[0];
   if (r === undefined) return null;
+  if (r["production_domain"] == null && i.organizationId !== GUEST_POOL_ORGANIZATION_ID)
+    return null;
   if ((jurisdictions?.results.length ?? 0) > 1) throw new Error("project_r2_bucket_conflict");
   const region = parseHostingRegion(r["region"]),
     storageJurisdiction = z
@@ -50,11 +53,14 @@ export async function readApiPlanningSource(context: CatalogContext, raw: unknow
     projectHandle = parseProjectHandle(text(r, "handle")),
     environmentName = z.enum(["dev", "prod"]).parse(r["environment_name"]);
   const platform =
-    r["production_domain"] === `${projectHandle}.check.omh.st` ? "production" : "development";
+    r["production_domain"] == null || r["production_domain"] === `${projectHandle}.check.omh.st`
+      ? "production"
+      : "development";
   const address = { projectId: parseUlid(i.projectId), handle: projectHandle, platform } as const;
   if (
+    r["production_domain"] != null &&
     r["production_domain"] !==
-    projectEnvironmentAddress({ ...address, environmentName: "prod" }).hostname
+      projectEnvironmentAddress({ ...address, environmentName: "prod" }).hostname
   )
     throw new TypeError("Persisted project domain is invalid");
   return {
@@ -141,7 +147,7 @@ export async function readApiPromotionEnvironments(context: CatalogContext, raw:
 }
 const API_PROMOTION_TARGET_SQL = `SELECT project.data_mode,json_extract(plan.framework_plan,'$.database.enabled') database_enabled,project.active_billing_epoch_id billing_epoch_id,
  source.active_deployment_id source_deployment_id,source.active_revision_id source_revision_id,revision.artifact_id source_artifact_id,artifact.artifact_sha256,
- source.head_version source_head_version,target.head_version target_head_version
+ source.head_version source_head_version,target.head_version target_head_version,plan.risks source_plan_risks
  FROM environments source JOIN environments target ON target.organization_id=source.organization_id AND target.project_id=source.project_id AND target.environment_id=?4 AND target.name='prod'
  JOIN projects project ON project.organization_id=source.organization_id AND project.project_id=source.project_id AND project.owner_state='active' AND project.lifecycle_state='active'
  JOIN deployments deployment ON deployment.organization_id=source.organization_id AND deployment.project_id=source.project_id AND deployment.environment_id=source.environment_id AND deployment.deployment_id=source.active_deployment_id AND deployment.status='succeeded'
@@ -175,6 +181,7 @@ export async function readApiPromotionTarget(context: CatalogContext, raw: unkno
     sourceRevisionId: parseUlid(text(r, "source_revision_id")),
     sourceArtifactId: parseUlid(text(r, "source_artifact_id")),
     sourceArtifactDigest: bytes(r["artifact_sha256"]),
+    sourcePlanRisks: z.array(z.string()).parse(JSON.parse(text(r, "source_plan_risks"))),
     expectedSourceHeadVersion: integer(r["source_head_version"]),
     targetEnvironmentId: parseUlid(i.targetEnvironmentId),
     expectedTargetHeadVersion: integer(r["target_head_version"]),

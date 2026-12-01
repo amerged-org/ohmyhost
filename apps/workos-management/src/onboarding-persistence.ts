@@ -2,7 +2,7 @@
 export interface OnboardingRequest {
   readonly initial?: boolean;
   readonly userId: string;
-  readonly sessionId: string;
+  readonly sessionId: string | null;
   readonly name: string;
   readonly signupSource: string;
   readonly idempotencyKey: string;
@@ -12,6 +12,8 @@ export interface OnboardingRequestRow {
   readonly request_sha256: Buffer;
   readonly name: string;
   readonly signup_source: string;
+  readonly organization_attempted: boolean;
+  readonly membership_attempted: boolean;
   readonly workos_organization_id: string | null;
   readonly organization_id: string | null;
 }
@@ -29,6 +31,7 @@ export interface OnboardingCompleteInput {
   readonly now: string;
 }
 export interface OrganizationOnboardingPersistence {
+  isPendingMembership(userId: string, workosOrganizationId: string): Promise<boolean>;
   isSessionEligible(input: {
     sessionId: string;
     workosUserId: string;
@@ -38,12 +41,12 @@ export interface OrganizationOnboardingPersistence {
   prepare(
     input: OnboardingPrepareInput,
   ): Promise<{ request: OnboardingRequest; row: OnboardingRequestRow }>;
-  claimOrganization(requestId: string, userId: string): Promise<boolean>;
+  claimOrganization(requestId: string, userId: string, alreadyAttempted: boolean): Promise<boolean>;
   recordOrganization(
     requestId: string,
     userId: string,
     workosOrganizationId: string,
   ): Promise<void>;
-  claimMembership(requestId: string, userId: string): Promise<boolean>;
+  claimMembership(requestId: string, userId: string, alreadyAttempted: boolean): Promise<boolean>;
   complete(input: OnboardingCompleteInput): Promise<{ id: string; name: string }>;
 }

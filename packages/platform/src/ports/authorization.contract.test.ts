@@ -80,6 +80,7 @@ describe("AuthorizationPort contract", () => {
       "mail-domains:read",
       "mail-domains:use",
       "mail-domains:admin",
+      "runtime:use",
     ]);
   });
 });

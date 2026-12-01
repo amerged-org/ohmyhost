@@ -1,6 +1,95 @@
 /* Copy explicitly displayed portal values only after a customer action. */
 if (location.pathname === "/login/callback")
   history.replaceState(null, "", document.body.dataset.returnPath);
+// The authenticated portal releases a bounded receipt. Only the isolated first-party frame handles Google.
+function sendGaReceipt(receipt) {
+  if (!document.cookie.split(";").some((part) => part.trim() === "omh_ga_conversions=v1.granted"))
+    return Promise.resolve();
+  return new Promise((resolve) => {
+    const frame = document.createElement("iframe");
+    const site = "https://ohmyho.st";
+    frame.hidden = true;
+    frame.referrerPolicy = "no-referrer";
+    frame.src = site + "/analytics/conversion-receipt";
+    const finish = (queued = false) => {
+      globalThis.clearTimeout(timer);
+      globalThis.removeEventListener("message", receive);
+      // The GA tag may acknowledge before its transport has been dispatched.
+      if (!queued) frame.remove();
+      resolve();
+    };
+    const receive = (event) => {
+      if (
+        event.origin !== site ||
+        event.source !== frame.contentWindow ||
+        event.data?.version !== 1
+      )
+        return;
+      if (event.data.type === "omh.conversion.ready") {
+        if (
+          !document.cookie
+            .split(";")
+            .some((part) => part.trim() === "omh_ga_conversions=v1.granted")
+        ) {
+          finish();
+          return;
+        }
+        frame.contentWindow.postMessage(
+          { type: "omh.conversion.record", version: 1, ...receipt },
+          site,
+        );
+      } else if (
+        event.data.type === "omh.conversion.result" &&
+        event.data.receipt_id === receipt.receipt_id
+      )
+        finish(event.data.status === "queued");
+    };
+    const timer = setTimeout(finish, 12000);
+    globalThis.addEventListener("message", receive);
+    document.body.append(frame);
+  });
+}
+
+async function collectMeasurements(mode) {
+  const csrf = document.querySelector('input[name="csrf"]')?.value;
+  if (!csrf) return;
+  const delays = mode === "return" ? [0, 5000, 15000, 30000] : [0, 1500, 5000];
+  for (const delay of delays) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const response = await fetch("/portal/measurement", {
+      method: "POST",
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: { "x-omh-csrf": csrf },
+    });
+    if (!response.ok) return;
+    const { openai, ga, retrySignup, retryPaid } = await response.json();
+    for (const event of openai) {
+      if (typeof globalThis.oaiq === "function") {
+        if (event === "registration_completed")
+          globalThis.oaiq("measure", event, { type: "customer_action" });
+        if (event === "subscription_created")
+          globalThis.oaiq("measure", event, { type: "plan_enrollment" });
+      }
+    }
+    // Resolve or time out the child before another receipt starts; unrelated portal actions never wait.
+    for (const receipt of ga) await sendGaReceipt(receipt);
+    if (
+      !retrySignup &&
+      !retryPaid &&
+      (mode !== "return" ||
+        openai.includes("subscription_created") ||
+        ga.some((receipt) => receipt.event === "purchase"))
+    )
+      return;
+  }
+}
+const measurement = document.body?.dataset?.portalMeasurement;
+if (measurement === "once" || measurement === "return") {
+  if (measurement === "return" && location.search === "?checkout=subscription_created")
+    history.replaceState(null, "", location.pathname);
+  void collectMeasurements(measurement).catch(() => {});
+}
 document.querySelectorAll("[data-copy-target]").forEach((button) => {
   let feedbackTimer;
   let attempt = 0;

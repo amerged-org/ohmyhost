@@ -73,8 +73,11 @@ export interface ProjectDispatchRuntimeBinding {
   failProductDispatch(input: FailureInput): Promise<Failure | null>;
   claimManagedSourceDispatch(input: ClaimInput): Promise<DispatchClaim | null>;
   recoverManagedSourceDispatch(input: RecoverInput): Promise<Recovery | null>;
-  /** Ends one managed publication whose dispatch exhausted; false when none is pending. */
-  sweepExhaustedManagedSourceDispatch(input: { readonly now: string }): Promise<boolean>;
+  /** Ends an exhausted undispatched source, or reserves one due original candidate for observation. */
+  sweepExhaustedManagedSourceDispatch(input: {
+    readonly now: string;
+    readonly observeCandidate?: true;
+  }): Promise<boolean | ManagedSourcePublicationMessageV1>;
   acknowledgeManagedSourceDispatch(input: ExactInput & { readonly now: string }): Promise<boolean>;
   failManagedSourceDispatch(input: FailureInput): Promise<Failure | null>;
   recoverProductExecutionLease(input: { readonly now: string }): Promise<unknown | null>;

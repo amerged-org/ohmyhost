@@ -33,9 +33,11 @@ export interface DeploymentInventoryPort {
   readManagedSourceInventory(
     input: Parameters<typeof readManagedSourceDeletionInventory>[1],
   ): ReturnType<typeof readManagedSourceDeletionInventory>;
-  readDeletionEvidence(
-    input: Parameters<typeof readWfpProjectDeletionEvidence>[1],
-  ): ReturnType<typeof readWfpProjectDeletionEvidence>;
+  readDeletionEvidence(input: Parameters<typeof readWfpProjectDeletionEvidence>[1]): Promise<
+    Awaited<ReturnType<typeof readWfpProjectDeletionEvidence>> & {
+      readonly jobResourcesPending?: true;
+    }
+  >;
   readCleanupResources(
     input: Parameters<typeof readCandidateCleanupResources>[1],
   ): ReturnType<typeof readCandidateCleanupResources>;

@@ -2072,6 +2072,7 @@ describe("CloudflareWfpProvider worker binding boundary", () => {
     for (const binding of [
       { type: "assets", name: "ASSETS" },
       { type: "images", name: "IMAGES" },
+      { type: "plain_text", name: "OHMYHOST_JOBS_BASE_URL", text: "https://jobs.ohmyho.st" },
     ]) {
       const fetch = uploadUntilReadback(envelope([binding])).mockResolvedValueOnce(details());
       await expect(
@@ -2080,5 +2081,72 @@ describe("CloudflareWfpProvider worker binding boundary", () => {
         ),
       ).resolves.toMatchObject({ providerTag: TAG_A });
     }
+  });
+
+  it("preserves the deployment-scoped OHMYHOST_JOBS_TOKEN binding during runtime secret sync", async () => {
+    const manifest = await createRuntimeSecretManifest([await runtimeSecret("API_TOKEN")]);
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(details())
+      .mockResolvedValueOnce(
+        envelope([
+          { name: "OHMYHOST_JOBS_TOKEN", type: "secret_text" },
+          { name: "STALE_SECRET", type: "secret_text" },
+        ]),
+      )
+      .mockResolvedValueOnce(envelope([{ name: "API_TOKEN", type: "secret_text" }]))
+      .mockResolvedValueOnce(
+        envelope([
+          { name: "API_TOKEN", type: "secret_text" },
+          { name: "OHMYHOST_JOBS_TOKEN", type: "secret_text" },
+        ]),
+      )
+      .mockResolvedValueOnce(details());
+
+    const synced = await provider(fetch).syncRuntimeSecrets({
+      scope: input().scope,
+      deployment: receipt(),
+      manifest,
+    });
+    expect(synced.secretNames).toEqual(["API_TOKEN"]);
+    const patchBody = JSON.parse(String(fetch.mock.calls[2]?.[1]?.body));
+    expect(patchBody.secrets).toHaveProperty("API_TOKEN");
+    expect(patchBody.secrets).toHaveProperty("STALE_SECRET", null);
+    expect(patchBody.secrets).not.toHaveProperty("OHMYHOST_JOBS_TOKEN");
+
+    for (const reserved of ["OHMYHOST_JOBS_TOKEN", "OHMYHOST_JOBS_BASE_URL"]) {
+      const colliding = await createRuntimeSecretManifest([await runtimeSecret(reserved)]);
+      await expect(
+        provider(vi.fn()).syncRuntimeSecrets({
+          scope: input().scope,
+          deployment: receipt(),
+          manifest: colliding,
+        }),
+      ).rejects.toBeInstanceOf(CloudflareWfpInputError);
+    }
+
+    const maxCustomer = await Promise.all(
+      Array.from({ length: 100 }, (_, index) =>
+        runtimeSecret(`CUSTOMER_${String(index).padStart(3, "0")}`),
+      ),
+    );
+    const maxManifest = await createRuntimeSecretManifest(maxCustomer);
+    const maxObserved = [
+      ...maxCustomer.map((secret) => ({ name: secret.name, type: "secret_text" })),
+      { name: "OHMYHOST_JOBS_TOKEN", type: "secret_text" },
+    ];
+    const maxFetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(details())
+      .mockResolvedValueOnce(envelope(maxObserved))
+      .mockResolvedValueOnce(envelope(maxObserved))
+      .mockResolvedValueOnce(envelope(maxObserved))
+      .mockResolvedValueOnce(details());
+    const maxSynced = await provider(maxFetch).syncRuntimeSecrets({
+      scope: input().scope,
+      deployment: receipt(),
+      manifest: maxManifest,
+    });
+    expect(maxSynced.secretNames).toHaveLength(100);
   });
 });

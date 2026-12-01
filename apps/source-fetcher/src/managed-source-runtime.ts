@@ -2,7 +2,7 @@ import { parseUlid, type SourceArchiveIdentity } from "@ohmyhost/platform";
 import { createBuildArchiveSink, type BuildRunnerBinding } from "./build-archive-sink.js";
 import {
   createManagedGitRpc,
-  withManagedSourceMemoryBudget,
+  withSourceArchiveMemoryBudget,
   observeManagedSourceOperation,
   type ManagedSourceBindings,
 } from "./managed-git-rpc.js";
@@ -12,6 +12,7 @@ import {
   SourceFetcherConfigurationError,
   SourceFetcherContractError,
   SourceFetcherInputError,
+  SourceFetcherTransportError,
   type ImmutableSourceArchiveReceipt,
 } from "./source-fetcher.js";
 
@@ -187,7 +188,7 @@ export function createManagedSourceRuntime(
   return Object.freeze({
     async readArchive(raw: unknown): Promise<Uint8Array> {
       try {
-        return await withManagedSourceMemoryBudget(async () => {
+        return await withSourceArchiveMemoryBudget(async () => {
           const { archive } = await exportSource(raw, true);
           const hash = Array.from(
             new Uint8Array(await subtle.digest("SHA-256", new Uint8Array(archive.bytes).buffer)),
@@ -201,24 +202,28 @@ export function createManagedSourceRuntime(
         throw normalizeSourceFetcherFailure(error);
       }
     },
-    async inspectExact(raw: unknown) {
+    async inspectExact(raw: unknown, deadlineMs?: number) {
       try {
-        return await withManagedSourceMemoryBudget(async () => {
+        return await withSourceArchiveMemoryBudget(async () => {
+          if (deadlineMs !== undefined && now().getTime() >= deadlineMs)
+            throw new SourceFetcherTransportError();
           const { request, archive } = await exportSource(raw, true);
+          if (deadlineMs !== undefined && now().getTime() >= deadlineMs)
+            throw new SourceFetcherTransportError();
           return Object.freeze({
             resolvedCommitSha: request.commitSha,
             sourceSha256: archive.sha256,
             byteLength: archive.byteLength,
-            ...(await inspectFrameworkArchive(archive.bytes)),
+            ...(await inspectFrameworkArchive(archive.bytes, undefined, true)),
           });
-        });
+        }, deadlineMs === undefined);
       } catch (error) {
         throw normalizeSourceFetcherFailure(error);
       }
     },
     async acquireExact(raw: unknown): Promise<ImmutableSourceArchiveReceipt> {
       try {
-        return await withManagedSourceMemoryBudget(async () => {
+        return await withSourceArchiveMemoryBudget(async () => {
           const { request, archive, time } = await exportSource(raw, false);
           if (archive.sha256 !== request.expectedSourceSha256)
             throw new SourceFetcherContractError();

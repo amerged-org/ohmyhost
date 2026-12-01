@@ -1,6 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { admitAi, releaseAi, settleAi, sweepAi } from "../../src/catalog/ai/index.js";
+import { newUlid } from "../../src/catalog/common.js";
+import { bucketOf } from "../../src/router.js";
 import { runReserve } from "../../src/catalog/credit/index.js";
 import { createTestControl, type TestControl } from "../support/control-d1.js";
 import { ulidOf } from "../support/platform-fixtures.js";
@@ -167,6 +169,58 @@ describe("sweeping AI reservations that were never resolved", () => {
       released: 0,
       skipped: 0,
     });
+  });
+
+  it("skips a fenced bucket and continues after one tenant's release path fails", async () => {
+    const fenced = await readyProject(control, { credits: 50 });
+    const unavailable = await readyProject(control, { credits: 50 });
+    const live = await readyProject(control, { credits: 50 });
+    const org = (p: AiProject) => p.project.organizationId;
+    const [first, failed, last] = [
+      await oldAiReservation(fenced),
+      await oldAiReservation(unavailable),
+      await oldAiReservation(live),
+    ];
+    const context = fenced.context;
+    const bucket = await bucketOf(org(fenced));
+    expect(await bucketOf(org(unavailable))).not.toBe(bucket);
+    expect(await bucketOf(org(live))).not.toBe(bucket);
+    await control.core
+      .prepare(
+        "INSERT INTO bucket_fences(bucket,state,move_id,fenced_at) VALUES(?1,'moving',?2,'2026-10-29T00:00:00.000000Z')",
+      )
+      .bind(bucket, newUlid())
+      .run();
+    const originalRoute = context.router.routeOrganization.bind(context.router);
+    const route = vi
+      .spyOn(context.router, "routeOrganization")
+      .mockImplementation(async (organizationId) => {
+        if (organizationId === org(unavailable)) throw new Error("test tenant route failure");
+        return originalRoute(organizationId);
+      });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await sweepAi(context, { olderThanMs: 60_000, limit: 2 })).toEqual({
+        released: 1,
+        skipped: 1,
+      });
+      expect(route).not.toHaveBeenCalledWith(org(fenced));
+      expect(warn).toHaveBeenCalledOnce();
+      expect(await openReservations(control.core, org(fenced))).toEqual([first]);
+      expect(await openReservations(control.core, org(unavailable))).toEqual([failed]);
+      expect(await openReservations(control.core, org(live))).toEqual([]);
+      expect(
+        await control.core
+          .prepare("SELECT kind FROM credit_log WHERE key=?1")
+          .bind(`release:${last}`)
+          .first(),
+      ).toEqual({ kind: "release" });
+    } finally {
+      route.mockRestore();
+      warn.mockRestore();
+      await control.core.prepare("DELETE FROM bucket_fences WHERE bucket=?1").bind(bucket).run();
+      await sweepAi(context, { olderThanMs: 60_000, limit: 100 });
+    }
   });
 
   it("releases at most the limit per run", async () => {

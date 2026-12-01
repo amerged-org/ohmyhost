@@ -940,6 +940,10 @@ describe("productApi.acceptApiProductOperation", () => {
       code: "CLEANUP_FAILED",
       message: "cleanup failed",
     });
+    expect(await api.readApiProductStatus(scope)).toMatchObject({
+      cleanupState: "reconciliation_required",
+      latestOperation: { operation_id: first.operationId, state: "failed" },
+    });
     const attempt = newUlid();
     await control.core
       .prepare(
@@ -989,7 +993,7 @@ describe("productApi.acceptApiProductOperation", () => {
   }, 30_000);
 });
 
-it("refuses a database-enabled deployment that would make an eleventh database of the organization, and does not count a retired database", async () => {
+it("refuses a database-enabled deployment that would make an eleventh database until provider deletion is confirmed", async () => {
   const rig = await productRig(control),
     { sourceConnectionId } = await linkSource(rig);
   const plan = planRequest(rig, sourceConnectionId, {
@@ -1038,12 +1042,42 @@ it("refuses a database-enabled deployment that would make an eleventh database o
   await expect(rig.store.productApi.acceptApiProductOperation(deployment())).rejects.toThrow(
     "database_limit_reached",
   );
-  // A retired database is no longer one of the organization's databases, so the deployment is admitted.
+  // A queued or running provider delete still occupies capacity. A confirmed delete frees the slot
+  // even when webhook cleanup has not retired the active target head yet.
+  const deletionOperationId = newUlid();
+  await control.core.batch([
+    control.core
+      .prepare(
+        `INSERT INTO operations(organization_id,project_id,operation_id,state,billing_epoch_id,created_at,updated_at)
+      VALUES(?1,?2,?3,'running',?4,'2026-10-02T00:00:00.000000Z','2026-10-02T00:00:00.000000Z')`,
+      )
+      .bind(rig.organizationId, rig.projectId, deletionOperationId, rig.billingEpochId),
+    control.core
+      .prepare(
+        `INSERT INTO database_provider_operations(organization_id,project_id,physical_environment_id,
+      operation_id,claim_id,step,idempotency_key,provider_project_id,request_digest,request_body,provider_operation_id,database_id,state,dispatched_at,observed_at)
+      SELECT organization_id,project_id,physical_environment_id,?4,?5,'database.delete',?6,provider_project_id,
+      zeroblob(32),json_object('database_id',database_id),?7,database_id,'pending','2026-10-02T00:00:00.000000Z','2026-10-02T00:00:00.000000Z'
+      FROM database_provider_target_revisions WHERE organization_id=?1 AND project_id=?2 AND physical_environment_id=?3`,
+      )
+      .bind(
+        rig.organizationId,
+        rig.projectId,
+        databases[0],
+        deletionOperationId,
+        newUlid(),
+        `omh-${"a".repeat(64)}`,
+        `op_${"b".repeat(20)}`,
+      ),
+  ]);
+  await expect(rig.store.productApi.acceptApiProductOperation(deployment())).rejects.toThrow(
+    "database_limit_reached",
+  );
   await control.core
     .prepare(
-      "UPDATE database_provider_target_heads SET state='retired',updated_at='2026-10-02T00:00:00.000000Z' WHERE organization_id=?1 AND physical_environment_id=?2",
+      "UPDATE database_provider_operations SET state='succeeded' WHERE organization_id=?1 AND operation_id=?2",
     )
-    .bind(rig.organizationId, databases[0])
+    .bind(rig.organizationId, deletionOperationId)
     .run();
   await expect(rig.store.productApi.acceptApiProductOperation(deployment())).resolves.toMatchObject(
     { state: "queued" },

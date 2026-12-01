@@ -51,9 +51,9 @@ it("records authenticated REST calls with trusted authorized scope and a bounded
   const app = createControlApi(deps);
   const response = await app.request(`${API}/v1/projects/${PROJECT_ID}`, { headers: BEARER });
   expect(response.status).toBe(200);
-  expect(records).toHaveLength(2);
+  expect(records).toHaveLength(1);
   records.forEach(parseUsageLogRecord);
-  expect(records[1]).toMatchObject({
+  expect(records[0]).toMatchObject({
     operation: "getProject",
     phase: "finished",
     account_id: "user_1",
@@ -61,8 +61,6 @@ it("records authenticated REST calls with trusted authorized scope and a bounded
     project_id: PROJECT_ID,
     outcome: "succeeded",
   });
-  expect(records[0]?.invocation_id).toBe(records[1]?.invocation_id);
-  expect(records[0]?.record_id).not.toBe(records[1]?.record_id);
   const fail = createControlApi(
     routeDependencies({
       authorization: { check: async () => "deny" },

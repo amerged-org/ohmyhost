@@ -34,6 +34,7 @@ describe("storage gateway Core profile", () => {
     for (const file of ["wrangler.development.jsonc", "wrangler.production.jsonc"]) {
       const { vars, capabilities, limiters } = await profile(file);
       expect(Object.keys(capabilities).sort()).toEqual([
+        "JOB_INPUT_AUTHORITY",
         "STORAGE_DATA_RUNTIME",
         "STORAGE_GATEWAY_RUNTIME",
       ]);

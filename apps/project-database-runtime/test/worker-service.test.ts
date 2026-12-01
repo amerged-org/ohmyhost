@@ -23,6 +23,7 @@ import {
   ProjectDatabaseAdmin,
   ProjectDatabaseConnection,
   ProjectDatabaseEnvironment,
+  ProjectDatabaseLocalBridge,
   ProjectDatabaseService,
 } from "../src/worker-service.js";
 import { ProjectDatabaseInputError, ProjectDatabaseResultError } from "../src/service.js";
@@ -332,6 +333,168 @@ describe("shared project database boundary", () => {
       expect(aborts).toBe(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("routes ProjectDatabaseLocalBridge query, transaction and openWebSocket to the scoped Durable Object", async () => {
+    let stored: unknown;
+    const storage = {
+      async get<T>() {
+        return stored as T | undefined;
+      },
+      async put(_key: string, value: unknown) {
+        stored = structuredClone(value);
+      },
+    };
+    const namespace = {
+      jurisdiction() {
+        return this;
+      },
+      getByName() {
+        return object;
+      },
+    };
+    const env = {
+      DATABASE_REGION: "us" as const,
+      DATABASE_REGISTRY_KEY: btoa("k".repeat(32)),
+      DATABASE_ENVIRONMENTS: namespace,
+      OHMYHOST_MAIL_GATEWAY: { fetch: async () => new Response(null, { status: 202 }) },
+    };
+    const object = new ProjectDatabaseEnvironment({ storage }, env);
+    const bridge = new ProjectDatabaseLocalBridge({ props: {} }, env);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(bridge.query(scope, { text: "SELECT 1", values: [] })).rejects.toThrow(
+        "project_database_query_failed",
+      );
+      await expect(bridge.transaction(scope, [{ text: "SELECT 1", values: [] }])).rejects.toThrow(
+        "project_database_transaction_failed",
+      );
+      expect((await bridge.fetch(new Request("https://db.test/local-bridge-ws"))).status).toBe(426);
+      const wsPayload = btoa(
+        JSON.stringify([
+          "object",
+          [
+            [
+              "scope",
+              [
+                "object",
+                [
+                  ["organizationId", ["string", organizationId]],
+                  ["projectId", ["string", projectId]],
+                  ["environmentId", ["string", environmentId]],
+                  ["physicalEnvironmentId", ["string", environmentId]],
+                  ["registrationVersion", ["number", 1]],
+                  ["region", ["string", "us"]],
+                ],
+              ],
+            ],
+            ["mode", ["string", "open"]],
+            ["identity", ["null", null]],
+            ["nonce", ["string", "nonce-1234567890123456"]],
+            ["exp", ["number", Date.now() + 30_000]],
+          ],
+        ]),
+      )
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replace(/=+$/u, "");
+      const wsReq = () =>
+        new Request("https://db.test/local-bridge-ws", {
+          headers: { upgrade: "websocket", "x-omh-local-db-ws": wsPayload },
+        });
+      await expect(bridge.fetch(wsReq())).rejects.toThrow("project_database_open_failed");
+      // Replay of the same nonce is rejected at the DO boundary across isolates.
+      expect((await bridge.fetch(wsReq())).status).toBe(401);
+
+      // Exercise openLocalBridgeWebSocket both without WebSocketPair (503) and with a real frame round-trip.
+      const fakeConn = {
+        query: vi.fn(async () => ({ command: "SELECT", rows: [{ ok: 1 }], rowCount: 1 })),
+        commit: vi.fn(async () => ({ type: "ohmyhost.database-rls-commit/v1" })),
+        close: vi.fn(async () => undefined),
+      };
+      vi.spyOn(object, "open").mockResolvedValue(fakeConn as never);
+      const originalPair = Reflect.get(globalThis, "WebSocketPair");
+      Reflect.deleteProperty(globalThis, "WebSocketPair");
+      try {
+        const missingPair = await object.openLocalBridgeWebSocket(scope, "open", null);
+        expect(missingPair.status).toBe(503);
+        expect(fakeConn.close).toHaveBeenCalledOnce();
+
+        const serverListeners = new Map<string, ((event?: unknown) => void)[]>();
+        const sentFrames: string[] = [];
+        const serverWs = {
+          accept: vi.fn(),
+          send: vi.fn((data: string) => sentFrames.push(data)),
+          close: vi.fn(),
+          addEventListener(type: string, fn: (event?: unknown) => void) {
+            const list = serverListeners.get(type) ?? [];
+            list.push(fn);
+            serverListeners.set(type, list);
+          },
+        };
+        Reflect.set(
+          globalThis,
+          "WebSocketPair",
+          class {
+            0 = {};
+            1 = serverWs;
+          },
+        );
+        const origResponse = globalThis.Response;
+        const stubbedResponse = class extends origResponse {
+          public readonly webSocket: unknown;
+          public constructor(body: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+            super(body, { status: init?.status === 101 ? 200 : (init?.status ?? 200) });
+            this.webSocket = init?.webSocket;
+          }
+        };
+        vi.stubGlobal("Response", stubbedResponse);
+        try {
+          const upgraded = await object.openLocalBridgeWebSocket(scope, "open", null);
+          expect(upgraded).toBeDefined();
+          expect(serverWs.accept).toHaveBeenCalledOnce();
+          const emitMessage = (frame: unknown) => {
+            for (const fn of serverListeners.get("message") ?? []) {
+              fn({ data: JSON.stringify(frame) });
+            }
+          };
+          emitMessage([
+            "object",
+            [
+              ["id", ["number", 1]],
+              ["op", ["string", "query"]],
+              ["payload", ["object", [["text", ["string", "SELECT 1"]]]]],
+            ],
+          ]);
+          emitMessage([
+            "object",
+            [
+              ["id", ["number", 2]],
+              ["op", ["string", "commit"]],
+            ],
+          ]);
+          emitMessage([
+            "object",
+            [
+              ["id", ["number", 3]],
+              ["op", ["string", "close"]],
+            ],
+          ]);
+          await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+          expect(fakeConn.query).toHaveBeenCalledOnce();
+          expect(fakeConn.commit).toHaveBeenCalledOnce();
+          expect(sentFrames.length).toBeGreaterThanOrEqual(2);
+          expect(serverWs.close).toHaveBeenCalled();
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      } finally {
+        if (originalPair !== undefined) Reflect.set(globalThis, "WebSocketPair", originalPair);
+        else Reflect.deleteProperty(globalThis, "WebSocketPair");
+      }
+    } finally {
+      logged.mockRestore();
     }
   });
 });

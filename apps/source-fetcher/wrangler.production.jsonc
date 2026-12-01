@@ -41,6 +41,11 @@
   ],
   "services": [
     {
+      "binding": "JOB_BUILD_AUTHORITY",
+      "service": "ohmyho-control-store-production",
+      "entrypoint": "JobBuildSourceRuntime",
+    },
+    {
       "binding": "PREVIEW_CONTROL",
       "service": "ohmyho-control-store-production",
       "entrypoint": "PreviewSourceRuntime",

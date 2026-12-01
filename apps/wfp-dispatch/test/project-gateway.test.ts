@@ -120,6 +120,20 @@ describe("project-isolated WFP gateway", () => {
     );
   });
 
+  it("applies the browser origin policy to WebSocket upgrades", async () => {
+    const { environment, workerFetch } = gatewayBinding(async () => new Response("ok"));
+    const worker = createProjectIsolatedGatewayWorker();
+    const upgrade = (headers: Record<string, string>) =>
+      worker.fetch(
+        new Request(PUBLIC_ORIGIN, { headers: { upgrade: "WebSocket", ...headers } }),
+        environment,
+      );
+    expect((await upgrade({ cookie: "session=test" })).status).toBe(403);
+    expect((await upgrade({ origin: PUBLIC_ORIGIN, cookie: "session=test" })).status).toBe(200);
+    expect((await upgrade({})).status).toBe(200);
+    expect(workerFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("dispatches to the configured project and never derives a target from caller input", async () => {
     const { environment, get, workerFetch } = gatewayBinding(async (request) => {
       expect(new URL(request.url).origin).toBe(PUBLIC_ORIGIN);

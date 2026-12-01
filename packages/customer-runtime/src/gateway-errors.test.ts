@@ -1,11 +1,59 @@
 import { expect, it } from "vitest";
 
+import { fetchWithTimeout } from "./http.js";
 import { createTransactionalMailClient } from "./mail.js";
 import { createPrivateStorageClient } from "./storage.js";
 
 const projectId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const environmentId = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const transferId = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+
+it("sends a managed mail request once with manual redirects and hides every redirect target", async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const requests: Request[] = [];
+    const mail = createTransactionalMailClient({
+      endpoint: "https://gateway.example.test",
+      key: "k".repeat(43),
+      projectId,
+      fetch: async (request) => {
+        requests.push(request);
+        return Response.redirect("https://redirect.example.test/private", status);
+      },
+    });
+    const failed = mail.send({
+      idempotencyKey: "mail-redirect-1",
+      to: "person@example.test",
+      subject: "Test",
+      text: "Test",
+    });
+    await expect(failed).rejects.toMatchObject({
+      code: "gateway_response_invalid",
+      status,
+      retryable: false,
+    });
+    await expect(failed).rejects.not.toThrow(/redirect\.example\.test|private/u);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toBe("https://gateway.example.test/v1/send");
+    expect(requests[0]?.redirect).toBe("manual");
+  }
+});
+
+it("preserves a conditional 304 from the original transport", async () => {
+  const response = new Response(null, { status: 304, headers: { etag: '"cached"' } });
+  const request = new Request("https://signed.example.test/object", {
+    headers: { "if-none-match": '"cached"' },
+  });
+  const observed = await fetchWithTimeout(
+    async (outgoing) => {
+      expect(outgoing.headers.get("if-none-match")).toBe('"cached"');
+      return response;
+    },
+    request,
+    1000,
+  );
+  expect(observed).toBe(response);
+});
+
 const scenarios = [
   [403, { code: "gateway_not_enabled" }, "gateway_not_enabled", false],
   [403, { code: "gateway_route_denied" }, "gateway_route_denied", false],

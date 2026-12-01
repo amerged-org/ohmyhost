@@ -1,6 +1,5 @@
 import type { BetterAuthOptions } from "better-auth";
 import { isNativeAuthRedirectPath } from "@ohmyhost/contracts/native-auth";
-import { nativeApplicationFallbackPath } from "./application-redirect.js";
 
 /** Private configuration obtained from the platform; never from customer headers. */
 export interface NativeAuthEngineConfiguration {
@@ -163,12 +162,6 @@ export function createNativeAuthEngineOptions(
       expiresIn: 3600,
       sendVerificationEmail: ({ user, url, token }) => {
         const verificationUrl = new URL(url);
-        // Better Auth fills "/" when no callbackURL was given; the owner's first allowed path replaces it.
-        if (verificationUrl.searchParams.get("callbackURL") === "/")
-          verificationUrl.searchParams.set(
-            "callbackURL",
-            nativeApplicationFallbackPath(allowedPaths),
-          );
         const callback = verificationUrl.searchParams.get("callbackURL");
         const callbackUrl = callback ? new URL(callback, input.canonicalOrigin) : null;
         if (
@@ -199,6 +192,40 @@ export function createNativeAuthEngineOptions(
       },
     },
   };
+}
+
+/** Session credentials only travel in the HttpOnly cookie, including after a password change. */
+export async function stripNativeSessionTokens(
+  response: Response,
+  recovery?: { readonly recoveryAvailable: boolean | undefined },
+): Promise<Response> {
+  if (!response.headers.get("content-type")?.includes("application/json")) return response;
+  const value: unknown = await response.json();
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    delete record["token"];
+    const session = record["session"];
+    if (session && typeof session === "object" && !Array.isArray(session))
+      delete (session as Record<string, unknown>)["token"];
+    if (recovery && record["user"] !== undefined) {
+      const user = record["user"];
+      if (
+        !user ||
+        typeof user !== "object" ||
+        Array.isArray(user) ||
+        recovery.recoveryAvailable === undefined
+      )
+        throw new Error("native_auth_invalid_session");
+      (user as Record<string, unknown>)["recoveryAvailable"] = recovery.recoveryAvailable;
+    }
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  return new Response(JSON.stringify(value), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 /** Social callbacks use Native's own mailbox challenges, never engine password mail. */

@@ -23,6 +23,7 @@ import {
 const codes = [
   "BUILD_NOT_STARTED",
   "BUILD_FAILED",
+  "NATIVE_AUTH_LAUNCH_UNAVAILABLE",
   "DATABASE_MIGRATION_FAILED",
   "PAID_PLAN_REQUIRED",
   "INSUFFICIENT_ORGANIZATION_CREDITS",
@@ -101,12 +102,18 @@ export const deploymentFailureInput = z
   });
 type Input = z.output<typeof deploymentFailureInput>;
 type Row = Record<string, unknown>;
+// SCOPE is also a terminal-batch guard. Only fresh Native initialization can end on rollout denial.
 const SCOPE = `SELECT run.state run_state,run.terminal_evidence,operation.state operation_state,operation.created_at,intent.deployment_id,deployment.status deployment_state,intent.billing_epoch_id,run.active_reconciliation_attempt_id,run.active_replay_attempt_id,intent.event_type
  FROM product_command_intents intent JOIN product_workflow_runs run ON run.workflow_id=?1 AND run.event_id=?2 AND run.organization_id=intent.organization_id AND run.project_id=intent.project_id AND run.environment_id=intent.environment_id AND run.operation_id=intent.operation_id AND run.billing_epoch_id=intent.billing_epoch_id AND run.event_type=intent.event_type
  JOIN operations operation ON operation.organization_id=intent.organization_id AND operation.project_id=intent.project_id AND operation.operation_id=intent.operation_id
  JOIN deployments deployment ON deployment.organization_id=intent.organization_id AND deployment.project_id=intent.project_id AND deployment.deployment_id=intent.deployment_id
  WHERE intent.organization_id=?3 AND intent.project_id=?4 AND intent.environment_id=?5 AND intent.operation_id=?6
- AND((intent.event_type='DeploymentRequestedV1' AND ?7 NOT IN('PROMOTION_SOURCE_STALE','PROMOTION_TARGET_STALE')) OR(intent.event_type IN('DeploymentPromotionRequestedV1','DeploymentRollbackRequestedV1') AND ?7 IN('DATABASE_MIGRATION_FAILED','PAID_PLAN_REQUIRED','INSUFFICIENT_ORGANIZATION_CREDITS','RUNTIME_CANDIDATE_REJECTED','RUNTIME_CANDIDATE_FAILED','STORAGE_JURISDICTION_CONFLICT','AUTHORIZATION_CHANGED')) OR(intent.event_type='DeploymentPromotionRequestedV1' AND ?7 IN('PROMOTION_SOURCE_STALE','PROMOTION_TARGET_STALE')))`;
+ AND(?7<>'NATIVE_AUTH_LAUNCH_UNAVAILABLE' OR run.state='completed' OR (
+   run.active_reconciliation_attempt_id IS NULL AND run.active_replay_attempt_id IS NULL
+   AND NOT EXISTS(SELECT 1 FROM native_auth_realms WHERE organization_id=?3 AND project_id=?4 AND environment_id=?5)
+   AND NOT EXISTS(SELECT 1 FROM native_auth_database_operations WHERE organization_id=?3 AND project_id=?4 AND operation_id=?6 AND dispatched_at IS NOT NULL)
+   AND NOT EXISTS(SELECT 1 FROM native_auth_role_operations WHERE organization_id=?3 AND project_id=?4 AND operation_id=?6 AND state<>'reserved')))
+ AND((intent.event_type='DeploymentRequestedV1' AND ?7 NOT IN('PROMOTION_SOURCE_STALE','PROMOTION_TARGET_STALE')) OR(intent.event_type IN('DeploymentPromotionRequestedV1','DeploymentRollbackRequestedV1') AND ?7 IN('NATIVE_AUTH_LAUNCH_UNAVAILABLE','DATABASE_MIGRATION_FAILED','PAID_PLAN_REQUIRED','INSUFFICIENT_ORGANIZATION_CREDITS','RUNTIME_CANDIDATE_REJECTED','RUNTIME_CANDIDATE_FAILED','STORAGE_JURISDICTION_CONFLICT','AUTHORIZATION_CHANGED')) OR(intent.event_type='DeploymentPromotionRequestedV1' AND ?7 IN('PROMOTION_SOURCE_STALE','PROMOTION_TARGET_STALE')))`;
 const HEALTH = `SELECT 1 FROM deployment_diagnostics WHERE organization_id=?1 AND project_id=?2 AND environment_id=?3 AND deployment_id=(SELECT deployment_id FROM product_command_intents WHERE organization_id=?1 AND project_id=?2 AND environment_id=?3 AND operation_id=?4) AND source='runtime' AND code='HEALTH_CHECK_FAILED' AND (?5 IS NULL OR(route_template=?5 AND status_code=?6 AND excerpt IS ?7 AND excerpt_truncated IS ?8)) LIMIT 1`;
 const healthParams = (input: Input) => [
   input.organizationId,

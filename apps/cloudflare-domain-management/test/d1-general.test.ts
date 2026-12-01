@@ -75,7 +75,7 @@ function cloudflare() {
             zoneId: "d".repeat(32),
             accountId: "e".repeat(32),
           } as const),
-    revokeRefreshToken: async () => undefined,
+    revokeRefreshToken: vi.fn(async () => undefined),
   };
   const providerForUse = (beforeRequest: () => Promise<void>) => ({
     observeRefreshToken: async () => {
@@ -105,6 +105,8 @@ function cloudflare() {
 
 describe("general project grant over the actual Core", () => {
   it("authorizes a zone, stores the sealed grant, refreshes it under a lease and serves DNS access", async () => {
+    let now = clock.now();
+    const authorizationClock = { now: () => now };
     const project = await seedProject(control, { handle: "general-check" }),
       scope = { organizationId: project.organizationId, projectId: project.projectId },
       actor = { ...scope, actorId: "user:user_consent" },
@@ -112,14 +114,14 @@ describe("general project grant over the actual Core", () => {
       wire = seam(new CloudflareDomainRuntime({} as never, control.bindings as never)),
       customerDns = createD1CustomerDomainDnsAccess({
         binding: wire.binding as never,
-        clock,
+        clock: authorizationClock,
         ids,
         tokenCipher: secrets.tokenCipher,
         providerForUse: api.providerForUse,
       }),
       runtime = createCloudflareDomainManagementRuntime({
         platform: "development",
-        clock,
+        clock: authorizationClock,
         ids,
         stateSigner: secrets.stateSigner,
         tokenCipher: secrets.tokenCipher,
@@ -140,7 +142,7 @@ describe("general project grant over the actual Core", () => {
         });
     await control.core
       .prepare(
-        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,'app.example.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL)",
+        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,'app.example.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL,?5)",
       )
       .bind(
         scope.organizationId,
@@ -169,26 +171,81 @@ describe("general project grant over the actual Core", () => {
       zone: "example.test",
     });
 
-    // The callback is consumed once; a failing code exchange or an absent zone grants nothing.
-    const state = new URL(first.authorizationUrl).searchParams.get("state") ?? "";
-    expect(
-      await runtime.completeAuthorization({
-        code: "fixture-code-1",
-        state,
-        principalId: "user:user_consent",
-      }),
-    ).toEqual({
-      status: "authorized",
+    const handoff = new URL(first.authorizationUrl).searchParams.get("request") ?? "";
+    const browser = (request: string, nonce: string) =>
+      `${nonce.repeat(43)}.${digest(request).slice(7)}`;
+    const start = async (request: string, confirmation: string) => {
+      const url = await runtime.startAuthorization({ request, confirmation });
+      expect(url).not.toBeNull();
+      return new URL(url ?? "").searchParams.get("state") ?? "";
+    };
+    const confirmation = browser(handoff, "a");
+    expect(Date.parse(first.expiresAt) - now.getTime()).toBe(24 * 60 * 60 * 1000);
+    expect(await runtime.readAuthorization({ request: handoff })).toMatchObject({
+      ...scope,
+      projectName: expect.any(String),
+      workosOrganizationId: expect.stringMatching(/^org_/u),
+      zone: "example.test",
     });
-    expect(
-      await runtime.completeAuthorization({
-        code: "fixture-code-1",
-        state,
-        principalId: "user:user_consent",
-      }),
-    ).toEqual({
-      status: "invalid",
+
+    // A second workspace can authorize its own declaration of the same zone, but its link and cookie cannot cross.
+    const other = await seedProject(control, { handle: "general-other-tenant" });
+    await control.core
+      .prepare(
+        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,'other.example.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL,?5)",
+      )
+      .bind(
+        other.organizationId,
+        other.projectId,
+        new Uint8Array(32).fill(3),
+        new Uint8Array(32).fill(4),
+        STORED_NOW,
+      )
+      .run();
+    const foreign = await runtime.beginAuthorization({
+      organizationId: other.organizationId,
+      projectId: other.projectId,
+      actorId: actor.actorId,
+      zone: "example.test",
+      idempotencyKeySha256: digest("key:a"),
+      requestSha256: digest("request:example.test"),
     });
+    const foreignHandoff = new URL(foreign.authorizationUrl).searchParams.get("request") ?? "";
+    const foreignBrowser = browser(foreignHandoff, "b");
+    expect(
+      await runtime.readAuthorization({
+        request: handoff.replace(first.authorizationId, foreign.authorizationId),
+      }),
+    ).toBeNull();
+    expect(
+      await runtime.startAuthorization({ request: handoff, confirmation: foreignBrowser }),
+    ).toBeNull();
+
+    const state = await start(handoff, confirmation);
+    const complete = (
+      providerState: string,
+      browserConfirmation: string,
+      code = "fixture-code-1",
+    ) =>
+      runtime.completeAuthorization({
+        code,
+        state: providerState,
+        confirmation: browserConfirmation,
+      });
+    expect(await complete(handoff, confirmation)).toEqual({ status: "invalid" });
+    expect(await complete(state, foreignBrowser)).toEqual({ status: "invalid" });
+    expect(await complete(state, browser(handoff, "b"))).toEqual({ status: "invalid" });
+    expect(await complete(state, confirmation)).toEqual({ status: "authorized" });
+    expect(await complete(state, confirmation)).toEqual({ status: "invalid" });
+    expect(await runtime.readAuthorization({ request: handoff })).toBeNull();
+    expect(await runtime.startAuthorization({ request: handoff, confirmation })).toBeNull();
+    expect(
+      await runtime.getStatus({
+        organizationId: other.organizationId,
+        projectId: other.projectId,
+        actorId: actor.actorId,
+      }),
+    ).toMatchObject({ status: "pending" });
     expect(await runtime.getStatus(actor)).toMatchObject({ status: "authorized" });
     await expect(begin("example.test", "a")).rejects.toBeInstanceOf(
       CloudflareAuthorizationClosedError,
@@ -299,10 +356,35 @@ describe("general project grant over the actual Core", () => {
         hostname: target.hostname,
       }),
     ).toEqual({ status: "reconciliation_required" });
+    now = new Date(now.getTime() + 10 * 60 * 1000 + 1);
+    expect(
+      await customerDns.loadAccess({
+        organizationId: parseUlid(scope.organizationId),
+        projectId: parseUlid(scope.projectId),
+        hostname: target.hostname,
+      }),
+    ).toMatchObject({ status: "ready" });
+
+    const pendingHandoff = new URL(pending.authorizationUrl).searchParams.get("request") ?? "";
+    const pendingBrowser = browser(pendingHandoff, "c");
+    const pendingState = await start(pendingHandoff, pendingBrowser);
+    const lease = { ...scope, useId: ids.next(), now: now.toISOString() };
+    await expect(wire.binding.claimGrantUse(lease)).resolves.toMatchObject({ status: "claimed" });
+    expect(await complete(pendingState, pendingBrowser)).toEqual({ status: "refresh_in_progress" });
+    expect(await runtime.readAuthorization({ request: pendingHandoff })).toMatchObject(scope);
+    await wire.binding.releaseGrantUse(lease);
+
     await control.core
       .prepare("DELETE FROM cloudflare_project_authorization_states WHERE authorization_id=?")
       .bind(pending.authorizationId)
       .run();
+
+    const foreignState = await start(foreignHandoff, foreignBrowser);
+    const beforeExpiry = now;
+    now = new Date(foreign.expiresAt);
+    expect(await runtime.readAuthorization({ request: foreignHandoff })).toBeNull();
+    expect(await complete(foreignState, foreignBrowser)).toEqual({ status: "invalid" });
+    now = beforeExpiry;
 
     // A revoked refresh token expires the grant instead of renewing it.
     await control.core
@@ -337,7 +419,7 @@ describe("private replies of the general Core capability", () => {
     // An authorized grant exactly as the Core stores it, then each field corrupted in turn.
     await control.core
       .prepare(
-        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,'app.wire.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL)",
+        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,'app.wire.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL,?5)",
       )
       .bind(
         scope.organizationId,

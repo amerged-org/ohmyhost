@@ -152,7 +152,11 @@ export async function packageCustomerClient(kind, outputDirectory) {
             ? Object.fromEntries(
                 Object.entries(source.exports).map(([name, target]) => [
                   name,
-                  { types: target.types, import: target.import },
+                  {
+                    types: target.types,
+                    import: target.import,
+                    ...(target.default ? { default: target.default } : {}),
+                  },
                 ]),
               )
             : kind === "cli"

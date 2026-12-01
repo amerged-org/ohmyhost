@@ -117,9 +117,12 @@ async function launch(
   }
 }
 
-async function complete(command: RunningCommand): Promise<void> {
+async function complete(
+  command: RunningCommand,
+  failureForCode: (code: number) => string = () => "preview_container_command_failed",
+): Promise<void> {
   const code = await waitFor(command.process.exitCode, command.signal);
-  if (code !== 0) throw new Error("preview_container_command_failed");
+  if (code !== 0) throw new Error(failureForCode(code));
 }
 
 async function run(
@@ -128,10 +131,11 @@ async function run(
   options: Omit<Parameters<PreviewContainer["exec"]>[1], "signal">,
   signal: AbortSignal | undefined,
   deadlineMs: number,
+  failureForCode?: (code: number) => string,
 ): Promise<void> {
   const launched = await launch(container, command, options, signal, deadlineMs);
   try {
-    await complete(launched);
+    await complete(launched, failureForCode);
   } catch (error) {
     launched.stop();
     throw error;
@@ -252,6 +256,8 @@ export function installArgv(
       "--ignore-scripts",
       "--ignore-pnpmfile",
       "--config.package-import-method=copy",
+      `--config.lockfile-dir=${applicationDirectory(install.applicationRoot)}`,
+      "--config.git-branch-lockfile=false",
       "--store-dir=/workspace/home/pnpm-store",
       "--prefer-offline",
     ];
@@ -267,6 +273,7 @@ export function installArgv(
       "--",
       "npm",
       "ci",
+      `--prefix=${applicationDirectory(install.applicationRoot)}`,
       "--cache=/workspace/home/npm-cache",
       "--prefer-offline",
       "--ignore-scripts",
@@ -286,6 +293,13 @@ export function installArgv(
   throw new Error("preview_install_configuration_invalid");
 }
 
+// Exit codes of the shared build-runtime install command. No guest text reaches the Worker.
+const INSTALL_FAILURE_BY_EXIT: Readonly<Partial<Record<number, string>>> = {
+  20: "preview_install_lockfile_outdated",
+  21: "preview_install_lockfile_update_failed",
+  22: "preview_install_lockfile_update_refused",
+};
+
 export async function installDependencies(
   container: PreviewContainer,
   result: PreviewSourceResult,
@@ -296,20 +310,39 @@ export async function installDependencies(
   const argv = installArgv(result.install);
   const seed =
     "set -eu; mkdir -p /workspace/home/.cache/node; if [ -d /opt/preview-seed/pnpm-store ] && [ ! -e /workspace/home/pnpm-store ]; then cp -a /opt/preview-seed/pnpm-store /workspace/home/; fi; if [ -d /opt/preview-seed/npm-cache ] && [ ! -e /workspace/home/npm-cache ]; then cp -a /opt/preview-seed/npm-cache /workspace/home/; fi; if [ -d /home/ohmyho-preview/.cache/node/corepack ] && [ ! -e /workspace/home/.cache/node/corepack ]; then cp -a /home/ohmyho-preview/.cache/node/corepack /workspace/home/.cache/node/; fi; chown -R 10001:10001 /workspace/home";
-  await run(
-    container,
-    ["/bin/sh", "-c", seed],
-    { user: "0:0", stdout: "ignore", stderr: "ignore", env: BASE_ENV },
-    signal,
-    DEADLINE_MS,
-  );
-  await run(
-    container,
-    argv,
-    { user: "10001:10001", cwd, stdout: "ignore", stderr: "ignore", env: BASE_ENV },
-    signal,
-    DEADLINE_MS,
-  );
+  const budgetMs = 240_000;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), budgetMs);
+  const installSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  try {
+    await run(
+      container,
+      ["/bin/sh", "-c", seed],
+      { user: "0:0", stdout: "ignore", stderr: "ignore", env: BASE_ENV },
+      installSignal,
+      budgetMs,
+    );
+    await run(
+      container,
+      [
+        "node",
+        "/opt/ohmyho/apps/build-runner/sandbox/build-runtime.mjs",
+        "install",
+        result.install.manager,
+        "preview",
+        ...argv,
+      ],
+      { user: "10001:10001", cwd, stdout: "ignore", stderr: "ignore", env: BASE_ENV },
+      installSignal,
+      budgetMs,
+      (code) => INSTALL_FAILURE_BY_EXIT[code] ?? "preview_container_command_failed",
+    );
+  } catch (error) {
+    if (deadline.signal.aborted && !signal?.aborted) throw new Error("preview_install_timeout");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function prepareWorkspace(

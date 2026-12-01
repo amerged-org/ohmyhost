@@ -1,3 +1,4 @@
+import { assertNativeAuthLaunchAllowed } from "../identity/native-auth-launch-policy.js";
 import { z } from "zod";
 import type { D1Database } from "../../d1-types.js";
 import { parseNewProductionFrameworkPlan } from "@ohmyhost/platform";
@@ -218,7 +219,7 @@ export async function createApiDeploymentPlan(
     decide: ({ authority: a, existing: e, account }) => {
       if (a?.["owner_state"] !== "active")
         return {
-          reject: conflict("deployment_persistence_conflict"),
+          reject: conflict("deployment_source_changed"),
         };
       const generation = a["source_generation"];
       if (
@@ -226,8 +227,10 @@ export async function createApiDeploymentPlan(
         (i.sourceGeneration !== undefined && i.sourceGeneration !== generation)
       )
         return {
-          reject: conflict("deployment_persistence_conflict"),
+          reject: conflict("deployment_source_changed"),
         };
+      if (i.frameworkPlan.auth.provider === "omh-native")
+        assertNativeAuthLaunchAllowed(context, i.organizationId, i.projectId);
       if (i.frameworkPlan.mail.enabled) {
         if (a["mail_configured"] !== 1) return { reject: conflict("mail_domain_required") };
         if (account === null) throw new Error("Mail plan credit account is absent");

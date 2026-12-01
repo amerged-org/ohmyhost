@@ -70,7 +70,7 @@ comment on table public.accounts is 'portable';
     "delete from public.accounts;",
     "update public.accounts set note='x';",
     "insert into public.accounts(id) values (1);",
-    "create or replace function public.f() returns void language sql as $$ select 1 $$;",
+    "create or replace function public.f() returns void language sql security definer set search_path to '' as $$ select 1 $$;",
     "begin; create table public.x(id int); commit;",
     "copy public.accounts to program 'cat';",
     "do $$ begin perform 1; end $$;",

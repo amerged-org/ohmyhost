@@ -16,8 +16,9 @@ vi.mock("cloudflare:workers", () => ({
 import { GrowthTelemetryHealth, GrowthHealthReadService } from "../src/growth-health.js";
 import { createGrowthReporter } from "../src/growth-events.js";
 
-it("keeps independently persisted, deduplicated acknowledgement counters through the actual DO RPC", async () => {
+it("indexes dedupe rows and prunes expired data in bounded read and alarm batches", async () => {
   const database = new DatabaseSync(":memory:");
+  const setAlarm = vi.fn<(at: number) => Promise<void>>(async () => {});
   const sql = {
     exec<T>(query: string, ...values: unknown[]) {
       if (query.startsWith("CREATE TABLE")) {
@@ -31,6 +32,7 @@ it("keeps independently persisted, deduplicated acknowledgement counters through
   const state = {
     storage: {
       sql,
+      setAlarm,
       transactionSync<T>(callback: () => T): T {
         database.exec("BEGIN");
         try {
@@ -59,7 +61,31 @@ it("keeps independently persisted, deduplicated acknowledgement counters through
     outcome: "offered" as const,
     occurred_at: new Date().toISOString(),
   };
+  const minute = 60_000;
+  const day = 24 * 60 * minute;
+  const recent = Math.floor(Date.parse(event.occurred_at) / minute) * minute;
+  const oldDedupe = recent - 2 * day;
+  const oldMinute = recent - 31 * day;
+  const expiredDedupe = () =>
+    database.prepare("SELECT count(*) AS n FROM health_seen WHERE at <= ?").get(oldDedupe)?.["n"];
+  const expiredMinutes = () =>
+    database.prepare("SELECT count(*) AS n FROM health_minutes WHERE minute <= ?").get(oldMinute)?.[
+      "n"
+    ];
+  expect
+    .soft(database.prepare("PRAGMA index_info(health_seen_at_idx)").all())
+    .toEqual([expect.objectContaining({ name: "at" })]);
+  database.exec(`
+    WITH RECURSIVE fixture(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM fixture WHERE n < 6500)
+      INSERT INTO health_seen SELECT 'old-' || n, 'offered',
+        CASE WHEN n = 0 THEN ${oldMinute} ELSE ${oldDedupe} END FROM fixture;
+    WITH RECURSIVE fixture(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM fixture WHERE n < 6500)
+      INSERT INTO health_minutes SELECT ${oldMinute} - n * ${minute}, 1, 0 FROM fixture;
+    INSERT INTO health_minutes VALUES (${oldDedupe}, 1, 0);
+  `);
   await health.record(event);
+  expect.soft(expiredDedupe()).toBe(6501);
+  expect.soft(expiredMinutes()).toBe(6501);
   await health.record(event);
   await health.record({ ...event, outcome: "gap" });
   const reader = new GrowthHealthReadService(
@@ -71,8 +97,26 @@ it("keeps independently persisted, deduplicated acknowledgement counters through
     offered: 1,
     unconfirmed: 1,
   });
-  await health.alarm();
-  expect(published).toHaveLength(1);
+  expect.soft(expiredDedupe()).toBe(5501);
+  expect.soft(expiredMinutes()).toBe(5501);
+  const at = Date.parse(event.occurred_at);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+  try {
+    await health.alarm();
+    expect.soft(expiredDedupe()).toBe(501);
+    expect.soft(expiredMinutes()).toBe(501);
+    expect.soft(setAlarm).toHaveBeenLastCalledWith(at + 5000);
+    await health.alarm();
+    expect.soft(expiredDedupe()).toBe(0);
+    expect.soft(expiredMinutes()).toBe(0);
+    expect.soft(setAlarm).toHaveBeenLastCalledWith(at + 300000);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(published).toHaveLength(2);
+  expect(await reader.read({ hours: 720 })).toMatchObject({ offered: 2, unconfirmed: 1 });
+  expect.soft(expiredDedupe()).toBe(0);
+  expect(expiredMinutes()).toBe(0);
   await expect(health.record({ ...event, event_id: "invalid" })).rejects.toThrow(
     "growth_health_invalid",
   );
@@ -81,6 +125,15 @@ it("keeps independently persisted, deduplicated acknowledgement counters through
   ).rejects.toThrow("growth_health_time_invalid");
   await expect(health.read({ hours: 721 })).rejects.toThrow("growth_health_window_invalid");
   database.close();
+});
+
+it("keeps independently persisted, deduplicated acknowledgement counters through the actual DO RPC", async () => {
+  const event = {
+    producer: "control_api",
+    event_id: crypto.randomUUID(),
+    outcome: "offered",
+    occurred_at: new Date().toISOString(),
+  };
   const bundle = await build({
     stdin: {
       contents: `import {GrowthTelemetryHealth} from './apps/control-api/src/growth-health.ts'; export {GrowthTelemetryHealth}; export default {async fetch(request,env){const stub=env.HEALTH.get(env.HEALTH.idFromName('health'));if(request.method==='POST')await stub.record(await request.json());return Response.json(await stub.read({hours:24}));}}`,

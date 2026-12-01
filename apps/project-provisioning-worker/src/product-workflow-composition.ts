@@ -1209,10 +1209,16 @@ export function createDeploymentWorkflowPorts(
           buildPlanSha256: digestHex(current.intent.buildPlanDigest, "build plan digest"),
           frameworkPlan: current.frameworkPlan,
         };
-        const artifact = parseArtifact(
-          await services.build.readBuildArtifact({ expectation, bucket }),
-          command,
-        );
+        const result = await services.build.readBuildArtifact({ expectation, bucket });
+        if (
+          isRecord(result) &&
+          result["status"] === "failed" &&
+          result["errorCode"] === "BUILD_FAILED" &&
+          Object.keys(result).length === 2
+        ) {
+          return { status: "failed" as const, errorCode: "BUILD_FAILED" as const, failure: null };
+        }
+        const artifact = parseArtifact(result, command);
         const manifest = parseManifest(artifact.manifestBody);
         return {
           status: "observed" as const,
@@ -1335,6 +1341,11 @@ export function createDeploymentWorkflowPorts(
             await services.neon.placeNativeAuthDatabase(scope),
             "Native Auth database placement",
           );
+          if (placed["status"] === "launch_unavailable")
+            return {
+              status: "failed" as const,
+              errorCode: "NATIVE_AUTH_LAUNCH_UNAVAILABLE" as const,
+            };
           if (placed["status"] === "origin_pending")
             throw new Error("Native Auth requires an approved application origin");
           if (placed["status"] === "reconciliation_required")
@@ -2334,6 +2345,11 @@ export function createDeploymentWorkflowPorts(
         };
       },
       cleanupInventory: async (command) => {
+        const evidence = await inventoryPersistence.readDeletionEvidence({
+          organizationId: command.organizationId,
+          projectId: command.projectId,
+        });
+        if (evidence.jobResourcesPending) return { status: "jobs_pending" as const };
         const current = await context(command);
         if (
           !(await retireNextCacheScopes(bindings.NEXT_CACHE_RETIREMENT, inventoryPersistence, {
@@ -2408,7 +2424,7 @@ export function createDeploymentWorkflowPorts(
         // The artifacts belong to the operation and environment that staged the claimed candidate,
         // which is an older one whenever the next deployment drains it, possibly from the other
         // environment. Reading the running command's own would find nothing and report the
-        // cleanup as uncertain forever (Sebmer Prod draining a Dev candidate, 2026-09-25).
+        // cleanup as uncertain forever (Test Prod draining a Dev candidate, 2026-09-25).
         const candidateEnvironmentId = parseCandidateOwnReceipt(
           claim.candidate.receipt,
           command.projectId,
@@ -3325,6 +3341,9 @@ async function ensureProjectStorageBucket(
   return "ready";
 }
 
+// Each durable step bounds provider requests and the number of exact absence receipts it writes.
+const MANAGED_STAGING_CLEANUP_BATCH = 64;
+
 async function cleanupProjectInventory(
   services: ReturnType<typeof createPrivateDeploymentServices>,
   inventoryPersistence: DeploymentInventoryPort,
@@ -3334,6 +3353,19 @@ async function cleanupProjectInventory(
 ) {
   const environments = requireDeletionEnvironments(context);
   validateDatabaseDeletionInventory(context, command.projectId);
+  const inventoryKey = (provider: string, kind: string, locator: string) =>
+    JSON.stringify([provider, kind, locator]);
+  const inventoryByLocator = new Map<string, (typeof context.deletionInventory)[number] | null>();
+  for (const item of context.deletionInventory) {
+    const key = inventoryKey(
+      item.provider,
+      item.resourceKind,
+      decodeCleanupLocator(item.cleanupLocator),
+    );
+    inventoryByLocator.set(key, inventoryByLocator.has(key) ? null : item);
+  }
+  const findInventory = (provider: string, kind: string, locator: string) =>
+    inventoryByLocator.get(inventoryKey(provider, kind, locator));
   const record = async (
     provider: string,
     resourceKind: string,
@@ -3341,16 +3373,8 @@ async function cleanupProjectInventory(
     outcome: "removed" | "not_found" | "failed",
     errorCode?: string,
   ) => {
-    const matches = context.deletionInventory.filter(
-      (candidate) =>
-        candidate.provider === provider &&
-        candidate.resourceKind === resourceKind &&
-        decodeCleanupLocator(candidate.cleanupLocator) === locator,
-    );
-    if (matches.length !== 1) throw new Error("Cleanup target is missing from deletion inventory");
-    const inventory = matches[0];
-    if (inventory === undefined)
-      throw new Error("Cleanup target is missing from deletion inventory");
+    const inventory = findInventory(provider, resourceKind, locator);
+    if (!inventory) throw new Error("Cleanup target is missing from deletion inventory");
     const attemptedAt = canonicalDate(now);
     const cleanupAttemptId = await deterministicUlid(
       `${inventory.resourceRecordId}:${outcome}:${errorCode ?? ""}:${attemptedAt}`,
@@ -3368,6 +3392,53 @@ async function cleanupProjectInventory(
       attemptedAt,
     });
   };
+  const managed = await inventoryPersistence.readManagedSourceInventory({
+    organizationId: command.organizationId,
+    projectId: command.projectId,
+    operationId: command.operationId,
+  });
+  for (const repository of managed.repos) {
+    const locator = `artifacts:${repository.namespace}/${repository.repositoryName}`;
+    const inventory = findInventory("cloudflare", "managed-source-repository", locator);
+    if (!inventory) throw new Error("Managed repository is missing from frozen deletion inventory");
+    if (inventory.cleanupOutcome === "removed" || inventory.cleanupOutcome === "not_found")
+      continue;
+    await services.source.removeManagedRepository({
+      organizationId: command.organizationId,
+      projectId: command.projectId,
+      operationId: command.operationId,
+      repository: { namespace: repository.namespace, repositoryName: repository.repositoryName },
+    });
+    await record("cloudflare", "managed-source-repository", locator, "not_found");
+  }
+  let remaining = MANAGED_STAGING_CLEANUP_BATCH;
+  for (const operation of managed.blobOperations) {
+    const pending = new Map<string, (typeof operation.blobs)[number]>();
+    for (const blob of operation.blobs) {
+      const locator = `${blob.bucket}/${blob.key}/${blob.versionId}`;
+      const inventory = findInventory("cloudflare", "managed-source-blob", locator);
+      if (!inventory)
+        throw new Error("Managed staging object is missing from frozen deletion inventory");
+      if (inventory.cleanupOutcome !== "removed" && inventory.cleanupOutcome !== "not_found") {
+        pending.set(locator, blob);
+        if (pending.size > remaining) break;
+      }
+    }
+    if (pending.size === 0) continue;
+    if (remaining === 0) return { status: "pending" as const };
+    const batch = [...pending].slice(0, remaining);
+    await services.source.removeManagedBlobOperation({
+      organizationId: command.organizationId,
+      projectId: command.projectId,
+      operationId: operation.operationId,
+      region: context.region,
+      blobs: batch.map(([, blob]) => blob),
+    });
+    for (const [locator] of batch)
+      await record("cloudflare", "managed-source-blob", locator, "not_found");
+    if (pending.size > batch.length) return { status: "pending" as const };
+    remaining -= batch.length;
+  }
   const nativeDatabases = context.deletionInventory.filter(
     (item) => item.provider === "pgcf" && item.resourceKind === "native-auth-database",
   );
@@ -3500,63 +3571,6 @@ async function cleanupProjectInventory(
   requireExactCleanupInventory(context, "cloudflare", ["domain-receipt"], domainCleanup);
   for (const item of domainCleanup) {
     await record("cloudflare", item.resourceKind, item.locator, item.outcome);
-  }
-  const managed = await inventoryPersistence.readManagedSourceInventory({
-    organizationId: command.organizationId,
-    projectId: command.projectId,
-    operationId: command.operationId,
-  });
-  for (const repository of managed.repos) {
-    const locator = `artifacts:${repository.namespace}/${repository.repositoryName}`;
-    if (
-      context.deletionInventory.filter(
-        (item) =>
-          item.provider === "cloudflare" &&
-          item.resourceKind === "managed-source-repository" &&
-          decodeCleanupLocator(item.cleanupLocator) === locator,
-      ).length !== 1
-    )
-      throw new Error("Managed repository is missing from frozen deletion inventory");
-    await services.source.removeManagedRepository({
-      organizationId: command.organizationId,
-      projectId: command.projectId,
-      operationId: command.operationId,
-      repository: { namespace: repository.namespace, repositoryName: repository.repositoryName },
-    });
-    await record("cloudflare", "managed-source-repository", locator, "not_found");
-  }
-  for (const operation of managed.blobOperations) {
-    const blobs = [
-      ...new Map(
-        operation.blobs.map((blob) => [`${blob.bucket}/${blob.key}/${blob.versionId}`, blob]),
-      ).values(),
-    ];
-    for (const blob of blobs) {
-      if (
-        context.deletionInventory.filter(
-          (item) =>
-            item.provider === "cloudflare" &&
-            item.resourceKind === "managed-source-blob" &&
-            decodeCleanupLocator(item.cleanupLocator) ===
-              `${blob.bucket}/${blob.key}/${blob.versionId}`,
-        ).length !== 1
-      )
-        throw new Error("Managed staging object is missing from frozen deletion inventory");
-    }
-    await services.source.removeManagedBlobOperation({
-      organizationId: command.organizationId,
-      projectId: command.projectId,
-      operationId: operation.operationId,
-      region: context.region,
-      blobs,
-    });
-    for (const blob of blobs)
-      await record(
-        "cloudflare",
-        "managed-source-blob",
-        `${blob.bucket}/${blob.key}/${blob.versionId}`,
-        "not_found",
-      );
   }
   for (const environment of environments) {
     for (const expectation of environment.deletionBuildArtifacts) {
@@ -4471,7 +4485,7 @@ function parseWfpReceipt(value: unknown, command: Command): ProductWorkflowWfpRe
 
 /**
  * A claimed cleanup can belong to the project's other environment, which every later command drains
- * first, so its receipt is checked in the environment it was staged in (Sebmer Prod, 2026-09-27).
+ * first, so its receipt is checked in the environment it was staged in (Test Prod, 2026-09-27).
  */
 function parseCandidateOwnReceipt(value: unknown, projectId: Ulid): ProductWorkflowWfpReceipt {
   const record = requireRecord(value, "persisted WFP candidate");
@@ -4797,7 +4811,7 @@ function parseCandidateCleanupGateway(value: unknown): {
     return Object.freeze({ compensatedTargetScriptName: null, sharedGatewayRevision: null });
   const gateway = parseSharedGatewayReceipt(value);
   // A compensation that closed the route (a first activation) leaves no active route to name;
-  // the cleanup then books none, as for a removal (Sebmer Prod, 2026-09-27).
+  // the cleanup then books none, as for a removal (Test Prod, 2026-09-27).
   return Object.freeze(
     gateway.active
       ? {

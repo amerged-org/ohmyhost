@@ -203,6 +203,37 @@ export function createPrivateServiceBindingHandler(input: {
       }
       if (
         request.method === "POST" &&
+        url.pathname === "/connect-initial-workspace" &&
+        url.search === "" &&
+        input.organizationOnboarding
+      ) {
+        try {
+          return jsonResponse(
+            await input.organizationOnboarding.ensureConnectInitialWorkspace(
+              await readBoundedBody(request, 1024),
+            ),
+            200,
+          );
+        } catch (error) {
+          const code =
+            error instanceof OrganizationOnboardingError
+              ? error.code
+              : error instanceof SyntaxError
+                ? "invalid_request"
+                : "service_unavailable";
+          const status =
+            code === "invalid_request"
+              ? 400
+              : code === "idempotency_key_reused"
+                ? 409
+                : code === "forbidden"
+                  ? 403
+                  : 503;
+          return jsonResponse({ error: { code } }, status);
+        }
+      }
+      if (
+        request.method === "POST" &&
         url.pathname === "/organizations" &&
         url.search === "" &&
         input.organizationOnboarding

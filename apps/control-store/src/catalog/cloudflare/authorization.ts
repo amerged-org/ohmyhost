@@ -45,10 +45,14 @@ const beginInput = z.strictObject({
   issuedAt: instant,
   expiresAt: instant,
 });
-const consumeInput = z.strictObject({
+const handoffInput = z.strictObject({
   authorizationId: ulid,
   stateSha256: bytes,
-  principalId: actor,
+  now: instant,
+});
+const consumeInput = handoffInput.omit({ now: true }).extend({
+  // Kept for the private rolling compatibility of an older Domain Management Worker.
+  principalId: actor.optional(),
   consumedAt: instant,
 });
 const grantInput = z.strictObject({
@@ -71,7 +75,7 @@ const projectActive =
   "EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=?1 AND p.project_id=?2 AND p.owner_state='active' AND p.lifecycle_state='active')";
 const declared = (
   alias: string,
-) => `SELECT 'paid' kind,lower(hex(apply_idempotency_sha256)) identity,hostname FROM paid_project_domains WHERE organization_id=${alias}.organization_id AND project_id=${alias}.project_id AND state IN('awaiting_deployment','pending','active') AND(hostname=${alias}.zone_name OR substr(hostname,-length(${alias}.zone_name)-1)='.'||${alias}.zone_name)
+) => `SELECT 'paid' kind,lower(hex(apply_idempotency_sha256)) identity,hostname FROM paid_project_domains WHERE organization_id=${alias}.organization_id AND project_id=${alias}.project_id AND hostname_proven_at IS NOT NULL AND state IN('awaiting_deployment','pending','active') AND(hostname=${alias}.zone_name OR substr(hostname,-length(${alias}.zone_name)-1)='.'||${alias}.zone_name)
  UNION ALL SELECT 'legacy_mail',CAST(declaration_generation AS TEXT),domain FROM project_mail_domains WHERE organization_id=${alias}.organization_id AND project_id=${alias}.project_id AND(domain=${alias}.zone_name OR substr(domain,-length(${alias}.zone_name)-1)='.'||${alias}.zone_name)
  UNION ALL SELECT 'resend_mail',domain_id,domain FROM resend_mail_domains WHERE organization_id=${alias}.organization_id AND project_id=${alias}.project_id AND deleted_at IS NULL AND(domain=${alias}.zone_name OR substr(domain,-length(${alias}.zone_name)-1)='.'||${alias}.zone_name)`;
 const declarationCurrent = (alias: string) =>
@@ -256,31 +260,112 @@ export async function claimGeneralCloudflareAuthorization(context: CatalogContex
   });
 }
 
-/**
- * This is permission to exchange a one-use OAuth code: an uncertain reply must never recreate success. Only the
- * principal that started the authorization consumes it; for any other the row is untouched and the result is null.
- */
+const availableHandoff = `state.authorization_id=?1 AND state.state_sha256=?2
+  AND state.consumed_at IS NULL AND state.issued_at<=?3 AND state.expires_at>?3
+  AND ${declarationCurrent("state")}`;
+
+const handoffTenantActive = `EXISTS(
+  SELECT 1 FROM projects p JOIN organizations o USING(organization_id)
+  WHERE p.organization_id=state.organization_id AND p.project_id=state.project_id
+    AND p.owner_state='active' AND p.lifecycle_state='active' AND o.state='active'
+    AND NOT EXISTS(SELECT 1 FROM bucket_fences f WHERE f.bucket=o.bucket)
+)`;
+
+function readHandoff(db: D1Database, id: string, digest: Uint8Array, now: string) {
+  return db
+    .prepare(
+      `SELECT state.*, p.name project_name, o.workos_organization_id
+       FROM cloudflare_project_authorization_states state
+       JOIN projects p USING(organization_id,project_id)
+       JOIN organizations o USING(organization_id)
+       WHERE ${availableHandoff} AND p.owner_state='active' AND p.lifecycle_state='active'
+         AND o.state='active' AND NOT EXISTS(SELECT 1 FROM bucket_fences f WHERE f.bucket=o.bucket)`,
+    )
+    .bind(id, digest, now)
+    .first<Row>();
+}
+
+/** The opaque handoff is the only public entry to this closed, read-only scope lookup. */
+export async function readGeneralCloudflareAuthorization(context: CatalogContext, raw: unknown) {
+  const i = handoffInput.parse(raw);
+  const db = context.directory;
+  const row = await readHandoff(db, i.authorizationId, i.stateSha256, i.now);
+  if (!row || !(await consentStillHasWriteAuthority(db, row, String(row["project_id"]))))
+    return null;
+  return {
+    organizationId: String(row["organization_id"]),
+    projectId: String(row["project_id"]),
+    principalId: String(row["principal_id"]),
+    workosOrganizationId: String(row["workos_organization_id"]),
+    projectName: String(row["project_name"]),
+    zone: String(row["zone_name"]),
+  };
+}
+
+/** A one-shot capability to exchange the code. An uncertain Core reply cannot recreate success. */
 export async function consumeGeneralCloudflareAuthorization(context: CatalogContext, raw: unknown) {
-  const i = consumeInput.parse(raw),
-    db = context.directory;
-  const result = await runCommand(db, {
+  const i = consumeInput.parse(raw);
+  const db = context.directory;
+  return runCommand(db, {
     name: "cloudflare.consumeAuthorization",
     input: i,
-    read: async () => null,
-    decide: () => ({
-      statements: [
-        guard(db, "bucket_fenced", "EXISTS(SELECT 1 FROM bucket_fences)"),
-        db
-          .prepare(
-            `UPDATE cloudflare_project_authorization_states AS state SET consumed_at=?3 WHERE authorization_id=?1 AND state_sha256=?2 AND principal_id=?4 AND consumed_at IS NULL AND issued_at<=?3 AND expires_at>?3 AND EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=state.organization_id AND p.project_id=state.project_id AND p.owner_state='active' AND p.lifecycle_state='active') AND ${declarationCurrent("state")} RETURNING *`,
-          )
-          .bind(i.authorizationId, i.stateSha256, i.consumedAt, i.principalId),
-      ],
-      result: (rows) => (rows[1]?.results[0] ? stateScope(rows[1].results[0]) : null),
-    }),
+    read: async (reader) =>
+      i.principalId === undefined
+        ? readHandoff(reader, i.authorizationId, i.stateSha256, i.consumedAt)
+        : null,
+    decide: (row) => {
+      const principal = i.principalId ?? (row && String(row["principal_id"]));
+      if (principal === null) return { replay: null };
+      const authority =
+        row && principal.startsWith("user:")
+          ? canonicalAuthorizationCondition({
+              organizationId: String(row["organization_id"]),
+              principalId: principal,
+              projectId: String(row["project_id"]),
+              action: "projects:write",
+            })
+          : { sql: "1", params: [] };
+      // The authorization predicate uses its own six numbered parameters.
+      const allowed = authority.sql.replace(/\?([1-6])/gu, (_, n: string) => `?${Number(n) + 4}`);
+      const liveRefresh = `EXISTS(SELECT 1 FROM cloudflare_general_grant_uses lease
+        WHERE lease.organization_id=state.organization_id AND lease.project_id=state.project_id
+          AND lease.expires_at>?3)`;
+      const eligible = `${availableHandoff} AND state.principal_id=?4 AND (${allowed}) AND ${handoffTenantActive}`;
+      const params = [
+        i.authorizationId,
+        i.stateSha256,
+        i.consumedAt,
+        principal,
+        ...authority.params,
+      ];
+      return {
+        statements: [
+          db
+            .prepare(
+              `UPDATE cloudflare_project_authorization_states AS state SET consumed_at=?3
+              WHERE ${eligible} ${row ? `AND NOT ${liveRefresh}` : ""} RETURNING *`,
+            )
+            .bind(...params),
+          ...(row
+            ? [
+                db
+                  .prepare(
+                    `SELECT 1 FROM cloudflare_project_authorization_states state
+                  WHERE ${eligible} AND ${liveRefresh}`,
+                  )
+                  .bind(...params),
+              ]
+            : []),
+        ],
+        result: (rows) => {
+          const consumed = rows[0]?.results[0];
+          if (consumed) return stateScope(consumed);
+          return rows[1]?.results[0] ? ("refresh_in_progress" as const) : null;
+        },
+      };
+    },
     lookup: unknownOutcome("cloudflare.consumeAuthorization"),
   });
-  return result;
 }
 
 export async function readGeneralCloudflareGrant(context: CatalogContext, raw: unknown) {

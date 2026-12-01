@@ -15,6 +15,11 @@
       "types": "./dist/native-auth.d.ts",
       "import": "./dist/native-auth.js"
     },
+    "./database-migrations": {
+      "source": "./src/database-migrations.ts",
+      "types": "./dist/database-migrations.d.ts",
+      "import": "./dist/database-migrations.js"
+    },
     "./database-sizes": {
       "source": "./src/database-sizes.ts",
       "types": "./dist/database-sizes.d.ts",
@@ -29,6 +34,11 @@
       "source": "./src/mcp-source-codec.ts",
       "types": "./dist/mcp-source-codec.d.ts",
       "import": "./dist/mcp-source-codec.js"
+    },
+    "./chat-guidance": {
+      "source": "./src/chat-guidance.ts",
+      "types": "./dist/chat-guidance.d.ts",
+      "import": "./dist/chat-guidance.js"
     },
     "./operation-failure": {
       "source": "./src/operation-failure.ts",

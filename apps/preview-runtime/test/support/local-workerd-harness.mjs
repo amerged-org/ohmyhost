@@ -21,6 +21,7 @@ const coreMethods = [
   "authorizeRuntime",
   "getCleanupState",
   "recordStopped",
+  "recordFailure",
   "recordState",
   "recordAppliedSource",
   "recordBackup",

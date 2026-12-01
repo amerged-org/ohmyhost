@@ -7,6 +7,7 @@ export type GithubProviderErrorCode =
   | "github_archive_commit_reconciliation_required"
   | "github_provider_contract_invalid"
   | "github_rate_limited"
+  | "github_source_access_denied"
   | "github_request_failed"
   | "github_request_timeout"
   | "github_result_uncertain"
@@ -95,7 +96,8 @@ export function classifyGithubResponse(response: Response, mutation: boolean): n
   const retryAfter = response.headers.get("Retry-After");
   if (
     response.status === 429 ||
-    (response.status === 403 && response.headers.get("X-RateLimit-Remaining") === "0")
+    ((response.status === 403 || response.status === 422) &&
+      (retryAfter !== null || response.headers.get("X-RateLimit-Remaining") === "0"))
   ) {
     const retryAfterSeconds =
       retryAfter !== null && /^\d+$/u.test(retryAfter) ? Number(retryAfter) : undefined;

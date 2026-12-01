@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { parseConnectionResponse } from "../src/connection-management.js";
+import {
+  parseConnectionResponse,
+  parseMakeCredentialSelections,
+} from "../src/connection-management.js";
 
 it("accepts only bounded safe connection metadata and an origin-bound handoff", () => {
   const origin = "https://dev.app.ohmyho.st",
@@ -40,6 +43,39 @@ it("accepts only bounded safe connection metadata and an origin-bound handoff", 
     parseConnectionResponse("connection-discover", {
       ...result,
       connections: [{ id: 2, name: "CRM", token: "private" }],
+    }),
+  ).toThrow();
+  const selections = [
+    { app_name: "google-sheets", app_version: 2, endpoint_names: ["updateValues"] },
+    { app_name: "slack", app_version: 4, module_ids: ["createMessage"] },
+  ];
+  expect(parseMakeCredentialSelections(selections)).toEqual(selections);
+  for (const selection of [
+    { ...selections[0], app_name: "app#custom" },
+    { ...selections[0], endpoint_names: ["arbitrary-call"] },
+    { ...selections[1], module_ids: ["*"] },
+    { ...selections[1], module_ids: ["createMessage", "createMessage"] },
+  ])
+    expect(() => parseMakeCredentialSelections([selection])).toThrow();
+  const request = {
+    state: "created",
+    request_id: "c".repeat(64),
+    provider_status: "pending",
+    expires_at: null,
+  };
+  const created = {
+    ...request,
+    authorization_url:
+      "https://we.make.com/1219/credentials-requests/inbox?requestId=3c15de53-1e8d-41d4-8cb4-a92ca80537ed",
+  };
+  expect(parseConnectionResponse("connection-credential-request-create", created)).toEqual(created);
+  expect(parseConnectionResponse("connection-credential-request-status", request)).toEqual(request);
+  expect(() => parseConnectionResponse("connection-credential-request-status", created)).toThrow();
+  expect(() =>
+    parseConnectionResponse("connection-credential-request-create", {
+      ...created,
+      authorization_url:
+        "https://we.make.com.attacker.invalid/1219/credentials-requests/inbox?requestId=3c15de53-1e8d-41d4-8cb4-a92ca80537ed",
     }),
   ).toThrow();
 });

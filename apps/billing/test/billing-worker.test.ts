@@ -1180,3 +1180,56 @@ describe("a Stripe refusal is not an outage", () => {
     expect(await json(transient)).toEqual({ code: "billing_unavailable" });
   });
 });
+
+it("completes a paid checkout despite an unavailable optional conversion record", async () => {
+  const org = await seedOrganization(store, 2, 0);
+  const key = "sk_live_fixture_only";
+  const liveStripe = createStripeFixture(ACCOUNT, key);
+  const bound = env["CONTROL_RUNTIME"] as BillingRuntime;
+  let attempts = 0;
+  const runtime = new Proxy(bound, {
+    get(target, property) {
+      if (property === "recordPaidCheckoutActor")
+        return async () => {
+          attempts++;
+          throw new Error("fixture_unavailable");
+        };
+      return Reflect.get(target, property);
+    },
+  });
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const response = await liveStripe.request(new Request(input, init));
+    const payload = JSON.stringify(await response.json(), (field, value) =>
+      field === "livemode" ? true : value,
+    );
+    return new Response(payload.replaceAll("https://dev.app.ohmyho.st", "https://app.ohmyho.st"), {
+      status: response.status,
+      headers: response.headers,
+    });
+  };
+  try {
+    const response = await post(
+      "/checkouts",
+      {
+        organizationId: org,
+        actorId: "user:user_fixturebuyer",
+        idempotencyKey: "analytics-failure",
+        offer: "paid",
+        packs: 1,
+      },
+      {
+        ...env,
+        STRIPE_SECRET_KEY: key,
+        STRIPE_MODE: "live",
+        BILLING_RETURN_ORIGIN: "https://app.ohmyho.st",
+        CONTROL_RUNTIME: runtime,
+      },
+    );
+    expect(attempts).toBe(1);
+    expect(response.status).toBe(201);
+    expect(await json(response)).toMatchObject({ payment_confirmed: true, offer: "paid" });
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});

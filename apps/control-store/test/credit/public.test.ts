@@ -134,13 +134,13 @@ describe("the account", () => {
       plan_source: "stripe",
       paid_until: "2026-11-15T00:00:00.000Z",
     });
-    // the new period of a Paid account is the 1000-credit allowance until the month turns
+    // Stripe grace preserves Paid access while the next verified invoice is outstanding.
     expect(
       await readCreditAccount(context, {
         organizationId: p.organizationId,
         now: "2026-11-02T00:00:00.000Z",
       }),
-    ).toMatchObject({ plan: "paid", monthly_micros: String(credits(1000)) });
+    ).toMatchObject({ plan: "paid", monthly_micros: "0" });
     expect(
       await readCreditAccount(context, {
         organizationId: p.organizationId,

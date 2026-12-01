@@ -11,6 +11,7 @@ export interface PromotionPlanTarget {
   readonly sourceRevisionId: Ulid;
   readonly sourceArtifactId: Ulid;
   readonly sourceArtifactDigest: Uint8Array;
+  readonly sourcePlanRisks: readonly string[];
   readonly expectedSourceHeadVersion: number;
   readonly targetEnvironmentId: Ulid;
   readonly expectedTargetHeadVersion: number;

@@ -173,7 +173,16 @@ export async function buildBundle(
     { path: "/index.html", body: encoder.encode("<!doctype html><title>ok</title>") },
   ].sort((left, right) => (left.path < right.path ? -1 : 1));
   const sbom = encoder.encode(
-    JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components: [] }),
+    JSON.stringify({
+      bomFormat: "CycloneDX",
+      specVersion: "1.6",
+      version: 1,
+      components: [
+        mainModule === undefined
+          ? { type: "library", name: "vite", version: "5.4.6" }
+          : { type: "library", name: "next", version: "16.4.5" },
+      ],
+    }),
   );
   const assets = await Promise.all(
     files.map(async (file) => ({

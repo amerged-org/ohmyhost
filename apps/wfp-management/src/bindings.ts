@@ -57,6 +57,8 @@ export interface WfpManagementWorkerBindings {
   readonly BUILD_OBJECTS_BUCKET_EU: string;
   /** Worker secret: the Workers for Platforms API token. */
   readonly WFP_API_TOKEN: string;
+  /** Worker secret: HMAC key for deployment-scoped jobs gateway bearer tokens. */
+  readonly JOB_APP_TOKEN_SECRET?: string;
   readonly DATABASE_SERVICE_US: string;
   readonly DATABASE_SERVICE_EU: string;
   readonly NATIVE_AUTH_SERVICE_US?: string;
@@ -84,6 +86,7 @@ export interface WfpManagementConfiguration {
     objects: BuildObjectsBinding;
   }>[];
   readonly apiToken: string;
+  readonly jobAppTokenSecret?: string;
   readonly databaseServiceUs: string;
   readonly databaseServiceEu: string;
   readonly nativeAuthServiceUs?: string;
@@ -113,6 +116,7 @@ export function requireWfpManagementConfiguration(value: unknown): WfpManagement
       : "";
   const workersDevSubdomain = bindings["WFP_WORKERS_DEV_SUBDOMAIN"];
   const apiToken = bindings["WFP_API_TOKEN"];
+  const jobAppTokenSecret = bindings["JOB_APP_TOKEN_SECRET"];
   const buildObjectsBucket =
     resourceNamespace === "production" ? "ohmyho-builds-production" : "ohmyho-builds-development";
   const buildObjectsUs = bindings["BUILD_OBJECTS_US"];
@@ -132,6 +136,9 @@ export function requireWfpManagementConfiguration(value: unknown): WfpManagement
     bindings["BUILD_OBJECTS_BUCKET_EU"] !== `${buildObjectsBucket}-eu` ||
     typeof apiToken !== "string" ||
     !/^[\x21-\x7e]{1,8192}$/u.test(apiToken) ||
+    (jobAppTokenSecret !== undefined &&
+      (typeof jobAppTokenSecret !== "string" ||
+        !/^[\x21-\x7e]{32,8192}$/u.test(jobAppTokenSecret))) ||
     !hasMethod(buildObjectsUs, "get") ||
     !hasMethod(buildObjectsEu, "get") ||
     !hasMethod(bindings["WFP_DISPATCH"], "get") ||
@@ -156,6 +163,7 @@ export function requireWfpManagementConfiguration(value: unknown): WfpManagement
       Object.freeze({ bucketName: `${buildObjectsBucket}-eu`, objects: buildObjectsEu }),
     ]),
     apiToken,
+    ...(jobAppTokenSecret === undefined ? {} : { jobAppTokenSecret }),
     databaseServiceUs: bindings["DATABASE_SERVICE_US"] as string,
     databaseServiceEu: bindings["DATABASE_SERVICE_EU"] as string,
     ...(typeof bindings["NATIVE_AUTH_SERVICE_US"] === "string"

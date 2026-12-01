@@ -3,7 +3,8 @@ import { STRICT_TRANSPORT_SECURITY } from "./portal-page.js";
 
 const COOKIE = "__Host-omh-login-resume";
 const COOKIE_ATTRIBUTES = "Path=/; Secure; HttpOnly; SameSite=Lax";
-const LIFETIME_SECONDS = 600;
+// The customer may spend this long at the identity provider before the link resumes.
+const LIFETIME_SECONDS = 1800;
 const HANDOFF = /^[A-Za-z0-9_-]{43}$/u;
 export const PORTAL_RESUME_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 export const CLEAR_PORTAL_RESUME = `${COOKIE}=; ${COOKIE_ATTRIBUTES}; Max-Age=0`;
@@ -11,6 +12,9 @@ export const CLEAR_PORTAL_RESUME = `${COOKIE}=; ${COOKIE_ATTRIBUTES}; Max-Age=0`
 function resumePath(url: URL): string | null {
   if (url.hash || url.search.length > 2300) return null;
   const { pathname, searchParams } = url;
+  if (/^\/claim\/[A-Za-z0-9_-]{32,128}$/u.test(pathname)) {
+    return url.search === "" ? pathname : null;
+  }
   const mcp = pathname === "/mcp/github" || pathname === "/mcp/secrets";
   if (!mcp && pathname !== "/connections/authorize" && pathname !== "/connections/complete")
     return null;

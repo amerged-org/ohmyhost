@@ -31,7 +31,8 @@ describe("project context browser security", () => {
       });
       expect(markdown).toContain(status);
       if (status === "awaiting_deployment") {
-        expect(markdown).toContain("Authorize Cloudflare now");
+        expect(markdown).toContain("Cloudflare DNS authorization is optional and separate");
+        expect(markdown).toContain("Ask the customer before starting a Prod deployment");
         expect(markdown).toContain("same hostname and idempotency key");
       } else {
         expect(markdown).toContain("original domain command");

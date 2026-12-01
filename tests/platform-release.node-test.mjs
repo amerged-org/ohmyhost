@@ -1209,6 +1209,7 @@ test("egress observability readback checks the Development v3 Worker like the Po
   for (const name of [
     "ohmyho-wfp-egress-poc-private-fullstack",
     "ohmyho-wfp-egress-v3-poc-private-fullstack",
+    "ohmyho-wfp-egress-v4-poc-private-fullstack",
   ]) {
     const calls = [];
     const run = async (command, args) => {

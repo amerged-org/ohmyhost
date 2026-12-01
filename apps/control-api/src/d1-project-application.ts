@@ -83,6 +83,7 @@ export function createD1ProjectApplication(input: {
     ReturnType<typeof import("./d1-account-metadata.js").createD1AccountMetadataPorts>
   >;
   environmentSecrets?: ControlApiDependencies["environmentSecrets"];
+  secretInputRequests?: ControlApiDependencies["secretInputRequests"];
   metadata?: Pick<ControlApiDependencies, "projectNotes" | "poweredByFlag">;
   identity?: Pick<
     ControlApiDependencies,
@@ -100,6 +101,7 @@ export function createD1ProjectApplication(input: {
   database?: Pick<
     ControlApiDependencies,
     | "databaseCompute"
+    | "databaseMigrations"
     | "projectDatabaseAccess"
     | "projectDatabaseEvents"
     | "projectDatabaseWrite"
@@ -117,6 +119,9 @@ export function createD1ProjectApplication(input: {
     ...input.identity,
     ...input.remote,
     ...(input.projectExports === undefined ? {} : { projectExports: input.projectExports }),
+    ...(input.secretInputRequests === undefined
+      ? {}
+      : { secretInputRequests: input.secretInputRequests }),
     authentication: input.authentication,
     authorization: createD1ProjectAuthorization(input.runtime),
     persistence: createD1ControlApiPersistence({

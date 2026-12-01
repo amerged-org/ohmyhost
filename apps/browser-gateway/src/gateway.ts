@@ -16,7 +16,10 @@ export interface BrowserPdfOptions {
   readonly html: string;
   readonly cacheTTL: 0;
   readonly setJavaScriptEnabled: false;
-  readonly allowRequestPattern: ["^data:"];
+  readonly allowRequestPattern: [
+    "^data:image/(?:png|jpeg|gif|webp|avif);",
+    "^data:font/(?:woff|woff2);",
+  ];
   readonly gotoOptions: { readonly timeout: number };
   readonly actionTimeout: number;
   readonly pdfOptions: {
@@ -43,6 +46,7 @@ export interface BrowserGatewayOptions {
       reservationId: string;
       browserMs: string | null;
     }): Promise<void>;
+    clear(reservationId: string): Promise<void>;
   };
   readonly limiter: Limiter;
   readonly authLimiter: Limiter;
@@ -50,15 +54,15 @@ export interface BrowserGatewayOptions {
 }
 export interface BrowserGateway {
   fetch(request: Request, ctx?: WaitUntilContext): Promise<Response>;
+  fetchTrusted(request: Request, scope: BrowserKeyScope, ctx?: WaitUntilContext): Promise<Response>;
   scheduled(): Promise<void>;
 }
 
 // Resource hints and nested browsing contexts can initiate work outside ordinary subresource interception.
 // This deliberately conservative test may also reject matching text in comments or attribute values.
 const UNSUPPORTED_HTML_TAG =
-  /<\s*(?:\/\s*)?(?:link|base|iframe|frame|object|embed|portal|fencedframe)(?=[\s/>])/iu;
+  /<\s*(?:\/\s*)?(?:link|base|iframe|frame|object|embed|portal|fencedframe|meta)(?=[\s/>])/iu;
 const JSON_MAX_BYTES = BROWSER_HTML_MAX_BYTES * 6 + 64;
-const READ_TIMEOUT_MS = 30_000;
 const SWEEP_OLDER_THAN_MS = 15 * 60_000;
 const SWEEP_LIMIT = 200;
 
@@ -96,9 +100,9 @@ async function digest(value: string): Promise<string> {
 async function bounded(
   body: ReadableStream<Uint8Array> | null,
   max: number,
-  timeoutMs = READ_TIMEOUT_MS,
-  signal?: AbortSignal,
-): Promise<Uint8Array> {
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
   if (body === null) return new Uint8Array();
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -109,15 +113,15 @@ async function bounded(
     void reader.cancel().catch(() => undefined);
   };
   const timer = setTimeout(stop, Math.max(0, timeoutMs));
-  signal?.addEventListener("abort", stop, { once: true });
-  if (signal?.aborted) stop();
+  signal.addEventListener("abort", stop, { once: true });
+  if (signal.aborted) stop();
   try {
     while (true) {
       const part = await reader.read();
       if (timedOut)
         throw new Failure(
-          signal?.aborted ? 499 : 504,
-          signal?.aborted ? "client_aborted" : "browser_timeout",
+          signal.aborted ? 499 : 504,
+          signal.aborted ? "client_aborted" : "browser_timeout",
         );
       if (part.done) break;
       total += part.value.byteLength;
@@ -136,7 +140,7 @@ async function bounded(
     return bytes;
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", stop);
+    signal.removeEventListener("abort", stop);
     reader.releaseLock();
   }
 }
@@ -224,6 +228,7 @@ export function createBrowserGateway({
     scope: BrowserKeyScope,
     reservationId: string,
     browserMs: string | null,
+    ctx?: WaitUntilContext,
   ): Promise<void> {
     // Start both independent writes immediately: a late header must not wait on a hung journal before trying Core.
     const journalAttempt = boundedRpc(
@@ -248,7 +253,14 @@ export function createBrowserGateway({
       }
       return false;
     })();
-    if (await coreAttempt) return;
+    if (await coreAttempt) {
+      const cleanup = journalAttempt.then(async (recorded) => {
+        if (recorded)
+          await boundedRpc(() => journal.clear(reservationId), 5_000).catch(() => undefined);
+      });
+      ctx?.waitUntil(cleanup);
+      return;
+    }
     const journaled = await journalAttempt;
     if (!journaled)
       console.warn(
@@ -261,6 +273,8 @@ export function createBrowserGateway({
     reservationId: string,
     html: string,
     providerPhaseTimeout: number,
+    lifetime: { deadline: number; signal: AbortSignal; stopped: () => Failure | null },
+    ctx?: WaitUntilContext,
   ): Promise<Response> {
     let response: Response;
     try {
@@ -268,7 +282,10 @@ export function createBrowserGateway({
         html,
         cacheTTL: 0,
         setJavaScriptEnabled: false,
-        allowRequestPattern: ["^data:"],
+        allowRequestPattern: [
+          "^data:image/(?:png|jpeg|gif|webp|avif);",
+          "^data:font/(?:woff|woff2);",
+        ],
         gotoOptions: { timeout: providerPhaseTimeout },
         actionTimeout: providerPhaseTimeout,
         pdfOptions: {
@@ -278,24 +295,36 @@ export function createBrowserGateway({
         },
       });
     } catch {
-      await settle(scope, reservationId, null);
+      await settle(scope, reservationId, null, ctx);
       return error(502, "browser_provider_failed");
     }
     // Account for measured work on success and failure alike; never retain provider bodies or error messages.
     try {
-      await settle(scope, reservationId, measuredMs(response.headers));
+      await settle(scope, reservationId, measuredMs(response.headers), ctx);
     } catch (cause) {
       void response.body?.cancel().catch(() => undefined);
       throw cause;
+    }
+    const interruption = lifetime.stopped();
+    if (interruption !== null) {
+      void response.body?.cancel().catch(() => undefined);
+      throw interruption;
     }
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
       return error(502, "browser_provider_failed");
     }
-    let bytes: Uint8Array;
+    let bytes: Uint8Array<ArrayBuffer>;
     try {
-      bytes = await bounded(response.body, BROWSER_PDF_MAX_BYTES);
+      bytes = await bounded(
+        response.body,
+        BROWSER_PDF_MAX_BYTES,
+        lifetime.deadline - Date.now(),
+        lifetime.signal,
+      );
     } catch {
+      const interruption = lifetime.stopped();
+      if (interruption !== null) throw interruption;
       return error(502, "browser_pdf_too_large");
     }
     try {
@@ -310,7 +339,7 @@ export function createBrowserGateway({
     } catch {
       return error(502, "browser_invalid_pdf");
     }
-    return new Response(Uint8Array.from(bytes).buffer, {
+    return new Response(bytes.buffer, {
       status: 200,
       headers: {
         "content-type": "application/pdf",
@@ -333,16 +362,21 @@ export function createBrowserGateway({
       }
     }
   }
-  async function fetchRequest(request: Request, ctx?: WaitUntilContext): Promise<Response> {
+  async function fetchRequest(
+    request: Request,
+    ctx?: WaitUntilContext,
+    trustedScope?: BrowserKeyScope,
+  ): Promise<Response> {
     const deadline = Date.now() + BROWSER_MAX_MS;
     let timedOut = false;
-    const stopped = () => timedOut || request.signal.aborted || Date.now() >= deadline;
+    const stopped = () => {
+      if (request.signal.aborted) return new Failure(499, "client_aborted");
+      if (timedOut || Date.now() >= deadline) return new Failure(504, "browser_timeout");
+      return null;
+    };
     const check = () => {
-      if (stopped())
-        throw new Failure(
-          request.signal.aborted ? 499 : 504,
-          request.signal.aborted ? "client_aborted" : "browser_timeout",
-        );
+      const interruption = stopped();
+      if (interruption !== null) throw interruption;
     };
     const work = (async (): Promise<Response> => {
       try {
@@ -350,7 +384,14 @@ export function createBrowserGateway({
         if (request.method !== "POST" || url.pathname !== "/v1/pdf" || url.search !== "")
           return error(404, "not_found");
         check();
-        const scope = await authorize(request);
+        let scope: BrowserKeyScope;
+        if (trustedScope !== undefined) {
+          if (!(await limiter.limit({ key: trustedScope.projectId })).success)
+            throw new Failure(429, "browser_rate_limited");
+          scope = trustedScope;
+        } else {
+          scope = await authorize(request);
+        }
         check();
         const releaseCapacity = acquire(scope.organizationId);
         try {
@@ -388,7 +429,14 @@ export function createBrowserGateway({
             );
           }
           // After dispatch, always resolve measured billing even when the caller has left.
-          return await render(scope, reservationId, html, providerPhaseTimeout);
+          return await render(
+            scope,
+            reservationId,
+            html,
+            providerPhaseTimeout,
+            { deadline, signal: request.signal, stopped },
+            ctx,
+          );
         } finally {
           releaseCapacity();
         }
@@ -422,7 +470,8 @@ export function createBrowserGateway({
   }
 
   return {
-    fetch: fetchRequest,
+    fetch: (request, ctx) => fetchRequest(request, ctx),
+    fetchTrusted: (request, scope, ctx) => fetchRequest(request, ctx, scope),
     async scheduled() {
       await runtime.sweep({ olderThanMs: SWEEP_OLDER_THAN_MS, limit: SWEEP_LIMIT });
     },

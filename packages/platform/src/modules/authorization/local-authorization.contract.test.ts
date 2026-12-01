@@ -100,6 +100,14 @@ describe("local authorization policy", () => {
     }
   });
 
+  it("limits project-capped credentials to filtered workspace collections", () => {
+    const resource = { kind: "organization" as const, organizationId };
+    const allowed = AUTHORIZATION_ACTIONS.filter((action) =>
+      restrictionAllows({ projectIds: [projectId] }, resource, action),
+    );
+    expect(allowed.toSorted()).toEqual(["audit:read", "projects:read"]);
+  });
+
   it("intersects independent credential action ceilings while retaining tenant resource limits", async () => {
     const scope = ["projects:read", "projects:write", "mail-domains:read", "unknown:action"];
     const accepted = intersectAuthorizationRestriction(

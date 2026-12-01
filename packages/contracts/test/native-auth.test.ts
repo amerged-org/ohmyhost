@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  assertNativeAuthNotSetUp,
   isNativeAuthPublicRoute,
   isNativeAuthRedirectPath,
   NATIVE_AUTH_DEFAULT_REDIRECT_PATHS,
@@ -41,5 +42,27 @@ describe("Native Auth public route boundary", () => {
       ["toString", "/api/auth/v1/get-session"],
     ] as const)
       expect(isNativeAuthPublicRoute(method, path)).toBe(false);
+  });
+});
+
+describe("Native Auth not-set-up answer", () => {
+  const readiness = {
+    plan: "done",
+    project_approval: "missing",
+    sender_domain: "missing",
+    app_identity: "done",
+  };
+  it("accepts only the exact status and four readiness steps", () => {
+    expect(() => assertNativeAuthNotSetUp({ status: "not_set_up", readiness })).not.toThrow();
+    for (const value of [
+      null,
+      [],
+      { status: "ready", readiness },
+      { status: "not_set_up", readiness, extra: true },
+      { status: "not_set_up", readiness: { ...readiness, plan: "pending" } },
+      { status: "not_set_up", readiness: { plan: "done" } },
+      { status: "not_set_up", readiness: [] },
+    ])
+      expect(() => assertNativeAuthNotSetUp(value)).toThrow("Invalid Native Auth setup response");
   });
 });

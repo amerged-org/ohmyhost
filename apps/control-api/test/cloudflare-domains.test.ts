@@ -22,10 +22,89 @@ const OPERATION_ID = parseUlid("00000000000000000000000004");
 const EVENT_ID = parseUlid("00000000000000000000000005");
 const NOW = "2026-08-29T12:00:00.000Z";
 const EXPIRES_AT = "2026-08-29T12:10:00.000Z";
-const AUTHORIZATION_URL =
-  "https://dash.cloudflare.com/oauth2/auth?client_id=client_1&state=opaque-state";
+const AUTHORIZATION_URL = `https://dev.app.ohmyho.st/v1/cloudflare/oauth/authorize?request=f1.${AUTHORIZATION_ID}.${"a".repeat(43)}`;
 
 describe("Control API Cloudflare project domains", () => {
+  it("shows a forwarded project request and requires the confirming browser before completing without a session", async () => {
+    const origin = "https://app.ohmyho.st";
+    const path = "/v1/cloudflare/oauth/authorize";
+    const request = `f1.${AUTHORIZATION_ID}.${"a".repeat(43)}`;
+    const state = `f1.${AUTHORIZATION_ID}.${"b".repeat(43)}`;
+    const portalSessionPrincipal = vi.fn(async () => null);
+    const completeAuthorization = vi.fn(async () => "authorized" as const);
+    const readAuthorization = vi.fn(async () => ({
+      organizationId: ORGANIZATION_ID,
+      projectId: PROJECT_ID,
+      workosOrganizationId: "org_fixture",
+      principalId: "user:user_1",
+      projectName: "<Site>",
+      zone: "example.com",
+    }));
+    const startAuthorization = vi.fn(
+      async () => `https://dash.cloudflare.com/oauth2/auth?client_id=fixture&state=${state}`,
+    );
+    const app = createControlApi(
+      dependencies({
+        portalSessionPrincipal,
+        cloudflareRequesterIdentity: vi.fn(async () => ({
+          email: "owner@example.test",
+          workspaceName: "Acme & Co",
+        })),
+        cloudflareDomains: {
+          ...createUnavailableCloudflareDomainManagementPort(),
+          completeAuthorization,
+          readAuthorization,
+          startAuthorization,
+        },
+      }),
+    );
+    const page = await app.request(`${origin}${path}?request=${request}`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    expect(page.headers.get("referrer-policy")).toBe("strict-origin");
+    const html = await page.text();
+    for (const text of [
+      "Acme &amp; Co",
+      "&lt;Site&gt;",
+      "example.com",
+      "dns.write",
+      "zone.read",
+      "offline_access",
+    ])
+      expect(html).toContain(text);
+    const csrf = /name="csrf" value="([^"]+)"/u.exec(html)?.[1] ?? "";
+    expect(csrf).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    const setCookie = page.headers.get("set-cookie") ?? "";
+    expect(setCookie).toMatch(/^__Host-omh-cf-dns-/u);
+    expect(setCookie).toContain("Secure; HttpOnly; SameSite=Lax");
+    const cookie = setCookie.split(";")[0] ?? "";
+    const post = (from: string, cookieValue: string) =>
+      app.request(`${origin}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: from,
+          cookie: cookieValue,
+        },
+        body: new URLSearchParams({ request, csrf }),
+      });
+    const callback = `${origin}/v1/cloudflare/oauth/callback?code=fixture-code&state=${state}`;
+    expect((await app.request(callback, { method: "HEAD", headers: { cookie } })).status).toBe(405);
+    expect((await app.request(callback)).status).toBe(409);
+    expect((await post("https://other.example", cookie)).status).toBe(409);
+    expect((await post(origin, "")).status).toBe(409);
+    expect(startAuthorization).not.toHaveBeenCalled();
+    expect(completeAuthorization).not.toHaveBeenCalled();
+
+    const redirect = await post(origin, cookie);
+    expect(redirect.status).toBe(303);
+    expect(redirect.headers.get("location")).toContain(`state=${state}`);
+    const callbackCookie = redirect.headers.get("set-cookie")?.split(";")[0] ?? "";
+    expect((await app.request(callback, { headers: { cookie: callbackCookie } })).status).toBe(200);
+    expect(completeAuthorization).toHaveBeenCalledOnce();
+    expect(portalSessionPrincipal).not.toHaveBeenCalled();
+  });
+
   it("exposes one owner-controlled Paid domain lifecycle without changing Free domains", async () => {
     const planPaidDomain = vi.fn(async () => ({
       status: "planned" as const,
@@ -158,6 +237,7 @@ describe("Control API Cloudflare project domains", () => {
       authorization_id: AUTHORIZATION_ID,
       authorization_url: AUTHORIZATION_URL,
       expires_at: EXPIRES_AT,
+      verification_code: expect.stringMatching(/^[0-9A-F]{6}$/u),
     });
     expect(beginAuthorization).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -543,6 +623,17 @@ describe("Control API Cloudflare project domains", () => {
     const undeployed = { status: "conflict", code: "production_deployment_required" };
     for (const mock of [binding.planPaidDomain, binding.applyPaidDomain, binding.deletePaidDomain])
       mock.mockReset();
+    binding.applyPaidDomain.mockResolvedValueOnce({
+      status: "payment_required",
+      code: "paid_plan_required",
+    });
+    const paidPlanDenied = await paidDomainRequest(conflictApp, "PUT");
+    expect(paidPlanDenied.status).toBe(402);
+    expect(await paidPlanDenied.json()).toMatchObject({
+      code: "paid_plan_required",
+      detail:
+        "A currently paid organization plan is required to activate project mail, and a customer domain unless the project shows the powered-by flag. Existing resources were not removed.",
+    });
     binding.planPaidDomain.mockResolvedValueOnce(undeployed);
     binding.applyPaidDomain.mockResolvedValueOnce(undeployed);
     for (const method of ["POST", "PUT"] as const) {
@@ -961,6 +1052,7 @@ function operationResult() {
 
 function dependencies(overrides: Partial<ControlApiDependencies> = {}): ControlApiDependencies {
   return {
+    cloudflareRequesterIdentity: async () => ({ email: "owner@example.test" }),
     authentication: {
       authenticate: async () => ({
         actorId: "user:user_1",

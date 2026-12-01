@@ -142,15 +142,17 @@ export async function handlePublicEntry(
   try {
     if (route === "stats" && request.method === "GET") return json(await port.stats());
     const voter = request.headers.get("x-ohmyho-voter");
+    const origin = request.headers.get("origin");
+    const allowedOrigin = origin === null || origin === "https://ohmyho.st";
     if (route === "feature-interests") {
+      if (request.method === "GET" && !allowedOrigin) return error("forbidden", 403);
       if (url.search !== "" || voter === null || !VOTER_PATTERN.test(voter))
         return error("invalid_request", 400);
       if (request.method === "GET") return json(await port.votes(voter));
     }
     if (!["feature-interests", "contact"].includes(route)) return error("resource_not_found", 404);
     if (request.method !== "POST") return error("invalid_request", 405);
-    const origin = request.headers.get("origin");
-    if (origin !== null && origin !== "https://ohmyho.st") return error("forbidden", 403);
+    if (!allowedOrigin) return error("forbidden", 403);
     // The intake share of this caller comes from its address, never from the body. Without a usable address the store
     // applies the shared pool only, and one fixed line a minute tells the owner that the header is missing.
     const bucket = sourceBucket(request.headers.get("cf-connecting-ip"));

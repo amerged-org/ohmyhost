@@ -977,7 +977,7 @@ describe("WFP policy outbound Worker", () => {
       "wrangler.outbound.jsonc",
       "poc-private-fullstack",
       "wrangler.development.jsonc",
-      "ohmyho-wfp-egress-v3-poc-private-fullstack",
+      "ohmyho-wfp-egress-v5-poc-private-fullstack",
     ],
     [
       "wrangler.production.outbound.jsonc",
@@ -1371,6 +1371,28 @@ describe("WFP policy outbound Worker", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("rejects reserved IPv4 literals on the DNS-only allowlist", async () => {
+    const fetch = vi.fn();
+    const worker = createPolicyOutboundWorker({ fetch });
+    for (const host of [
+      "100.64.0.1",
+      "100.127.255.254",
+      "192.0.0.1",
+      "192.0.2.1",
+      "198.18.0.1",
+      "198.19.0.1",
+      "198.51.100.1",
+      "203.0.113.1",
+    ]) {
+      const origin = `https://${host}`;
+      const response = await worker.fetch(new Request(origin), {
+        EGRESS_CONTEXT: { version: 1, projectId: PROJECT_ID, allowedOrigins: [origin] },
+      });
+      expect(response.status).toBe(503);
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("denies a sibling origin before forwarding", async () => {

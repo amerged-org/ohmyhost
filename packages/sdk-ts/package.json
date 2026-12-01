@@ -1,13 +1,14 @@
 {
   "name": "@ohmyhost/sdk-ts",
-  "version": "0.1.70",
+  "version": "0.1.93",
   "private": true,
   "type": "module",
   "exports": {
     ".": {
       "source": "./src/index.ts",
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "scripts": {

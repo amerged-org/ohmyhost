@@ -4,7 +4,7 @@ import { addMilliseconds, organizationLiveGuard } from "../common.js";
 import { readSnapshot, shardOfOrganization, type PlatformContext } from "../platform-support.js";
 import {
   ACTIVE_TARGET_SQL,
-  CLAIM_SQL,
+  PLACEMENT_AUTHORITY_SQL,
   REAUTHORIZATION_SQL,
   claimParams,
   reauthorizationParams,
@@ -154,7 +154,7 @@ function reserveCommand(
     async read() {
       const [claimed, target, migrations, environments, prior, retirements, reservations] =
         await readSnapshot(db, [
-          [CLAIM_SQL, ...claimParams(claim)],
+          [PLACEMENT_AUTHORITY_SQL, ...claimParams(claim)],
           [ACTIVE_TARGET_SQL, ...scopeParams(claim)],
           [
             "SELECT provider_project_id, database_id FROM pgcf_database_migration_receipts WHERE organization_id = ?1 AND project_id = ?2 AND physical_environment_id = ?3 AND operation_id = ?4",
@@ -311,7 +311,7 @@ function reserveCommand(
       return {
         statements: [
           organizationLiveGuard(db, claim.organizationId),
-          stale(db, `NOT EXISTS (${CLAIM_SQL})`, claimParams(claim)),
+          stale(db, `NOT EXISTS (${PLACEMENT_AUTHORITY_SQL})`, claimParams(claim)),
           stale(
             db,
             `NOT EXISTS (SELECT 1 FROM (${ACTIVE_TARGET_SQL}) t WHERE t.provider = 'pgcf' AND t.database_id = ?4 AND t.provider_project_id = ?5 AND t.target_version = ?6)`,
@@ -380,7 +380,7 @@ function supersedeCommand(db: D1Database, claim: Claim): Command<SupersedeSnapsh
     retryOn: ["precondition_changed"],
     async read() {
       const [claimed, opened, failed] = await readSnapshot(db, [
-        [CLAIM_SQL, ...claimParams(claim)],
+        [PLACEMENT_AUTHORITY_SQL, ...claimParams(claim)],
         [
           "SELECT created_at FROM operations WHERE organization_id = ?1 AND operation_id = ?2",
           claim.organizationId,
@@ -409,7 +409,7 @@ function supersedeCommand(db: D1Database, claim: Claim): Command<SupersedeSnapsh
       if (superseded.length === 0) return { replay: undefined };
       return {
         statements: [
-          stale(db, `NOT EXISTS (${CLAIM_SQL})`, claimParams(claim)),
+          stale(db, `NOT EXISTS (${PLACEMENT_AUTHORITY_SQL})`, claimParams(claim)),
           ...superseded.map((row) =>
             db
               .prepare(
@@ -509,7 +509,7 @@ export async function putPgcfDatabaseRegistration(
       claim,
       registration,
       observedAt,
-      CLAIM_SQL,
+      PLACEMENT_AUTHORITY_SQL,
       claimParams(claim),
       () => new DatabaseProviderConflictError(),
     ),

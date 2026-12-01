@@ -49,6 +49,11 @@ export function createStripeFixture(account: string, secret = "sk_test_billing_w
     payments.set(id, intent);
     return intent;
   }
+  function oneCalendarMonthLater(seconds: number) {
+    const end = new Date(seconds * 1000);
+    end.setUTCMonth(end.getUTCMonth() + 1);
+    return Math.floor(end.getTime() / 1000);
+  }
   function paidInvoice(id: string, customer: string, subscription: string) {
     const seconds = Math.floor(Date.now() / 1000),
       intent = payment(`pi_${id}`, customer, 1000);
@@ -73,7 +78,8 @@ export function createStripeFixture(account: string, secret = "sk_test_billing_w
           amount: 1000,
           pricing: { price_details: { price: "price_paid" } },
           parent: { subscription_item_details: { proration: false, subscription } },
-          period: { start: seconds, end: seconds + 30 * 86400 },
+          // Stripe bills one calendar month; a fixed 30 days would end before the next month start on the 1st of a long month.
+          period: { start: seconds, end: oneCalendarMonthLater(seconds) },
         },
       ]),
       payments: list([

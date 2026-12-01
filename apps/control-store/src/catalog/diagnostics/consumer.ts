@@ -1,3 +1,12 @@
+import {
+  isNormalizedRuntimeDiagnosticRoute,
+  isRuntimeDiagnosticStatusCode,
+  isRuntimeLimitDiagnosticRoute,
+  normalizeDiagnosticDurationMs,
+  normalizeDiagnosticExceptionClass,
+  normalizeDiagnosticRequestId,
+  RUNTIME_LIMIT_DIAGNOSTIC_CODES,
+} from "@ohmyhost/contracts/wfp-dispatch";
 import { z } from "zod";
 import { classifyFailure, guard } from "../../guards.js";
 import { StoreOutcomeUnknownError } from "../../run-command.js";
@@ -7,44 +16,100 @@ import {
   recordWorkflowDiagnostic,
 } from "../provisioning/diagnostics.js";
 
-const signedDiagnostic = z.strictObject({
-  id: ulid,
-  organizationId: ulid,
-  projectId: ulid,
-  environmentId: ulid,
-  deploymentId: ulid,
-  source: z.enum(["build", "control", "runtime", "function"]),
-  code: z.enum([
-    "BUILD_NOT_STARTED",
-    "BUILD_FAILED",
-    "CONTROL_FAILED",
-    "WFP_CANDIDATE_OUTDATED",
-    "DEPLOYMENT_FAILED",
-    "FUNCTION_FAILED",
-    "HEALTH_CHECK_FAILED",
-    "RUNTIME_EXCEPTION",
-    "RUNTIME_FAILED",
-  ]),
-  catalogMessage: z.string(),
-  occurredAt: instant,
-  recordedAt: instant,
-});
-/** Only the original verified marker projection; no raw exception, request, excerpt or customer text crosses this capability. */
+const RUNTIME_DETAIL_CODES = new Set<string>(["RUNTIME_FAILED", "RUNTIME_EXCEPTION"]);
+const signedDiagnostic = z
+  .strictObject({
+    id: ulid,
+    organizationId: ulid,
+    projectId: ulid,
+    environmentId: ulid,
+    deploymentId: ulid,
+    source: z.enum(["build", "control", "runtime", "function"]),
+    code: z.enum([
+      "BUILD_NOT_STARTED",
+      "BUILD_FAILED",
+      "CONTROL_FAILED",
+      "WFP_CANDIDATE_OUTDATED",
+      "DEPLOYMENT_FAILED",
+      "FUNCTION_FAILED",
+      "HEALTH_CHECK_FAILED",
+      "RUNTIME_EXCEPTION",
+      "RUNTIME_FAILED",
+      ...RUNTIME_LIMIT_DIAGNOSTIC_CODES,
+    ]),
+    catalogMessage: z.string(),
+    route: z.string().optional(),
+    statusCode: z.number().int().optional(),
+    requestId: z.string().optional(),
+    durationMs: z.number().int().optional(),
+    exceptionClass: z.string().optional(),
+    excerpt: z.string().optional(),
+    excerptTruncated: z.boolean().optional(),
+    occurredAt: instant,
+    recordedAt: instant,
+  })
+  .refine((input) => {
+    const isLimit = RUNTIME_LIMIT_DIAGNOSTIC_CODES.some((code) => code === input.code);
+    const isRuntimeDetail = input.source === "runtime" && RUNTIME_DETAIL_CODES.has(input.code);
+    if ((input.excerpt !== undefined || input.excerptTruncated !== undefined) && !isRuntimeDetail)
+      return false;
+    if (input.route !== undefined) {
+      if (isLimit && input.source === "runtime") {
+        if (!isRuntimeLimitDiagnosticRoute(input.route)) return false;
+      } else if (isRuntimeDetail) {
+        if (!isNormalizedRuntimeDiagnosticRoute(input.route)) return false;
+      } else {
+        return false;
+      }
+    }
+    if (
+      input.statusCode !== undefined &&
+      (!isRuntimeDetail || !isRuntimeDiagnosticStatusCode(input.statusCode))
+    )
+      return false;
+    if (
+      input.requestId !== undefined &&
+      (!isRuntimeDetail || normalizeDiagnosticRequestId(input.requestId) !== input.requestId)
+    )
+      return false;
+    if (
+      input.durationMs !== undefined &&
+      (!isRuntimeDetail || normalizeDiagnosticDurationMs(input.durationMs) !== input.durationMs)
+    )
+      return false;
+    if (
+      input.exceptionClass !== undefined &&
+      (!isRuntimeDetail ||
+        normalizeDiagnosticExceptionClass(input.exceptionClass) !== input.exceptionClass)
+    )
+      return false;
+    return true;
+  });
+/** The verified marker projection accepts normalized runtime details and bounded console excerpts. */
 export async function recordConsumerDiagnostic(context: CatalogContext, raw: unknown) {
-  const input = signedDiagnostic.parse(raw);
+  const {
+    route,
+    statusCode,
+    requestId,
+    durationMs,
+    exceptionClass,
+    excerpt,
+    excerptTruncated,
+    ...input
+  } = signedDiagnostic.parse(raw);
   return recordWorkflowDiagnostic(context, {
     ...input,
-    exceptionClass: null,
+    exceptionClass: exceptionClass ?? null,
     sourceFile: null,
     sourceLine: null,
     sourceColumn: null,
-    routeTemplate: null,
-    requestId: null,
+    routeTemplate: route ?? null,
+    requestId: requestId ?? null,
     traceId: null,
-    durationMs: null,
-    excerpt: null,
-    excerptTruncated: null,
-    statusCode: null,
+    durationMs: durationMs ?? null,
+    excerpt: excerpt ?? null,
+    excerptTruncated: excerptTruncated ?? null,
+    statusCode: statusCode ?? null,
   });
 }
 

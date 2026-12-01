@@ -449,7 +449,7 @@ export async function readProductDatabaseOperation(context: CatalogContext, raw:
     db = (await context.router.routeOrganization(input.organizationId)).db;
   const owned = await db
     .prepare(
-      "SELECT 1 WHERE EXISTS(SELECT 1 FROM project_database_writes WHERE organization_id=?1 AND operation_id=?2) OR EXISTS(SELECT 1 FROM pgcf_database_compute_changes WHERE organization_id=?1 AND operation_id=?2) OR EXISTS(SELECT 1 FROM project_database_compute_changes WHERE organization_id=?1 AND operation_id=?2)",
+      "SELECT EXISTS(SELECT 1 FROM project_database_writes WHERE organization_id=?1 AND operation_id=?2) is_write WHERE EXISTS(SELECT 1 FROM project_database_writes WHERE organization_id=?1 AND operation_id=?2) OR EXISTS(SELECT 1 FROM pgcf_database_compute_changes WHERE organization_id=?1 AND operation_id=?2) OR EXISTS(SELECT 1 FROM project_database_compute_changes WHERE organization_id=?1 AND operation_id=?2)",
     )
     .bind(input.organizationId, input.operationId)
     .all();
@@ -459,6 +459,10 @@ export async function readProductDatabaseOperation(context: CatalogContext, raw:
   return {
     outcome: "ready" as const,
     operation,
+    operationKind:
+      Number(owned.results[0]?.["is_write"]) === 1
+        ? ("database_write" as const)
+        : ("database_compute_change" as const),
     blockingOperationId: await readBlockingProductOperation(context, input),
   };
 }

@@ -84,6 +84,10 @@ export interface AccountRow {
 export const ACCOUNT_SELECT =
   "SELECT monthly_micros, monthly_ends_at, onetime_micros, reserved_micros, overrun_micros, overrun_base_micros, exhausted_at, paid_until, paid_source FROM credit_account WHERE organization_id = ?1";
 
+/** The effective Paid plan for an organization ID and stored timestamp. */
+export const HAS_PAID_PLAN =
+  "EXISTS (SELECT 1 FROM credit_account WHERE organization_id = ?1 AND paid_until > ?2)";
+
 /** The account as it stands at one instant, with the lazy renewal of a lapsed month already applied. */
 export interface AccountView {
   readonly organizationId: string;
@@ -121,8 +125,9 @@ const UNTOUCHED: AccountRow = {
 
 /**
  * `effectiveMonthly` of the money model: the stored month while it runs, the renewal amount once it has ended (Free
- * 200 credits until the next UTC month start, Paid 1000 credits until the earlier of the paid coverage and that
- * start). A row that does not exist yet is an untouched account.
+ * 200 credits until the next UTC month start, granted or manual Paid 1000 credits until the earlier of the paid
+ * coverage and that start). During Stripe grace the allowance expires and waits for a paid invoice. A row that does
+ * not exist yet is an untouched account.
  */
 export function accountView(
   organizationId: string,
@@ -135,14 +140,14 @@ export function accountView(
   const paid = paidUntil !== null && paidUntil > now;
   const lapsed = row.monthly_ends_at <= now;
   const monthEnd = nextMonthStart(now);
-  const monthlyMicros = lapsed
-    ? paid
-      ? PAID_MONTHLY_MICROS
-      : FREE_MONTHLY_MICROS
-    : row.monthly_micros;
-  const renewalEnd = paid && paidUntil < monthEnd ? paidUntil : monthEnd;
-  const monthlyEndsAt = lapsed ? renewalEnd : row.monthly_ends_at;
-  const exhaustedAt = lapsed ? null : row.exhausted_at;
+  const waitsForInvoice = paid && row.paid_source === "stripe";
+  const renewsPaid = paid && (row.paid_source === "granted" || row.paid_source === "manual");
+  const renews = lapsed && !waitsForInvoice;
+  const renewalEnd = renewsPaid && paidUntil < monthEnd ? paidUntil : monthEnd;
+  const renewalAmount = renewsPaid ? PAID_MONTHLY_MICROS : FREE_MONTHLY_MICROS;
+  const monthlyMicros = lapsed ? (waitsForInvoice ? 0 : renewalAmount) : row.monthly_micros;
+  const monthlyEndsAt = renews ? renewalEnd : row.monthly_ends_at;
+  const exhaustedAt = renews ? null : row.exhausted_at;
   const graceEndsAt = exhaustedAt === null ? null : addMilliseconds(exhaustedAt, CREDIT_GRACE_MS);
   const balanceMicros = monthlyMicros + row.onetime_micros;
   return {
@@ -152,7 +157,7 @@ export function accountView(
     onetimeMicros: row.onetime_micros,
     reservedMicros: row.reserved_micros,
     overrunMicros: row.overrun_micros,
-    overrunMonthMicros: lapsed
+    overrunMonthMicros: renews
       ? 0
       : Math.max(row.overrun_micros - (row.overrun_base_micros ?? 0), 0),
     balanceMicros,
@@ -163,7 +168,7 @@ export function accountView(
     paid,
     paidUntil,
     paidSource: row.paid_source,
-    renewalPending: lapsed,
+    renewalPending: renews,
   };
 }
 
@@ -217,16 +222,17 @@ export function ensureStatement(
 }
 
 // The end and the amount of the renewal, in SQL over the row as it is before the renewal (?2 now, ?3 the next UTC month
-// start, ?4 the Free amount, ?5 the Paid amount). A Paid account renews for 1000 credits until its coverage ends or
-// the month turns, whichever is first; every other account renews for the Free allowance until the month turns.
-const NEW_ENDS = "CASE WHEN paid_until > ?2 THEN MIN(paid_until, ?3) ELSE ?3 END";
-const NEW_AMOUNT =
-  "CASE WHEN paid_until > ?2 THEN CAST(?5 AS INTEGER) ELSE CAST(?4 AS INTEGER) END";
+// start, ?4 the Free amount, ?5 the Paid amount). Stripe grace keeps the expired period open for a verified invoice.
+const STRIPE_GRACE = "COALESCE(paid_source = 'stripe' AND paid_until > ?2, 0)";
+const PAID_RENEWAL = "paid_source IN ('granted', 'manual') AND paid_until > ?2";
+const NEW_ENDS = `CASE WHEN ${STRIPE_GRACE} THEN monthly_ends_at WHEN ${PAID_RENEWAL} THEN MIN(paid_until, ?3) ELSE ?3 END`;
+const NEW_AMOUNT = `CASE WHEN ${STRIPE_GRACE} THEN 0 WHEN ${PAID_RENEWAL} THEN CAST(?5 AS INTEGER) ELSE CAST(?4 AS INTEGER) END`;
 
 /**
  * The lazy renewal every spending write starts with: when the stored month has ended, its unspent remainder expires
  * (`expire`), the renewal amount arrives (`renew`) and the exhaustion ends. Both log keys name the end of the new
  * period, which only ever grows, so a renewal is logged once and a later write of the same period renews nothing.
+ * During Stripe grace, only an unspent remainder expires, keyed to the paid period that ended.
  */
 export function renewalStatements(
   db: D1Database,
@@ -237,7 +243,7 @@ export function renewalStatements(
   const expire = db
     .prepare(
       `INSERT INTO credit_log(key, at, organization_id, kind, delta_micros, balance_micros, detail)
-       SELECT 'expire:' || organization_id || ':' || ${NEW_ENDS}, ?2, organization_id, 'expire', -monthly_micros, onetime_micros, json_object('endedAt', monthly_ends_at)
+       SELECT CASE WHEN ${STRIPE_GRACE} THEN 'expire:stripe:' ELSE 'expire:' END || organization_id || ':' || ${NEW_ENDS}, ?2, organization_id, 'expire', -monthly_micros, onetime_micros, json_object('endedAt', monthly_ends_at)
        FROM credit_account WHERE organization_id = ?1 AND monthly_ends_at <= ?2 AND monthly_micros > 0`,
     )
     .bind(organizationId, now, month);
@@ -245,15 +251,18 @@ export function renewalStatements(
     .prepare(
       `INSERT INTO credit_log(key, at, organization_id, kind, delta_micros, balance_micros, detail)
        SELECT 'renew:' || organization_id || ':' || ${NEW_ENDS}, ?2, organization_id, 'renew', ${NEW_AMOUNT}, ${NEW_AMOUNT} + onetime_micros,
-         json_object('endsAt', ${NEW_ENDS}, 'paid', CASE WHEN paid_until > ?2 THEN json('true') ELSE json('false') END)
-       FROM credit_account WHERE organization_id = ?1 AND monthly_ends_at <= ?2`,
+         json_object('endsAt', ${NEW_ENDS}, 'paid', CASE WHEN ${PAID_RENEWAL} THEN json('true') ELSE json('false') END)
+       FROM credit_account WHERE organization_id = ?1 AND monthly_ends_at <= ?2 AND NOT ${STRIPE_GRACE}`,
     )
     .bind(organizationId, now, month, FREE_MONTHLY_MICROS, PAID_MONTHLY_MICROS);
   const apply = db
     .prepare(
-      `UPDATE credit_account SET monthly_micros = ${NEW_AMOUNT}, monthly_ends_at = ${NEW_ENDS}, exhausted_at = NULL, overrun_base_micros = overrun_micros,
-         paid_renewal_at = CASE WHEN paid_until > ?2 THEN ?2 ELSE NULL END, updated_at = ?2
-       WHERE organization_id = ?1 AND monthly_ends_at <= ?2`,
+      `UPDATE credit_account SET monthly_micros = ${NEW_AMOUNT}, monthly_ends_at = ${NEW_ENDS},
+         exhausted_at = CASE WHEN ${STRIPE_GRACE} THEN exhausted_at ELSE NULL END,
+         overrun_base_micros = CASE WHEN ${STRIPE_GRACE} THEN overrun_base_micros ELSE overrun_micros END,
+         paid_renewal_at = CASE WHEN ${PAID_RENEWAL} THEN ?2 ELSE NULL END, updated_at = ?2
+       WHERE organization_id = ?1 AND monthly_ends_at <= ?2
+         AND (NOT ${STRIPE_GRACE} OR monthly_micros > 0 OR paid_renewal_at IS NOT NULL)`,
     )
     .bind(organizationId, now, month, FREE_MONTHLY_MICROS, PAID_MONTHLY_MICROS);
   return [expire, renew, apply];
@@ -275,7 +284,7 @@ export function renewIfDue(
     read: (results) => {
       const row = snapshotRow(results[4]);
       return {
-        renewed: (results[3]?.meta.changes ?? 0) === 1,
+        renewed: (results[2]?.meta.changes ?? 0) === 1,
         account: row === null ? null : accountView(input.organizationId, row, now),
       };
     },
@@ -298,6 +307,9 @@ export function setPaid(
     readonly extendOnly?: boolean;
   },
 ): CreditPlan<{ readonly changed: boolean }> {
+  if (input.organizationId === "01000000000000000000000000" && input.paidUntil !== null) {
+    throw new Error("guest_pool_cannot_be_paid");
+  }
   const now = storedTimestamp(input.now);
   const paidUntil = input.paidUntil === null ? null : storedTimestamp(input.paidUntil);
   if ((paidUntil === null) !== (input.source === null)) {

@@ -1,3 +1,4 @@
+import { assertNativeAuthLaunchAllowed } from "../identity/native-auth-launch-policy.js";
 import { generatedJsonb } from "../../jsonb-generated.js";
 import {
   readApiProjectDataChangeState,
@@ -83,11 +84,18 @@ const CUTOVER_PENDING = `EXISTS(SELECT 1 FROM database_provider_cutover_authoriz
 const SCOPE = `SELECT p.lifecycle_state,p.lifecycle_version,p.active_billing_epoch_id,e.name environment_name FROM projects p JOIN environments e USING(organization_id,project_id) WHERE p.organization_id=?1 AND p.project_id=?2 AND e.environment_id=?3 AND p.owner_state='active' AND(p.lifecycle_state='active' OR(p.lifecycle_state='deleting' AND ?4=1))`;
 const CONFIRMATION = `SELECT source_generation FROM action_confirmations WHERE organization_id=?1 AND project_id=?2 AND issued_to_principal_id=?3 AND action=?4 AND target_deployment_id IS ?5 AND subject_etag=?6 AND token_sha256=?7 AND consumed_at IS NULL AND created_at<=?8 AND expires_at>?8 AND(action NOT IN('promote','rollback') OR source_generation=COALESCE((SELECT generation FROM project_source_bindings b WHERE b.organization_id=action_confirmations.organization_id AND b.project_id=action_confirmations.project_id),0))`;
 /** Databases one organization may hold: a database-enabled deployment that would create the eleventh is refused. */
-const DATABASE_LIMIT = 10;
-/** The organization's live databases: active heads of PGCF targets. A retired head, a deleted database, is not counted. */
-const ACTIVE_DATABASES_SQL = `SELECT count(*) FROM database_provider_target_heads h JOIN database_provider_target_revisions r USING(organization_id,project_id,physical_environment_id,target_version) WHERE h.organization_id=?1 AND h.state='active' AND r.provider='pgcf'`;
+export const DATABASE_LIMIT = 10;
+/** Capacity ends at exact provider-confirmed absence, even if webhook cleanup still holds the head active. */
+export const ACTIVE_DATABASES_SQL = `SELECT count(*) FROM database_provider_target_heads h
+ JOIN database_provider_target_revisions r USING(organization_id,project_id,physical_environment_id,target_version)
+ WHERE h.organization_id=?1 AND h.state='active' AND r.provider='pgcf'
+ AND NOT EXISTS (SELECT 1 FROM database_provider_operations deletion
+   WHERE deletion.organization_id=h.organization_id AND deletion.project_id=h.project_id
+     AND deletion.physical_environment_id=h.physical_environment_id
+     AND deletion.provider_project_id=r.provider_project_id AND deletion.database_id=r.database_id
+     AND deletion.step='database.delete' AND deletion.state='succeeded')`;
 /** Parameters: ?1 organization, ?2 project, ?3 logical environment. */
-const ENVIRONMENT_HAS_DATABASE_SQL = `EXISTS(SELECT 1 FROM database_provider_target_heads h WHERE h.organization_id=?1 AND h.project_id=?2 AND h.state='active' AND h.physical_environment_id=${currentDataEnvironment("?1", "?2", "?3")})`;
+export const ENVIRONMENT_HAS_DATABASE_SQL = `EXISTS(SELECT 1 FROM database_provider_target_heads h WHERE h.organization_id=?1 AND h.project_id=?2 AND h.state='active' AND h.physical_environment_id=${currentDataEnvironment("?1", "?2", "?3")})`;
 const OPERATION_SQL = "SELECT * FROM operations WHERE organization_id=?1 AND operation_id=?2";
 const EVENTS_SQL =
   "SELECT * FROM operation_events WHERE organization_id=?1 AND operation_id=?2 ORDER BY revision";
@@ -199,8 +207,10 @@ export async function acceptApiProductOperation(
       status = results[3]?.results[0],
       grant = results[4]?.results[0] ?? null,
       confirmationUsable = Boolean(results[5]?.results.length);
-    if (i.eventType === "SourceLinkRequestedV1" && managed) throw fail(); // Native precedes idempotency even on replay.
-    if (record !== null) {
+    // The managed binding takes precedence over Core idempotency replay, but it is only told to a caller whose
+    // scope and grant still hold: `decide` refuses a stale scope or grant before it names the binding.
+    const managedSwitch = i.eventType === "SourceLinkRequestedV1" && managed;
+    if (record !== null && !managedSwitch) {
       if (record.digestHex !== b.canonicalRequestDigest || record.operationId === null)
         throw fail("idempotency_key_reused");
       return {
@@ -209,6 +219,7 @@ export async function acceptApiProductOperation(
         status,
         grant,
         confirmationUsable,
+        managedSwitch: false,
         replay: await readOperation(reader, record.operationId),
         effects: emptyEffects(),
         financial: null,
@@ -273,6 +284,8 @@ export async function acceptApiProductOperation(
         const framework = parseNewProductionFrameworkPlan(
           JSON.parse(String(plan["framework_plan"])),
         );
+        if (framework.auth.provider === "omh-native")
+          assertNativeAuthLaunchAllowed(context, i.organizationId, i.projectId);
         financial = {
           amountMicros: Number(quote.credit_micros),
           requirePaid: framework.mail.enabled,
@@ -448,6 +461,7 @@ export async function acceptApiProductOperation(
       status,
       grant,
       confirmationUsable,
+      managedSwitch,
       replay: null,
       effects,
       financial,
@@ -508,6 +522,7 @@ export async function acceptApiProductOperation(
           }))
       )
         return { reject: fail("operation_authorization_changed") };
+      if (s.managedSwitch) return { reject: fail("source_switch_unsupported") };
       if (b.confirmation !== undefined && !s.confirmationUsable) return { reject: fail() };
       if (i.eventType === "ProjectHandleChangeRequestedV1" && s.status?.["taken"] === 1)
         return { reject: fail() };

@@ -52,7 +52,7 @@ RUN COREPACK_HOME=/home/ohmyho-preview/.cache/node/corepack /opt/ohmyhost-platfo
   && chown -R 10001:10001 /home/ohmyho-preview/.npm /home/ohmyho-preview/.cache
 
 WORKDIR /opt/ohmyho
-RUN npm install --prefix /opt/ohmyho --ignore-scripts --no-audit --no-fund acorn@8.18.0 es-module-lexer@1.7.0 @babel/parser@7.29.8 \
+RUN npm install --prefix /opt/ohmyho --ignore-scripts --no-audit --no-fund acorn@8.18.0 es-module-lexer@1.7.0 @babel/parser@7.29.8 jsonc-parser@3.3.1 smol-toml@1.9.0 yaml@2.8.3 \
   && npm cache clean --force
 
 # The intake reuses the production archive, frozen package-manager and security-floor checks.

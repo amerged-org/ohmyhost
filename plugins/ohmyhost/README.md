@@ -6,10 +6,7 @@ connects through managed OAuth. Current account membership, roles and any explic
 determine which actions are available. Existing authenticated connections retain their OAuth
 identity; cached tool definitions or Skills may need a refresh or new chat, not a new OAuth login.
 
-The remote server advertises WorkOS Connect authorization metadata and standard OIDC scopes
-(`openid`, `profile`, `email`, `offline_access`). The client completes OAuth through that
-metadata. Workspace setup may be required when the account has no workspace. Secret input and
-GitHub connection use their own protected handoffs. Each action still checks current rights.
+The remote server exposes loginless `preview_draft` (24-hour live preview with optional Postgres up to 5 tables / 5 MiB and a 30-day R2 claim archive, no OAuth required) alongside WorkOS Connect OAuth authorization metadata and standard OIDC scopes (`openid`, `profile`, `email`, `offline_access`). The client completes OAuth through that metadata when saving or deploying to a workspace. If you have no workspace, ohmyho.st creates **My workspace** right after your first verified sign-in. Use workspace setup if the workspace is still missing. Plain environment-secret links need no sign-in, are single use, and stay valid for 24 hours; GitHub connection and provider-secret links use their own signed-in portal handoffs. Each action still checks current rights.
 
 Use the included get-started and deploy Skills to continue the same project across chats.
 Keep the existing local CLI/device-login workflow for a local checkout, and the GitHub Skill
@@ -24,7 +21,8 @@ node scripts/prepare-agent-plugin.mjs
 node scripts/prepare-agent-plugin.mjs --check
 ```
 
-The script copies the canonical customer Skills into this contained package. It refuses
+The script copies the ten canonical customer Skills into this contained package and prepares
+the four remote Claude workflows in their own package at `plugins/ohmyhost-claude`. It refuses
 symbolic links, unexpected package files, invalid manifest paths and any credential-bearing
 MCP configuration. Rerun it after canonical Skills or generated surface references change.
 

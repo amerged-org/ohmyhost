@@ -53,7 +53,11 @@ export const STREAM_IDLE_MS = 60_000;
 export const STREAM_MAX_MS = 600_000;
 export const SWEEP_OLDER_THAN_MS = 15 * 60_000;
 export const SWEEP_LIMIT = 200;
-const SETTLE_RETRY_MS = 500;
+const SETTLE_RETRY_DELAYS_MS = [0, 0, 500, 1_500];
+const SETTLE_ATTEMPT_TIMEOUT_MS = 4_000;
+const REALTIME_FRAME_BYTES = 256 * 1024;
+const REALTIME_MESSAGES_PER_SECOND = 120;
+const frameEncoder = new TextEncoder();
 /** Only answered chat/Responses calls without a usable recorded cost use this owner-approved USD 0.01 cost. */
 const LLM_COST_FALLBACK_NANO_USD = 10_000_000n;
 const RATE_LIMIT_RETRY_AFTER = "60";
@@ -102,6 +106,7 @@ export interface AiGatewayOptions {
 
 export interface AiGateway {
   fetch(request: Request, ctx: WaitUntilContext): Promise<Response>;
+  fetchTrusted(request: Request, ctx: WaitUntilContext, scope: AiKeyScope): Promise<Response>;
   scheduled(): Promise<void>;
 }
 
@@ -148,7 +153,7 @@ interface OrqSuccess {
   readonly contentType: string | null;
   readonly traceId: string | null;
   readonly body: ReadableStream<Uint8Array> | null;
-  readonly timers: StreamTimers;
+  readonly signal: AbortSignal;
   /** Aborts the orq request, and with it the body, when the client leaves. */
   readonly abort: () => void;
 }
@@ -164,9 +169,11 @@ interface OrqUpgrade {
 
 /** The state of a WebSocket once it is open, as the Workers runtime and the browser number it. */
 const WEBSOCKET_OPEN = 1;
-/** The close codes of a realtime session: a normal closure, a session that ended by its idle limit and a failed session. */
+/** Close codes emitted by the gateway. */
 const NORMAL_CLOSE_CODE = 1000;
 const IDLE_CLOSE_CODE = 1001;
+const POLICY_CLOSE_CODE = 1008;
+const MESSAGE_TOO_BIG_CLOSE_CODE = 1009;
 const SESSION_ERROR_CODE = 1011;
 
 interface StreamTimers {
@@ -247,7 +254,7 @@ function rejectionMessageOf(text: string | null): string {
 
 /**
  * The idle and the overall timer of an answer: `touch` restarts the idle timer, the overall timer is never restarted.
- * Either one firing aborts the orq request.
+ * Either one firing ends the answer and triggers settlement.
  */
 function streamTimers(abort: () => void): StreamTimers {
   const overall = setTimeout(abort, STREAM_MAX_MS);
@@ -275,10 +282,21 @@ function streamTimers(abort: () => void): StreamTimers {
 function relay(
   upstream: ReadableStream<Uint8Array>,
   timers: StreamTimers,
+  signal: AbortSignal,
   onEnd: () => void,
 ): ReadableStream<Uint8Array> {
   const reader = upstream.getReader();
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      signal.addEventListener(
+        "abort",
+        () => {
+          controller.error(signal.reason);
+          void reader.cancel().catch(() => undefined);
+        },
+        { once: true },
+      );
+    },
     async pull(controller) {
       let next: ReadableStreamReadResult<Uint8Array>;
       try {
@@ -288,6 +306,7 @@ function relay(
         controller.error(error);
         return;
       }
+      if (signal.aborted) return;
       if (next.done) {
         onEnd();
         controller.close();
@@ -384,7 +403,7 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
         contentType: response.headers.get("content-type"),
         traceId: traceIdOf(response.headers.get("x-orq-trace-id")),
         body: response.body,
-        timers: streamTimers(() => controller.abort()),
+        signal: controller.signal,
         abort: () => controller.abort(),
       };
     } catch {
@@ -502,23 +521,29 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
   }
 
   async function trySettle(input: AiSettleInput): Promise<boolean> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      await runtime.settle(input);
-      return true;
+      return await Promise.race([
+        runtime.settle(input).then(() => true),
+        new Promise<false>((resolve) => {
+          timeout = setTimeout(() => resolve(false), SETTLE_ATTEMPT_TIMEOUT_MS);
+        }),
+      ]);
     } catch {
       return false;
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
     }
   }
 
   /**
-   * Settles at once, once more at once, then after 500 ms. A final failure is left to the sweep, and its line carries
-   * the selected recorded or fallback cost and the trace for operator reconciliation.
+   * Retry the same reservation within a bounded window. A final failure logs the selected cost and trace for reconciliation.
    */
   async function settleWithRetry(input: AiSettleInput): Promise<void> {
-    if (await trySettle(input)) return;
-    if (await trySettle(input)) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, SETTLE_RETRY_MS));
-    if (await trySettle(input)) return;
+    for (const delay of SETTLE_RETRY_DELAYS_MS) {
+      if (delay !== 0) await wait(delay);
+      if (await trySettle(input)) return;
+    }
     warnLine("ai_gateway_outcome", {
       outcome: "settle_failed",
       projectId: input.scope.projectId,
@@ -544,30 +569,32 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
     finish: () => void,
   ): Response {
     let settled = false;
+    const abortAnswer = (): void => {
+      reply.abort();
+      settle();
+    };
+    const timers = streamTimers(abortAnswer);
     const settle = (): void => {
       if (settled) return;
       settled = true;
-      reply.timers.stop();
+      timers.stop();
+      signal.removeEventListener("abort", abortAnswer);
       void settleCall(scope, reservationId, model, path, reply.traceId).finally(finish);
     };
     if (signal.aborted) {
-      reply.abort();
-      settle();
+      abortAnswer();
       return new Response(null, { status: CLIENT_CLOSED_STATUS });
     }
-    signal.addEventListener(
-      "abort",
-      () => {
-        reply.abort();
-        settle();
-      },
-      { once: true },
-    );
+    signal.addEventListener("abort", abortAnswer, { once: true });
     if (reply.body === null) {
       settle();
       return aiPassThrough(reply.status, null, reply.contentType);
     }
-    return aiPassThrough(reply.status, relay(reply.body, reply.timers, settle), reply.contentType);
+    return aiPassThrough(
+      reply.status,
+      relay(reply.body, timers, reply.signal, settle),
+      reply.contentType,
+    );
   }
 
   /** Refuses a model the scope's jurisdiction does not offer, before the Core is asked. */
@@ -602,13 +629,20 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
     }
   }
 
+  async function resolveScope(request: Request, trustedScope?: AiKeyScope): Promise<AiKeyScope> {
+    if (trustedScope === undefined) return authorize(request);
+    await enforceLimit(limiter, trustedScope.projectId, "project_rate_limit");
+    return trustedScope;
+  }
+
   async function complete(
     request: Request,
     ctx: WaitUntilContext,
     path: string,
     kind: RouteKind,
+    trustedScope?: AiKeyScope,
   ): Promise<Response> {
-    const scope = await authorize(request);
+    const scope = await resolveScope(request, trustedScope);
     const call = await readCall(request, kind, OUTPUT_TOKEN_PATHS.has(path));
     try {
       await checkJurisdiction(scope, call.model);
@@ -734,15 +768,39 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
       clearTimeout(idle);
       idle = setTimeout(idleEnd, AI_REALTIME_IDLE_MS);
     };
+    let frameBudget = REALTIME_MESSAGES_PER_SECOND;
+    let replenishedAt = Date.now();
     for (const [from, to] of [
       [local, upstream],
       [upstream, local],
     ] as const) {
       from.addEventListener("message", (event) => {
         if (ended) return;
+        const now = Date.now();
+        frameBudget = Math.min(
+          REALTIME_MESSAGES_PER_SECOND,
+          frameBudget + Math.max(0, now - replenishedAt) * (REALTIME_MESSAGES_PER_SECOND / 1_000),
+        );
+        replenishedAt = now;
+        if (frameBudget < 1) {
+          end(POLICY_CLOSE_CODE, "message rate limit");
+          return;
+        }
+        frameBudget--;
+        const data = event.data;
+        const size =
+          typeof data === "string"
+            ? data.length > REALTIME_FRAME_BYTES
+              ? data.length
+              : frameEncoder.encode(data).byteLength
+            : data.byteLength;
+        if (size > REALTIME_FRAME_BYTES) {
+          end(MESSAGE_TOO_BIG_CLOSE_CODE, "frame too large");
+          return;
+        }
         touch();
         try {
-          to.send(event.data);
+          to.send(data);
         } catch {
           end(SESSION_ERROR_CODE, "session error");
         }
@@ -758,8 +816,12 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
    * is a server-side route, since a browser WebSocket cannot send the Bearer key. Hosted acceptance is still pending:
    * the latest orq probe closed with 1011 before messages, even after the voice models were enabled.
    */
-  async function realtime(request: Request, ctx: WaitUntilContext): Promise<Response> {
-    const scope = await authorize(request);
+  async function realtime(
+    request: Request,
+    ctx: WaitUntilContext,
+    trustedScope?: AiKeyScope,
+  ): Promise<Response> {
+    const scope = await resolveScope(request, trustedScope);
     const model = realtimeModelOf(request);
     await checkJurisdiction(scope, model);
 
@@ -792,8 +854,8 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
   }
 
   /** Enabled models stay leased through EU metadata lookup and final response serialization. */
-  async function listModels(request: Request): Promise<Response> {
-    const scope = await authorize(request);
+  async function listModels(request: Request, trustedScope?: AiKeyScope): Promise<Response> {
+    const scope = await resolveScope(request, trustedScope);
     let loaded = false;
     try {
       return await withOrqJson(
@@ -809,7 +871,9 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
             const id = isRecord(entry) ? entry["id"] : undefined;
             return typeof id === "string" && id.length > 0 && (euIds === null || euIds.has(id));
           });
-          return aiResponse(200, JSON.stringify({ object: "list", data }));
+          return aiResponse(200, JSON.stringify({ object: "list", data }), {
+            "x-ohmyhost-ai-jurisdiction": scope.jurisdiction,
+          });
         },
       );
     } catch (error) {
@@ -818,14 +882,20 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
     }
   }
 
-  async function dispatch(request: Request, ctx: WaitUntilContext): Promise<Response> {
+  async function dispatch(
+    request: Request,
+    ctx: WaitUntilContext,
+    trustedScope?: AiKeyScope,
+  ): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === REALTIME_PATH) return realtime(request, ctx);
+    if (request.method === "GET" && url.pathname === REALTIME_PATH)
+      return realtime(request, ctx, trustedScope);
     if (url.search !== "") throw new AiFailure("not_found", "The route does not exist.");
-    if (request.method === "GET" && url.pathname === MODELS_PATH) return listModels(request);
+    if (request.method === "GET" && url.pathname === MODELS_PATH)
+      return listModels(request, trustedScope);
     const kind = request.method === "POST" ? POST_ROUTES.get(url.pathname) : undefined;
     if (kind === undefined) throw new AiFailure("not_found", "The route does not exist.");
-    return complete(request, ctx, url.pathname, kind);
+    return complete(request, ctx, url.pathname, kind, trustedScope);
   }
 
   async function sweep(): Promise<void> {
@@ -841,16 +911,36 @@ export function createAiGateway(options: AiGatewayOptions): AiGateway {
     }
   }
 
-  return {
-    async fetch(request, ctx) {
-      try {
-        return await dispatch(request, ctx);
-      } catch (error) {
-        if (error instanceof AiFailure) return aiError(error.code, error.message, error.headers);
+  async function runDispatch(
+    request: Request,
+    ctx: WaitUntilContext,
+    trustedScope?: AiKeyScope,
+  ): Promise<Response> {
+    const incomingId = request.headers.get("x-request-id");
+    const requestId =
+      incomingId !== null && /^[A-Za-z0-9._:-]{1,128}$/u.test(incomingId)
+        ? incomingId
+        : crypto.randomUUID();
+    let response: Response;
+    try {
+      response = await dispatch(request, ctx, trustedScope);
+    } catch (error) {
+      if (error instanceof AiFailure) {
+        response = aiError(error.code, error.message, error.headers);
+      } else {
         warnLine("ai_gateway_outcome", { outcome: "unexpected_error" });
-        return aiError("ai_unavailable", AI_UNAVAILABLE);
+        response = aiError("ai_unavailable", AI_UNAVAILABLE);
       }
-    },
+    }
+    if (response.status !== 101) {
+      response.headers.set("x-request-id", requestId);
+    }
+    return response;
+  }
+
+  return {
+    fetch: (request, ctx) => runDispatch(request, ctx),
+    fetchTrusted: (request, ctx, scope) => runDispatch(request, ctx, scope),
     scheduled: sweep,
   };
 }

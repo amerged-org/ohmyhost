@@ -1,0 +1,5 @@
+**
+!apps
+!apps/job-publisher
+!apps/job-publisher/publisher
+!apps/job-publisher/publisher/publish.py

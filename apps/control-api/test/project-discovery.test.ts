@@ -17,6 +17,115 @@ const NEXT = parseUlid("00000000000000000000000004");
 const NOW = "2026-08-24T12:00:00.000Z";
 
 describe("customer project discovery", () => {
+  it("guides a caller with no projects to create and preview their first app", async () => {
+    const app = createControlApi(
+      dependencies({
+        currentIdentity: {
+          read: async () => ({
+            email: "user@example.test",
+            organizations: [
+              { id: ORG_A, name: "Workspace A" },
+              { id: ORG_B, name: "Workspace B" },
+            ],
+          }),
+        },
+      }),
+    );
+    for (const path of ["/v1/me", "/v1/projects"]) {
+      const response = await app.request(`https://api.test${path}`, {
+        headers: { Authorization: "Bearer test" },
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        next_step: expect.stringMatching(/project_create.*preview_open.*asks to publish/u),
+        say_to_user: expect.stringContaining("no app yet"),
+      });
+    }
+  });
+
+  it("selects a sole workspace, or reports the choices when there is no unique workspace", async () => {
+    for (const organizationIds of [[], [ORG_A, ORG_B]]) {
+      const organizations = organizationIds.map((id, index) => ({
+        id,
+        name: `Workspace ${index + 1}`,
+      }));
+      const app = createControlApi({
+        ...dependencies({
+          currentIdentity: { read: async () => ({ email: "user@example.test", organizations }) },
+        }),
+        authentication: {
+          authenticate: async () => ({
+            actorId: "user:user_1",
+            credentialId: "workos_session:session_1",
+            authorizationPrincipal: { kind: "user", subjectId: "user:user_1" },
+            organizationIds,
+          }),
+        },
+      });
+      const response = await app.request("https://api.test/v1/projects", {
+        method: "POST",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "First app" }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        code: "invalid_request",
+        invalid_fields: ["organization_id"],
+        workspace_choices: organizations,
+      });
+    }
+
+    const createProject = vi.fn<ControlApiDependencies["persistence"]["createProject"]>(
+      async () => ({
+        status: 202,
+        location: `/v1/operations/${NEXT}`,
+        body: {
+          id: NEXT,
+          project_id: PROJECT,
+          state: "queued",
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      }),
+    );
+    const singleWorkspace = createControlApi(
+      dependencies({
+        authentication: {
+          authenticate: async () => ({
+            actorId: "user:user_1",
+            credentialId: "workos_session:session_1",
+            authorizationPrincipal: { kind: "user", subjectId: "user:user_1" },
+            organizationIds: [ORG_A],
+          }),
+        },
+        persistence: { ...basePersistence(), createProject },
+        managedProjectCreation: true,
+      }),
+    );
+    for (let index = 0; index < 2; index += 1) {
+      const response = await singleWorkspace.request("https://api.test/v1/projects", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test",
+          "Content-Type": "application/json",
+          "X-Request-Id": "req_same",
+        },
+        body: JSON.stringify({
+          name: "Starter",
+          source: { provider: "managed", template: "vite-react" },
+        }),
+      });
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({
+        next_step: expect.stringMatching(/preview_open.*source_changes/u),
+        say_to_user: expect.stringContaining("preview"),
+      });
+    }
+    const [first, second] = createProject.mock.calls.map(([request]) => request);
+    expect(first).toMatchObject({ organizationId: ORG_A, idempotencyKey: expect.any(String) });
+    expect(second?.idempotencyKey).not.toBe(first?.idempotencyKey);
+  });
+
   it("lists only organizations authorized for project reads with an opaque ULID cursor", async () => {
     const listProjects = vi.fn(async () => ({
       projects: [

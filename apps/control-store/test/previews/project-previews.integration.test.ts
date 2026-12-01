@@ -234,6 +234,62 @@ it("creates exactly one recoverable identity per authorized environment and deni
   expect(await p.store.previews.get(p.scope)).not.toBeNull();
 });
 
+it("checks scoped Native rollout eligibility before Paid for a Free project preview", async () => {
+  const p = await setup();
+  await p.db
+    .prepare("UPDATE credit_account SET paid_until=NULL,paid_source=NULL WHERE organization_id=?")
+    .bind(p.organizationId)
+    .run();
+  const { preview } = await p.store.previews.ensure({
+    ...p.scope,
+    environmentId: p.prodEnvironmentId,
+    previewId: newUlid(),
+    capability: token(27),
+  });
+  if (!preview.targetSource) throw new Error("expected a managed source");
+  const request = {
+    fence: {
+      previewId: preview.previewId,
+      runtimeGeneration: preview.runtimeGeneration,
+      tokenGeneration: preview.tokenGeneration,
+    },
+    source: preview.targetSource,
+    buildPlanSha256: "f".repeat(64),
+    authProvider: "omh-native",
+    now: NOW,
+  };
+  const disabled = createControlStore({
+    ...control.bindings,
+    CONTROL_NATIVE_AUTH_LAUNCH_POLICY: '{"mode":"disabled"}',
+  });
+  await expect(disabled.previews.queueNativePreparation(request)).rejects.toThrow(
+    "native_auth_launch_unavailable",
+  );
+  await expect(p.store.previews.queueNativePreparation(request)).rejects.toThrow(
+    "paid_plan_required",
+  );
+  await expect(
+    disabled.previews.queueNativePreparation({
+      ...request,
+      source: { ...request.source, sequence: request.source.sequence + 1 },
+    }),
+  ).rejects.toThrow("preview_native_prepare_unavailable");
+  await expect(
+    disabled.previews.queueNativePreparation({
+      ...request,
+      fence: { ...request.fence, tokenGeneration: preview.tokenGeneration + 1 },
+    }),
+  ).rejects.toThrow("preview_native_prepare_unavailable");
+  expect(
+    await p.db
+      .prepare(
+        "SELECT count(*) AS count FROM project_preview_native_preparations WHERE project_id=?",
+      )
+      .bind(p.projectId)
+      .first(),
+  ).toEqual({ count: 0 });
+}, 30_000);
+
 it("orders accepted source changes, fences revoked grants, and preserves atomic billing and rotation", async () => {
   const p = await setup(),
     created = await p.store.previews.ensure({
@@ -291,15 +347,68 @@ it("orders accepted source changes, fences revoked grants, and preserves atomic 
   });
   expect(found?.targetSource?.commitSha).toBe("b".repeat(40));
   if (!found) throw new Error("preview missing");
-  const applied = await p.store.previews.recordAppliedSource({
+  // A runtime older than the database state sends none: the source is applied and its database stays unknown, and the
+  // runtime that applies the same source again records it.
+  const filesSha256 = "c".repeat(64);
+  const unknown = await p.store.previews.recordAppliedSource({
     previewId: id,
     runtimeGeneration: found.runtimeGeneration,
     tokenGeneration: found.tokenGeneration,
     expectedRowVersion: found.rowVersion,
     source: found.targetSource,
     now: NOW,
+  } as never);
+  expect(unknown.appliedSource?.sequence).toBe(2);
+  expect(unknown.appliedDatabase).toBeNull();
+  const applied = await p.store.previews.recordAppliedSource({
+    previewId: id,
+    runtimeGeneration: found.runtimeGeneration,
+    tokenGeneration: found.tokenGeneration,
+    expectedRowVersion: unknown.rowVersion,
+    source: found.targetSource,
+    database: {
+      enabled: true,
+      migrations: ["20261123093000_create_inquiries.sql"],
+      filesSha256,
+    },
+    now: NOW,
   });
   expect(applied.appliedSource?.sequence).toBe(2);
+  // The applied source's database declaration is kept; the fixture's registered database holds none of its files.
+  expect(applied.appliedDatabase).toEqual({
+    enabled: true,
+    migrations: ["20261123093000_create_inquiries.sql"],
+    filesSha256,
+  });
+  const state = {
+    organizationId: p.organizationId,
+    projectId: p.projectId,
+    environment: "prod" as const,
+  };
+  expect(await p.store.previews.readDatabaseState({ ...state, filesSha256 })).toEqual({
+    dataMode: expect.stringMatching(/^(shared|isolated)$/u),
+    registered: true,
+    appliedPaths: [],
+    filesApplied: false,
+    // The fixture workspace is Paid and the project has Dev, whatever environment the preview shows.
+    developmentAvailable: true,
+  });
+  // The column holds the widest declaration the runtime may send: 128 paths of 512 characters and their digest.
+  const widest = JSON.stringify({
+    enabled: true,
+    migrations: Array.from(
+      { length: 128 },
+      (_, i) => `${String(i).padStart(3, "0")}${"a".repeat(509)}`,
+    ),
+    filesSha256,
+  });
+  const column = (value: string) =>
+    control.core
+      .prepare("UPDATE project_previews SET applied_database=?1 WHERE preview_id=?2")
+      .bind(value, id)
+      .run();
+  await column(widest);
+  await column(JSON.stringify(applied.appliedDatabase));
   expect(
     await p.store.previews.readSource({
       previewId: id,
@@ -484,11 +593,39 @@ it("orders accepted source changes, fences revoked grants, and preserves atomic 
   const lostReply = () =>
     createControlStore({ ...control.bindings, CONTROL_CORE: losingWriteResponses(p.db, 1) })
       .previews;
+  // The actor records why a start failed; the next start clears it.
+  const failed = await p.store.previews.recordFailure({
+    previewId: id,
+    runtimeGeneration: applied.runtimeGeneration,
+    tokenGeneration: applied.tokenGeneration,
+    code: "source_migration_filename_noncanonical",
+    detail: { paths: ["postgres/migrations/0001_inquiries.sql"] },
+    sourceSequence: 1,
+    now: NOW,
+  });
+  expect(failed.failure).toEqual({
+    code: "source_migration_filename_noncanonical",
+    detail: { paths: ["postgres/migrations/0001_inquiries.sql"] },
+    sourceSequence: 1,
+    failedAt: STORED_NOW,
+  });
+  expect((await p.store.previews.get(p.scope))?.preview.failure).toEqual(failed.failure);
+  // A repeated refusal is a new observation: it moves failedAt, so the cool-down and the early return follow.
+  const repeated = await p.store.previews.recordFailure({
+    previewId: id,
+    runtimeGeneration: applied.runtimeGeneration,
+    tokenGeneration: applied.tokenGeneration,
+    code: "source_migration_filename_noncanonical",
+    detail: { paths: ["postgres/migrations/0001_inquiries.sql"] },
+    sourceSequence: 1,
+    now: "2026-10-28T10:00:30.000Z",
+  });
+  expect(repeated.failure?.failedAt).toBe("2026-10-28T10:00:30.000000Z");
   const hold = await lostReply().reserveUsage({
     previewId: id,
     runtimeGeneration: applied.runtimeGeneration,
     tokenGeneration: applied.tokenGeneration,
-    expectedRowVersion: applied.rowVersion,
+    expectedRowVersion: repeated.rowVersion,
     intervalId: "first",
     applicationId: "a".repeat(32),
     seconds: 60,
@@ -497,6 +634,7 @@ it("orders accepted source changes, fences revoked grants, and preserves atomic 
     now: NOW,
   });
   expect(hold.preview.state).toBe("starting");
+  expect(hold.preview.failure).toBeNull();
   expect(await mailMetadata()).toEqual({ keys: 1, reputation: 1 });
   expect(
     await p.db
@@ -998,6 +1136,7 @@ it("keeps revoked scopes fenced through durable cleanup and resumes the same pai
     tokenGeneration: initial.tokenGeneration,
     expectedRowVersion: initial.rowVersion,
     source: initial.targetSource,
+    database: { enabled: false, migrations: [] },
     now: NOW,
   });
   await p.store.previews.recordBackup({
@@ -1008,6 +1147,7 @@ it("keeps revoked scopes fenced through durable cleanup and resumes the same pai
     backup: {
       handle: "backup-one",
       source: applied.targetSource,
+      // A checkpoint lives exactly as long as its preview: an older runtime sends 30 days, Core keeps the deadline.
       expiresAt: "2026-11-27T10:00:00.000Z",
     },
     now: NOW,
@@ -1020,16 +1160,17 @@ it("keeps revoked scopes fenced through durable cleanup and resumes the same pai
       sourceConnectionId: p.sourceConnectionId,
       sourceGeneration: 1,
       commitSha: "b".repeat(40),
-      now: "2026-10-29T10:00:00.000Z",
+      now: "2026-10-28T20:00:00.000Z",
     }),
   );
   const afterSave = await p.store.previews.resolveTokenHash({
     tokenHash: token(7).lookupSha256,
-    now: "2026-10-29T10:00:00.000Z",
+    now: "2026-10-28T20:00:00.000Z",
   });
   expect(afterSave?.state).toBe("cold");
+  // Saving never extends it.
   expect(Date.parse(afterSave?.backup?.expiresAt ?? "")).toBe(
-    Date.parse("2026-11-28T10:00:00.000Z"),
+    Date.parse("2026-10-29T10:00:00.000Z"),
   );
   if (!afterSave) throw new Error("preview missing");
   await p.store.previews.claimExpiredBackup({
@@ -1037,17 +1178,17 @@ it("keeps revoked scopes fenced through durable cleanup and resumes the same pai
     runtimeGeneration: afterSave.runtimeGeneration,
     tokenGeneration: afterSave.tokenGeneration,
     expectedRowVersion: afterSave.rowVersion,
-    now: "2026-11-29T10:00:00.000Z",
+    now: "2026-10-29T10:00:00.000Z",
   });
   const pendingBackup = (
-    await p.store.previews.listCleanupCandidates({ limit: 100, now: "2026-11-29T10:00:00.000Z" })
+    await p.store.previews.listCleanupCandidates({ limit: 100, now: "2026-10-29T10:00:00.000Z" })
   ).find((c) => c.previewId === id);
   expect(pendingBackup?.reason).toBe("backup_cleanup");
   const cleanupFence = {
     previewId: id,
     runtimeGeneration: afterSave.runtimeGeneration,
     tokenGeneration: afterSave.tokenGeneration,
-    now: "2026-11-29T10:00:00.000Z",
+    now: "2026-10-29T10:00:00.000Z",
   };
   const queued = await p.store.previews.listBackupCleanup(cleanupFence);
   expect(queued).toHaveLength(1);
@@ -1077,6 +1218,12 @@ it("keeps revoked scopes fenced through durable cleanup and resumes the same pai
   });
   const suspended = await p.store.previews.getCleanupState({ previewId: id });
   expect(suspended?.retirement).toBe("suspended");
+  // A suspended preview past its deadline is retired too, not kept until Paid returns.
+  expect(
+    (
+      await p.store.previews.listCleanupCandidates({ limit: 100, now: "2026-10-29T10:00:00.000Z" })
+    ).find((c) => c.previewId === id)?.reason,
+  ).toBe("lifetime");
   expect(
     await p.store.previews.resolveTokenHash({ tokenHash: token(7).lookupSha256, now: NOW }),
   ).toBeNull();
@@ -1131,6 +1278,96 @@ it("keeps revoked scopes fenced through durable cleanup and resumes the same pai
     token_lookup_sha256: null,
     token_ciphertext: null,
   });
+});
+
+it("gives a preview an immutable 24-hour deadline that refuses its link and retires it for good, so the next open starts afresh", async () => {
+  const p = await setup();
+  const deadline = "2026-10-29T10:00:00.000Z";
+  const lookup = (hash: string, now: string) =>
+    p.store.previews.resolveTokenHash({ tokenHash: hash, now });
+  const created = await p.store.previews.ensure({
+    ...p.scope,
+    environmentId: p.prodEnvironmentId,
+    previewId: newUlid(),
+    capability: token(40),
+  });
+  const id = created.preview.previewId;
+  expect(created.preview.expiresAt).toBe("2026-10-29T10:00:00.000000Z");
+  await expect(
+    p.db
+      .prepare(
+        "UPDATE project_previews SET expires_at='2099-01-01T00:00:00.000000Z' WHERE preview_id=?1",
+      )
+      .bind(id)
+      .run(),
+  ).rejects.toThrow(/immutable/u);
+  expect(await lookup(token(40).lookupSha256, "2026-10-29T09:59:59.000Z")).not.toBeNull();
+  expect(await lookup(token(40).lookupSha256, deadline)).toBeNull();
+  const due = (await p.store.previews.listCleanupCandidates({ limit: 100, now: deadline })).find(
+    (candidate) => candidate.previewId === id,
+  );
+  expect(due?.reason).toBe("lifetime");
+  if (!due) throw new Error("lifetime cleanup missing");
+  const claim = await p.store.previews.claimScopeCleanup({
+    previewId: id,
+    expectedRowVersion: due.rowVersion,
+    now: deadline,
+  });
+  await p.store.previews.finishScopeCleanup({
+    previewId: id,
+    runtimeGeneration: claim.runtimeGeneration,
+    tokenGeneration: claim.tokenGeneration,
+    deletedBackupHandle: null,
+    now: deadline,
+  });
+  expect(
+    await p.db
+      .prepare("SELECT retirement,token_lookup_sha256 FROM project_previews WHERE preview_id=?1")
+      .bind(id)
+      .first(),
+  ).toEqual({ retirement: "retired", token_lookup_sha256: null });
+  const fresh = await p.store.previews.ensure({
+    ...p.scope,
+    now: deadline,
+    environmentId: p.prodEnvironmentId,
+    previewId: newUlid(),
+    capability: token(41),
+  });
+  expect(fresh.preview.previewId).not.toBe(id);
+  expect(fresh.preview.expiresAt).toBe("2026-10-30T10:00:00.000000Z");
+
+  // A stop that confirms after the deadline also ends the preview instead of reviving its link.
+  const late = "2026-10-30T10:00:00.000Z";
+  const destroyed = await p.store.previews.destroy({
+    ...p.scope,
+    now: late,
+    previewId: fresh.preview.previewId,
+    expectedRowVersion: fresh.preview.rowVersion,
+    requestId: "stop-after-deadline",
+  });
+  await p.store.previews.confirmDestroy({
+    previewId: destroyed.previewId,
+    runtimeGeneration: destroyed.runtimeGeneration,
+    tokenGeneration: destroyed.tokenGeneration,
+    now: late,
+  });
+  expect(await p.store.previews.get({ ...p.scope, now: late })).toBeNull();
+
+  // An insert from a Core Worker that predates the column gets its deadline from the database.
+  const legacy = newUlid();
+  await p.db
+    .prepare(
+      `INSERT INTO project_previews(preview_id,organization_id,project_id,environment_id,environment_name,data_environment_id,assignment_version,billing_epoch_id,ownership_version,lifecycle_version,token_lookup_sha256,token_ciphertext,token_nonce,token_key_version,token_generation,runtime_generation,auth_generation,row_version,state,retirement,last_activity_at,created_at,updated_at)
+ SELECT ?2,organization_id,project_id,environment_id,environment_name,data_environment_id,assignment_version,billing_epoch_id,ownership_version,lifecycle_version,randomblob(32),replace(hex(zeroblob(16)),'0','A'),replace(hex(zeroblob(8)),'0','A'),1,1,1,1,1,'cold','none',?3,?3,?3 FROM project_previews WHERE preview_id=?1`,
+    )
+    .bind(fresh.preview.previewId, legacy, "2026-11-01T08:00:00.123456Z")
+    .run();
+  expect(
+    await p.db
+      .prepare("SELECT expires_at FROM project_previews WHERE preview_id=?1")
+      .bind(legacy)
+      .first(),
+  ).toEqual({ expires_at: "2026-11-02T08:00:00.123456Z" });
 });
 
 // The other cases exercise managed saves; a null GitHub head and a stale verified delivery need separate coverage.

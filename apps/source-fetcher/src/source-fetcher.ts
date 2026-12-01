@@ -23,12 +23,17 @@ import {
 } from "@ohmyhost/provider-github";
 
 import {
+  ARCHIVE_INFLATE_CHUNK_BYTES,
+  ArchiveIntegrityError,
+  ArchiveRefusalError,
   FrameworkConversionRequiredError,
   inspectFrameworkArchive,
   MigrationFilenameNoncanonicalError,
   RepositoryConfigurationMissingError,
   ViteArchiveInspectionError,
 } from "./vite-archive-inspector.js";
+import { MigrationBundleInvalidError } from "./migration-bundle.js";
+import { withSourceArchiveMemoryBudget } from "./managed-git-rpc.js";
 import type { ArchiveObjectReceipt, BuildArchiveSink } from "./build-archive-sink.js";
 
 export { inspectFrameworkArchive, safeFailure as normalizeSourceFetcherFailure };
@@ -41,12 +46,16 @@ const DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
 const POSITIVE_DECIMAL_PATTERN = /^[1-9]\d{0,15}$/u;
 
 type SourceFetcherErrorCode =
+  | "github_source_access_denied"
+  | "source_archive_too_large"
+  | "source_archive_unsupported"
   | "source_commit_not_found"
   | "source_repository_configuration_missing"
   | "source_fetch_configuration_unavailable"
   | "source_fetch_contract_invalid"
   | "source_framework_conversion_required"
   | "source_migration_filename_noncanonical"
+  | "source_migration_invalid"
   | "source_runtime_workers_incompatible"
   | "source_fetch_input_invalid"
   | "source_fetch_transport_failed"
@@ -166,12 +175,30 @@ export class SourceFetcherFrameworkConversionRequiredError extends SafeSourceFet
 }
 
 export class SourceFetcherMigrationFilenameNoncanonicalError extends SafeSourceFetcherError {
-  public constructor() {
+  /** The refused files, so a preview can name the exact rename. */
+  public readonly paths: readonly string[];
+
+  public constructor(paths: readonly string[] = []) {
     super(
       "SourceFetcherMigrationFilenameNoncanonicalError",
       "source_migration_filename_noncanonical",
       "Source PostgreSQL migration filenames are noncanonical",
     );
+    this.paths = Object.freeze([...paths]);
+  }
+}
+
+export class SourceFetcherMigrationInvalidError extends SafeSourceFetcherError {
+  /** The refused file, or null when the files as a whole (their number) are refused. */
+  public readonly path: string | null;
+
+  public constructor(path: string | null = null) {
+    super(
+      "SourceFetcherMigrationInvalidError",
+      "source_migration_invalid",
+      "A source PostgreSQL migration file is not valid",
+    );
+    this.path = path;
   }
 }
 
@@ -528,33 +555,35 @@ function exactGrantResolver(
   });
 }
 
-function inspectionSink(maximumBytes: number): Readonly<{
-  sink: SourceArchiveSink;
-  archive: () => Uint8Array;
-}> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const sink = Object.freeze({
+async function readGitHubArchive<T>(
+  provider: SourceArchiveProvider,
+  identity: SourceArchiveIdentity,
+  maxBytes: number,
+  deadline: Date,
+  read: (archive: ReadableStream<Uint8Array<ArrayBuffer>>) => Promise<T>,
+): Promise<[SourceArchiveReceipt, T]> {
+  const stream = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+  const output = stream.writable.getWriter();
+  const sink: SourceArchiveSink = {
     async observe() {
       return null;
     },
-    async begin(identity: SourceArchiveIdentity) {
+    async begin() {
       let byteLength = 0;
-      return Object.freeze({
-        async write(chunk: Uint8Array) {
-          if (!(chunk instanceof Uint8Array) || chunk.byteLength === 0) {
+      return {
+        async write(chunk) {
+          if (!(chunk instanceof Uint8Array) || chunk.byteLength === 0)
             throw new SourceFetcherContractError();
-          }
           byteLength += chunk.byteLength;
-          if (!Number.isSafeInteger(byteLength) || byteLength > maximumBytes) {
+          if (!Number.isSafeInteger(byteLength) || byteLength > maxBytes)
             throw new SourceFetcherContractError();
+          for (let offset = 0; offset < chunk.byteLength; offset += ARCHIVE_INFLATE_CHUNK_BYTES) {
+            await output.write(
+              new Uint8Array(chunk.subarray(offset, offset + ARCHIVE_INFLATE_CHUNK_BYTES)),
+            );
           }
-          const owned = new Uint8Array(chunk.byteLength);
-          owned.set(chunk);
-          chunks.push(owned);
-          total += owned.byteLength;
         },
-        async commit(metadata: { archiveFormat: "tar.gz"; byteLength: number; sha256: string }) {
+        async commit(metadata) {
           if (
             metadata.archiveFormat !== "tar.gz" ||
             metadata.byteLength !== byteLength ||
@@ -563,24 +592,23 @@ function inspectionSink(maximumBytes: number): Readonly<{
           ) {
             throw new SourceFetcherContractError();
           }
+          await output.close();
           return Object.freeze({ identity, archiveId: "inspection", ...metadata });
         },
+        // The owner of both sides below closes the pipe and joins the reader on failure.
         async abort() {},
-      });
+      };
     },
-  });
-  return Object.freeze({
-    sink,
-    archive() {
-      const archive = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        archive.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return archive;
-    },
-  });
+  };
+  const acquisition = provider.acquireExact({ identity, maxBytes, deadline }, sink);
+  const inspection = read(stream.readable);
+  try {
+    return await Promise.all([acquisition, inspection]);
+  } catch (error) {
+    await output.abort(error).catch(() => undefined);
+    await Promise.allSettled([acquisition, inspection]);
+    throw error;
+  }
 }
 
 function sameReceipt(
@@ -651,6 +679,19 @@ function immutableReceipt(
   });
 }
 
+/**
+ * A refusal the inspector decided about the saved source, typed for the caller. Any other
+ * failure of a preview read keeps its own error so that its cause stays visible.
+ */
+export function inspectorRefusal(error: unknown): SafeSourceFetcherError | null {
+  return error instanceof FrameworkConversionRequiredError ||
+    error instanceof MigrationFilenameNoncanonicalError ||
+    error instanceof MigrationBundleInvalidError ||
+    error instanceof RepositoryConfigurationMissingError
+    ? safeFailure(error)
+    : null;
+}
+
 function safeFailure(error: unknown): SafeSourceFetcherError {
   if (error instanceof SafeSourceFetcherError) return error;
   if (isRecord(error)) {
@@ -676,12 +717,23 @@ function safeFailure(error: unknown): SafeSourceFetcherError {
     return new SourceFetcherUncertainError();
   }
   if (error instanceof GithubProviderInputError) {
-    // The provider reports GitHub's 422 for a SHA the linked repository lacks with this code.
+    // The provider confirmed that GitHub could not find the exact SHA.
     const code: string = error.code;
     return code === "requested_commit_not_found"
       ? new SourceFetcherCommitNotFoundError()
       : new SourceFetcherInputError();
   }
+  const refusal =
+    error instanceof ArchiveRefusalError
+      ? error.code
+      : error instanceof GithubProviderContractError && error.code === "archive_stream_too_large"
+        ? "source_archive_too_large"
+        : error instanceof GithubProviderAuthenticationError &&
+            error.code === "github_source_access_denied"
+          ? "github_source_access_denied"
+          : null;
+  if (refusal !== null)
+    return new SafeSourceFetcherError("SourceFetcherRefusalError", refusal, "Source was refused");
   if (error instanceof GithubProviderContractError) return new SourceFetcherContractError();
   if (error instanceof NextWorkersIncompatibleError) {
     return new SourceFetcherWorkersIncompatibleError(error.findings);
@@ -690,13 +742,16 @@ function safeFailure(error: unknown): SafeSourceFetcherError {
     return new SourceFetcherFrameworkConversionRequiredError(error);
   }
   if (error instanceof MigrationFilenameNoncanonicalError) {
-    return new SourceFetcherMigrationFilenameNoncanonicalError();
+    return new SourceFetcherMigrationFilenameNoncanonicalError(error.paths);
   }
+  if (error instanceof MigrationBundleInvalidError)
+    return new SourceFetcherMigrationInvalidError(error.path);
   if (error instanceof RepositoryConfigurationMissingError)
     return new SourceFetcherRepositoryConfigurationMissingError();
   if (error instanceof ViteArchiveInspectionError) return new SourceFetcherContractError();
   if (error instanceof GithubProviderUncertainError) return new SourceFetcherUncertainError();
   if (
+    error instanceof ArchiveIntegrityError ||
     error instanceof GithubProviderTransportError ||
     error instanceof GithubProviderAuthenticationError ||
     error instanceof GithubProviderRateLimitError
@@ -743,7 +798,7 @@ export function createSourceFetcher(dependencies: SourceFetcherDependencies) {
         throw safeFailure(error);
       }
     },
-    async inspectExact(value: unknown) {
+    async inspectExact(value: unknown, deadlineMs?: number) {
       const now = dependencies.now();
       validateNow(now);
       const request = parseRequest(
@@ -753,7 +808,12 @@ export function createSourceFetcher(dependencies: SourceFetcherDependencies) {
         true,
       ) as SourceInspectionRequest;
       const identity = exactIdentity(request);
-      const deadline = new Date(now.getTime() + dependencies.config.operationTimeoutMs);
+      const end = Math.min(
+        now.getTime() + dependencies.config.operationTimeoutMs,
+        deadlineMs ?? Infinity,
+      );
+      if (end <= now.getTime()) throw new SourceFetcherTransportError();
+      const deadline = new Date(end);
       const grant = Object.freeze({
         installationId: request.grant.installationId,
         repositoryId: request.grant.repositoryId,
@@ -762,22 +822,47 @@ export function createSourceFetcher(dependencies: SourceFetcherDependencies) {
       });
       const resolver = exactGrantResolver(identity, deadline, grant);
       try {
-        const provider = dependencies.providerFactory({ grant, resolver, deadline });
-        const inspection = inspectionSink(dependencies.config.maximumArchiveBytes);
-        const receipt = await provider.acquireExact(
-          { identity, maxBytes: dependencies.config.maximumArchiveBytes, deadline },
-          inspection.sink,
-        );
-        if (!sameReceipt(receipt, identity, dependencies.config.maximumArchiveBytes)) {
-          throw new SourceFetcherContractError();
-        }
-        const framework = await inspectFrameworkArchive(inspection.archive());
-        return Object.freeze({
-          resolvedCommitSha: request.commitSha,
-          sourceSha256: receipt.sha256,
-          byteLength: receipt.byteLength,
-          ...framework,
-        });
+        return await withSourceArchiveMemoryBudget(async () => {
+          const provider = dependencies.providerFactory({ grant, resolver, deadline });
+          const limit = dependencies.config.maximumArchiveBytes;
+          let migrationReceipt: SourceArchiveReceipt | undefined;
+          const [receipt, framework] = await readGitHubArchive(
+            provider,
+            identity,
+            limit,
+            deadline,
+            (archive) =>
+              inspectFrameworkArchive(archive, undefined, async (inspect) => {
+                if (dependencies.now().getTime() >= end) throw new SourceFetcherTransportError();
+                // Reopen the same exact commit within the original deadline without buffering the gzip.
+                const [replay, effects] = await readGitHubArchive(
+                  provider,
+                  identity,
+                  limit,
+                  deadline,
+                  inspect,
+                );
+                migrationReceipt = replay;
+                return effects;
+              }),
+          );
+          if (dependencies.now().getTime() >= end) throw new SourceFetcherTransportError();
+          if (
+            !sameReceipt(receipt, identity, limit) ||
+            (migrationReceipt !== undefined &&
+              (!sameReceipt(migrationReceipt, identity, limit) ||
+                migrationReceipt.sha256 !== receipt.sha256 ||
+                migrationReceipt.byteLength !== receipt.byteLength))
+          ) {
+            throw new SourceFetcherContractError();
+          }
+          return Object.freeze({
+            resolvedCommitSha: request.commitSha,
+            sourceSha256: receipt.sha256,
+            byteLength: receipt.byteLength,
+            ...framework,
+          });
+        }, false);
       } catch (error) {
         throw safeFailure(error);
       }
@@ -802,14 +887,13 @@ export function createSourceFetcher(dependencies: SourceFetcherDependencies) {
       });
       const resolver = exactGrantResolver(identity, deadline, grant);
       try {
-        const inspection = inspectionSink(dependencies.config.maximumArchiveBytes);
-        const receipt = await dependencies
-          .providerFactory({ grant, resolver, deadline })
-          .acquireExact(
-            { identity, maxBytes: dependencies.config.maximumArchiveBytes, deadline },
-            inspection.sink,
-          );
-        const archive = inspection.archive();
+        const [receipt, archive] = await readGitHubArchive(
+          dependencies.providerFactory({ grant, resolver, deadline }),
+          identity,
+          dependencies.config.maximumArchiveBytes,
+          deadline,
+          (stream) => new Response(stream).bytes(),
+        );
         const hash = Array.from(
           new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(archive).buffer)),
           (byte) => byte.toString(16).padStart(2, "0"),

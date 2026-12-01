@@ -123,7 +123,19 @@ export class NeonManagementService extends PgcfManagementService {
     if (typeof core !== "object" || core === null)
       throw new Error("Native Auth resource binding unavailable");
     if (!(await (core as NativeAuthResourceRuntime).readNativeAuthDatabaseReconciliation(claim))) {
-      const realm = await (core as NativeAuthResourceRuntime).initializeNativeAuthRealm(claim);
+      let realm: Awaited<ReturnType<NativeAuthResourceRuntime["initializeNativeAuthRealm"]>>;
+      try {
+        realm = await (core as NativeAuthResourceRuntime).initializeNativeAuthRealm(claim);
+      } catch (error) {
+        // Core checks fresh activation and any prior role/database dispatch atomically before terminalizing.
+        if (
+          !preview &&
+          error instanceof Error &&
+          error.message === "native_auth_launch_unavailable"
+        )
+          return { status: "launch_unavailable" as const };
+        throw error;
+      }
       if (!preview && (realm.status !== "ready" || realm.canonicalOrigin === null))
         return { status: "origin_pending" as const };
     }

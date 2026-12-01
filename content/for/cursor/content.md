@@ -1,6 +1,6 @@
 # Deploy an app built with Cursor
 
-Add one local MCP server to Cursor, paste one prompt, and Cursor deploys your app from its saved managed or GitHub source to Dev and Prod on ohmyho.st with Postgres and a live URL. Free gives {{ number plan.freeCredits }} credits a UTC month; Paid is {{ usd plan.paidUsd }} a month for {{ number plan.paidCredits }} credits shared by every project. Three static portfolio sites cost about {{ credits workload.threeStaticSites }} a month.
+Add one local MCP server to Cursor, paste one prompt, and Cursor can open a private live preview of your saved app and publish it with Postgres and a live URL. Free gives {{ number plan.freeCredits }} credits a UTC month; Paid is {{ usd plan.paidUsd }} a month for {{ number plan.paidCredits }} credits shared by every project. Three static portfolio sites cost about {{ credits workload.threeStaticSites }} a month.
 
 {{ figure flow.cursor }}
 
@@ -25,7 +25,7 @@ Open the repository in Cursor, open the agent chat and paste this. Cursor reads 
 
 The whole path is the [deployment Skill](/skills/ohmyhost-deploy/SKILL.md); Cursor follows it step by step.
 
-These examples use the local stdio client. When the client exposes authenticated remote MCP, follow the [get-started Skill](/skills/ohmyhost-get-started/SKILL.md) for OAuth and current account access; discover its actual tools instead of assuming this local catalog. Private application values then use `secret_input_request` rather than local stdin: it returns a protected form link that needs no sign-in (share it only with the person who sets the value), is valid for one hour and is used up by its first save, even if that save fails. A new app developed entirely in chat starts with managed versions. This describes the supported transport contract, not a claim that a particular native chat UI has completed acceptance.
+These examples use the local stdio client. When the client exposes authenticated remote MCP, follow the [get-started Skill](/skills/ohmyhost-get-started/SKILL.md) for OAuth and current account access; discover its actual tools instead of assuming this local catalog. Private application values then use `secret_input_request` rather than local stdin: it returns a protected form link that needs no sign-in (share it only with the person who sets the value), is valid for 24 hours and is used up by its first save, even if that save fails. A new app developed entirely in chat starts with managed versions. This describes the supported transport contract, not a claim that a particular native chat UI has completed acceptance.
 
 ## What Cursor does next
 
@@ -58,7 +58,7 @@ A project ID in a prompt is context, not permission. Cursor checks its current a
 
 ## Dev and Prod
 
-Every project gets two environments on a platform hostname of the form three-words.check.omh.st. Dev is private: an anonymous request gets a 404, and Cursor opens it through a ten-minute single-use link from `project_dev_access_create`. Prod is public. Promotion moves the verified Dev artifact to Prod without a rebuild; with isolated data it applies schema migrations and copies no Dev rows, so existing Prod records survive.
+On Free and Paid, Cursor can open a private live preview of the saved version with `preview_open`. Paid workspaces can deploy a Dev site for testing. For protected Dev, anonymous requests get a 404 and Cursor uses a single-use entry link from `project_dev_access_create`. The public live site runs on Prod. Promotion moves the verified Dev artifact to Prod without a rebuild. With isolated data, promotion applies schema migrations and preserves existing Prod records.
 
 Each deployed script uses about {{ credits unit.deployedScriptMonth }} a month while it exists, and every deployment stages one that stays for rollback until cleanup. A customer-owned domain on Prod needs Paid and uses about {{ credits unit.customHostnameMonth }} a month; the domain Skill returns the exact DNS records, or authorizes Cloudflare DNS when you host the zone there. See [environments](https://docs.ohmyho.st/environments) and [domains](https://docs.ohmyho.st/domains).
 

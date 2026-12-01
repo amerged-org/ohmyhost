@@ -30,6 +30,7 @@ import {
   type CatalogContext,
 } from "../common.js";
 import { activeGrantGuard, activeGrantSelect } from "../identity/mcp-sql.js";
+import { HAS_PAID_PLAN } from "../credit/account.js";
 import {
   idempotencyRecordStatement,
   readIdempotencyRecordStatement,
@@ -58,6 +59,7 @@ export const ADMISSION_REFUSALS = [
   "project_deleted",
   "project_reservation_expired",
   "managed_source_scope",
+  "paid_plan_required",
   "invalid_project_cursor",
 ] as const;
 
@@ -85,6 +87,8 @@ export const admitCustomerProjectInput = z
       canonicalRequestDigest: sha256Hex,
     }),
     project: createInitialProjectInput,
+    /** Public creation proposes Dev and lets Core apply the active workspace plan. */
+    developmentEnvironment: z.enum(["required", "plan_default"]).optional(),
     operationCreatedAt: instant,
     delegation: admissionDelegation.optional(),
     /** The waiting managed-source recipe; absent for a project without a template. */
@@ -125,6 +129,8 @@ export const admitCustomerProjectInput = z
       issue("the admission outbox event is the provisioning request");
     if (value.project.audit.eventType !== "ProjectCreated")
       issue("the admission audit event is the project creation");
+    if (value.developmentEnvironment !== undefined && !value.project.includeDevelopmentEnvironment)
+      issue("Dev plan policy requires a proposed Dev environment");
     if (
       value.delegation !== undefined &&
       !/^user:user_[A-Za-z0-9_]{1,123}$/u.test(value.project.principalId)
@@ -170,6 +176,7 @@ interface Snapshot {
   readonly identityExists: boolean;
   readonly aborted: boolean;
   readonly organizationLive: boolean;
+  readonly workspacePaid: boolean;
   readonly directory: readonly DirectoryClaimRow[];
   readonly aborts: readonly ClaimAbortRow[];
   readonly grant: { readonly grant_id: string } | null;
@@ -371,6 +378,8 @@ export async function admitCustomerProject(
   };
   const names = projectDomainClaims(domainInput, project.projectHandle, operationId);
   const delegation = input.delegation;
+  const checkPlan = input.developmentEnvironment !== undefined;
+  const planScope = [project.organizationId, project.createdAt] as const;
   const command: Command<Snapshot, AdmittedCustomerProject> = {
     name: "projects.admitCustomerProject",
     input,
@@ -392,6 +401,7 @@ export async function admitCustomerProject(
         identity,
         aborted,
         organization,
+        workspacePlan,
         directory,
         aborts,
         grant,
@@ -416,6 +426,9 @@ export async function admitCustomerProject(
             "SELECT 1 AS live FROM organizations WHERE organization_id = ?1 AND state <> 'deleted'",
           )
           .bind(project.organizationId),
+        checkPlan
+          ? reader.prepare(`SELECT ${HAS_PAID_PLAN} AS paid`).bind(...planScope)
+          : reader.prepare("SELECT 0 AS paid"),
         ...projectDomainNameReads(reader, names),
         delegation === undefined
           ? reader.prepare("SELECT NULL AS grant_id WHERE 0")
@@ -457,6 +470,7 @@ export async function admitCustomerProject(
         identityExists: rowsOf(identity).length > 0,
         aborted: rowsOf(aborted).length > 0,
         organizationLive: rowsOf(organization).length > 0,
+        workspacePaid: rowsOf<{ paid: number }>(workspacePlan)[0]?.paid === 1,
         directory: rowsOf<DirectoryClaimRow>(directory),
         aborts: rowsOf<ClaimAbortRow>(aborts),
         grant: rowsOf<{ grant_id: string }>(grant)[0] ?? null,
@@ -473,6 +487,20 @@ export async function admitCustomerProject(
         }
         return { replay: replayOf(snapshot.record, snapshot.receiptProjectId) };
       }
+      if (input.developmentEnvironment === "required" && !snapshot.workspacePaid)
+        return refuse("paid_plan_required");
+      const initialProject =
+        checkPlan && !snapshot.workspacePaid
+          ? {
+              ...project,
+              includeDevelopmentEnvironment: false,
+              productionDataEnvironmentId: project.productionEnvironmentId,
+              audit: {
+                ...project.audit,
+                payload: { ...project.audit.payload, includeDevelopmentEnvironment: false },
+              },
+            }
+          : project;
       const claim = claimRefusal(snapshot.claims, project, snapshot.releases);
       if (claim instanceof CommandConflictError) {
         return refuse(claim.code as (typeof ADMISSION_REFUSALS)[number]);
@@ -518,7 +546,17 @@ export async function admitCustomerProject(
             },
             project.createdAt,
           ),
-          ...coreStatements(core.db, project, input.operationCreatedAt),
+          ...(checkPlan
+            ? [
+                guard(
+                  core.db,
+                  "precondition_changed",
+                  snapshot.workspacePaid ? `NOT ${HAS_PAID_PLAN}` : HAS_PAID_PLAN,
+                  planScope,
+                ),
+              ]
+            : []),
+          ...coreStatements(core.db, initialProject, input.operationCreatedAt),
           ...(delegation === undefined || snapshot.grant === null
             ? []
             : [
@@ -547,7 +585,7 @@ export async function admitCustomerProject(
                   .bind(
                     project.organizationId,
                     operationId,
-                    project.includeDevelopmentEnvironment
+                    initialProject.includeDevelopmentEnvironment
                       ? project.developmentEnvironmentId
                       : project.productionEnvironmentId,
                     project.principalId,

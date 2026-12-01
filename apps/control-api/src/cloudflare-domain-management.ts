@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { isSaasCnameTarget } from "@ohmyhost/contracts/platform-origins";
+import {
+  CLOUDFLARE_DNS_CONFIRMATION_COOKIE,
+  CLOUDFLARE_DNS_FORWARD_TOKEN,
+  isCloudflareDnsConfirmationUrl,
+  isCloudflareProviderAuthorizationUrl,
+  isSaasCnameTarget,
+} from "@ohmyhost/contracts/platform-origins";
 import { parseUlid } from "@ohmyhost/platform";
 import { IdempotencyKeyReusedError, ProductSurfaceConflictError } from "./contracts.js";
 import { OrganizationCreditError } from "@ohmyhost/database";
@@ -16,6 +22,8 @@ import type {
 
 export interface CloudflareDomainManagementBinding {
   beginAuthorization(input: unknown): Promise<unknown>;
+  readAuthorization?(input: unknown): Promise<unknown>;
+  startAuthorization?(input: unknown): Promise<unknown>;
   getStatus(input: unknown): Promise<unknown>;
   configureDomains(input: unknown): Promise<unknown>;
   completeAuthorization(input: unknown): Promise<unknown>;
@@ -54,6 +62,8 @@ export function createUnavailableCloudflareDomainManagementPort(): CloudflareDom
   };
   return Object.freeze({
     beginAuthorization: unavailable,
+    readAuthorization: unavailable,
+    startAuthorization: unavailable,
     getStatus: unavailable,
     configureDomains: unavailable,
     planPaidDomain: unavailable,
@@ -211,23 +221,78 @@ export function createCloudflareDomainManagementPort(
       rejectPaidConnectionConflict(raw);
       return parsePaidDomainView(raw);
     },
+    async readAuthorization(input) {
+      const raw = await invoke(() => {
+        if (!binding.readAuthorization) throw new CloudflareDomainManagementUnavailableError();
+        return binding.readAuthorization({ request: input.request });
+      });
+      if (raw === null) return null;
+      if (
+        !isRecord(raw) ||
+        !hasExactKeys(raw, [
+          "organizationId",
+          "principalId",
+          "projectId",
+          "projectName",
+          "workosOrganizationId",
+          "zone",
+        ]) ||
+        typeof raw["principalId"] !== "string" ||
+        !/^user:user_[A-Za-z0-9_]{1,123}$/u.test(raw["principalId"]) ||
+        typeof raw["projectName"] !== "string" ||
+        raw["projectName"].length < 1 ||
+        raw["projectName"].length > 256 ||
+        typeof raw["workosOrganizationId"] !== "string" ||
+        !/^org_[A-Za-z0-9_]{1,124}$/u.test(raw["workosOrganizationId"]) ||
+        typeof raw["zone"] !== "string"
+      )
+        throw new CloudflareDomainManagementUnavailableError();
+      validatePaidHostname(raw["zone"]);
+      return Object.freeze({
+        organizationId: parseUlid(String(raw["organizationId"])),
+        projectId: parseUlid(String(raw["projectId"])),
+        principalId: raw["principalId"],
+        projectName: raw["projectName"],
+        workosOrganizationId: raw["workosOrganizationId"],
+        zone: raw["zone"],
+      });
+    },
+    async startAuthorization(input) {
+      const raw = await invoke(() => {
+        if (!binding.startAuthorization) throw new CloudflareDomainManagementUnavailableError();
+        return binding.startAuthorization(input);
+      });
+      if (raw === null) return null;
+      if (typeof raw !== "string" || raw.length > 4096)
+        throw new CloudflareDomainManagementUnavailableError();
+      const url = new URL(raw);
+      const challenges = url.searchParams.getAll("code_challenge");
+      const methods = url.searchParams.getAll("code_challenge_method");
+      if (
+        !isCloudflareProviderAuthorizationUrl(url) ||
+        challenges.length !== 1 ||
+        !/^[A-Za-z0-9_-]{43}$/u.test(challenges[0] ?? "") ||
+        methods.length !== 1 ||
+        methods[0] !== "S256" ||
+        CLOUDFLARE_DNS_FORWARD_TOKEN.exec(url.searchParams.get("state") ?? "")?.[1] !==
+          CLOUDFLARE_DNS_FORWARD_TOKEN.exec(input.request)?.[1]
+      )
+        throw new CloudflareDomainManagementUnavailableError();
+      return url.href;
+    },
     async completeAuthorization(input) {
       if (
         !isOpaqueCallbackValue(input.code, 8, 2048) ||
         !isOpaqueCallbackValue(input.state, 16, 2048) ||
-        input.principalId.length < 1 ||
-        input.principalId.length > 256 ||
-        containsControlCharacter(input.principalId)
+        ("confirmation" in input
+          ? !CLOUDFLARE_DNS_CONFIRMATION_COOKIE.test(input.confirmation)
+          : input.principalId.length < 1 ||
+            input.principalId.length > 256 ||
+            containsControlCharacter(input.principalId))
       ) {
         throw new TypeError("Cloudflare OAuth callback is invalid");
       }
-      const raw = await invoke(() =>
-        binding.completeAuthorization({
-          code: input.code,
-          state: input.state,
-          principalId: input.principalId,
-        }),
-      );
+      const raw = await invoke(() => binding.completeAuthorization(input));
       if (!isRecord(raw) || !hasExactKeys(raw, ["status"])) {
         throw new CloudflareDomainManagementUnavailableError();
       }
@@ -244,6 +309,10 @@ export function createCloudflareDomainManagementPort(
 const COMPLETION_STATUSES = new Set<CloudflareDomainAuthorizationCompletion>([
   "authorized",
   "invalid",
+  "refresh_in_progress",
+  "wrong_zone",
+  "wrong_zone_revocation_failed",
+  "revocation_failed",
   "token_exchange_failed",
   "zone_observe_failed",
   "token_encrypt_failed",
@@ -422,7 +491,7 @@ function validValidationRecord(value: unknown) {
 function validatePaidHostname(value: string) {
   if (
     !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(value) ||
-    value.endsWith(".poc.aixyte.com") ||
+    value.endsWith(".poc.installation.example.test") ||
     value === "omh.st" ||
     value.endsWith(".omh.st") ||
     value === "ohmyho.st" ||
@@ -455,14 +524,8 @@ function parseAuthorization(value: unknown): CloudflareDomainAuthorizationView {
     throw new CloudflareDomainManagementUnavailableError();
   }
   if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.hostname !== "dash.cloudflare.com" ||
-    url.pathname !== "/oauth2/auth" ||
-    url.hash !== "" ||
-    !url.searchParams.has("client_id") ||
-    !url.searchParams.has("state")
+    !isCloudflareDnsConfirmationUrl(url, authorizationId) &&
+    !isCloudflareProviderAuthorizationUrl(url)
   ) {
     throw new CloudflareDomainManagementUnavailableError();
   }

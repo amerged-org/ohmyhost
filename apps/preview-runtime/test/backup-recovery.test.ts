@@ -93,8 +93,7 @@ it("recovers backup handoff, renews inactivity retention and deletes exact old h
   await backups.checkpoint(source, 1_000, async () => {});
   await backups.restore(1_001);
   expect(restored).toEqual(["backup-1"]);
-  await backups.renew(2_000, async () => {});
-  expect(await backups.expire(1_000 + BACKUP_RETENTION_MS, 1, async () => {})).toBe(false);
+  expect(await backups.expire(1_000 + BACKUP_RETENTION_MS - 1, 1, async () => {})).toBe(false);
   await expect(
     backups.checkpoint(source, 2_000, async () => {
       throw new Error("handoff interrupted");

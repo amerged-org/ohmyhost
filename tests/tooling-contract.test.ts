@@ -223,7 +223,7 @@ test("workspace, TypeScript, Turbo, and package-manager settings are strict", as
 
   assert.match(
     workspace,
-    /^packages:\n[ ]{2}- "apps\/\*"\n[ ]{2}- "packages\/\*"\n\noverrides:\n[ ]{2}"@cloudflare\/sandbox>zod": "4\.6\.6"\n[ ]{2}"js-yaml@\^4": "4\.3\.2"\n[ ]{2}"ajv@8\.18\.0>fast-uri": "3\.1\.9"\n[ ]{2}"brace-expansion@\^1": "1\.1\.21"\n[ ]{2}"brace-expansion@\^2": "2\.1\.7"\n[ ]{2}"brace-expansion@\^5": "5\.0\.12"\n[ ]{2}"miniflare>sharp": "0\.35\.5"\n[ ]{2}"miniflare>undici": "7\.30\.1"\n[ ]{2}"source-map-js": "1\.2\.2"\n[ ]{2}"mermaid>katex": "0\.18\.2"\n[ ]{2}"mermaid>dompurify": "3\.4\.17"\n[ ]{2}"vitest@4\.1\.12>vite": "7\.3\.7"\n[ ]{2}"minimatch@\^3": "11\.0\.3"\n[ ]{2}"minimatch@\^10": "11\.0\.3"\n[ ]{2}"node-pg-migrate>glob": "14\.0\.3"\n\npatchedDependencies:\n[ ]{2}"pdf-lib@1\.17\.1": "patches\/pdf-lib@1\.17\.1\.patch"\n$/u,
+    /^packages:\n[ ]{2}- "apps\/\*"\n[ ]{2}- "packages\/\*"\n\noverrides:\n[ ]{2}"@cloudflare\/sandbox>zod": "4\.6\.6"\n[ ]{2}"js-yaml@\^4": "4\.3\.2"\n[ ]{2}"ajv@8\.18\.0>fast-uri": "3\.1\.9"\n[ ]{2}"brace-expansion@\^1": "1\.1\.21"\n[ ]{2}"brace-expansion@\^2": "2\.1\.7"\n[ ]{2}"brace-expansion@\^5": "5\.0\.12"\n[ ]{2}"miniflare>sharp": "0\.35\.5"\n[ ]{2}"miniflare>undici": "7\.30\.1"\n[ ]{2}"source-map-js": "1\.2\.2"\n[ ]{2}"mermaid>katex": "0\.18\.2"\n[ ]{2}"mermaid>dompurify": "3\.4\.17"\n[ ]{2}"vitest@4\.1\.12>vite": "7\.3\.7"\n[ ]{2}"minimatch@\^3": "11\.0\.3"\n[ ]{2}"minimatch@\^10": "11\.0\.3"\n[ ]{2}"node-pg-migrate>glob": "14\.0\.6"\n[ ]{2}"cross-spawn@\^7": "7\.1\.2"\n\npatchedDependencies:\n[ ]{2}"pdf-lib@1\.17\.1": "patches\/pdf-lib@1\.17\.1\.patch"\n$/u,
   );
   assert.equal(nextFixture.pnpm?.auditConfig, undefined);
   assert.equal(gatewayFixture.pnpm?.auditConfig, undefined);
@@ -532,8 +532,8 @@ test("CI installs the pinned toolchain and runs the complete verification contra
   };
   assert.deepEqual(Object.keys(graph.on).sort(), ["pull_request", "push", "workflow_dispatch"]);
   assert.deepEqual(graph.permissions, { contents: "read" });
-  assert.match(graph.concurrency.group, /github\.sha/u);
-  assert.equal(graph.concurrency["cancel-in-progress"], false);
+  assert.match(graph.concurrency.group, /refs\/heads\/main.*github\.sha.*github\.ref/u);
+  assert.equal(graph.concurrency["cancel-in-progress"], "${{ github.ref != 'refs/heads/main' }}");
   const requiredJobs = [
     "secret-scan",
     "static",
@@ -576,10 +576,16 @@ test("CI installs the pinned toolchain and runs the complete verification contra
     "lint",
     "build",
     "typecheck",
-    "test:node",
     "phase0:fake-provider-boundary:verify",
   ])
     assert.ok(commands.includes(`pnpm ${command}`), `Missing CI check ${command}`);
+  assert.ok(
+    commands.some(
+      (command) =>
+        command.includes("node scripts/run-node-tests.mjs") && command.includes("pnpm test:node"),
+    ),
+    "Missing CI check node-tests runner",
+  );
   assert.ok(
     commands.includes(
       "node scripts/vitest-shards.mjs inventory --output .ohmyhost/test-shards/inventory.json --shards 6 --timings scripts/ci-test-durations.json",
@@ -648,7 +654,10 @@ const cleanTree =
   'git status --porcelain=v1 --untracked-files=all\ntest -z "$(git status --porcelain=v1 --untracked-files=all)"\n';
 
 test("every public CI job retains the read-only workflow token and remains a required gate", async () => {
-  const workflowText = await readText(".github/workflows/ci.yml");
+  const [workflowText, setupText] = await Promise.all([
+    readText(".github/workflows/ci.yml"),
+    readText(".github/actions/setup-workspace/action.yml"),
+  ]);
   const graph = parseYaml(workflowText) as WorkflowGraph;
   for (const [name, job] of Object.entries(graph.jobs)) {
     assert.equal(job.permissions, undefined, `${name} keeps the read-only workflow token`);
@@ -672,6 +681,23 @@ test("every public CI job retains the read-only workflow token and remains a req
     assert.equal(setupStep(name)?.with?.["postgres"], "true");
     assert.equal(setupStep(name)?.with?.["opentofu"], "true");
   }
+  for (const name of ["static", "build", "boundaries", "node-tests", "vitest", "coverage"]) {
+    assert.equal(
+      setupStep(name)?.with?.["pnpm-cache"],
+      name === "node-tests" ? "false" : undefined,
+    );
+  }
+  const setup = parseYaml(setupText) as CompositeAction & {
+    inputs: Record<string, { default: string }>;
+  };
+  assert.equal(setup.inputs["pnpm-cache"]?.default, "true");
+  const node = setup.runs.steps.find((step) => step.uses?.startsWith("actions/setup-node@"));
+  assert.equal(node?.with?.["cache"], "${{ inputs.pnpm-cache == 'true' && 'pnpm' || '' }}");
+  assert.equal(node?.with?.["package-manager-cache"], false);
+  const coverageSetup = setupStep("coverage");
+  assert.equal(coverageSetup?.with?.["turbo-cache"], "false");
+  assert.equal(coverageSetup?.with?.["preview-worker"], "false");
+  assert.equal(coverageSetup?.with?.["contracts-build"], "false");
 });
 
 test("compiled task outputs and TypeScript build information are restored where used and saved once", async () => {

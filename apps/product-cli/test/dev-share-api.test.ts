@@ -10,9 +10,10 @@ const state = {
 };
 
 describe("generated SDK Dev sharing calls", () => {
-  it("uses generated preview routes with the selected environment and rejects a foreign response", async () => {
+  it("uses generated preview routes and rejects foreign or incomplete responses", async () => {
     const calls: string[] = [];
     let project = PROJECT_ID;
+    let includeReadiness = true;
     const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
       calls.push(
@@ -25,6 +26,16 @@ describe("generated SDK Dev sharing calls", () => {
         status: "sleeping",
         url: `https://${"a".repeat(52)}.preview.dev.omh.st`,
         source: null,
+        applied_source: null,
+        ...(includeReadiness
+          ? {
+              ready_to_show: false,
+              expires_at: "2099-01-01T00:00:00.000Z",
+              failure: null,
+              retry_after_seconds: null,
+              data: null,
+            }
+          : {}),
       });
     };
     const api = new GeneratedSdkProductApi("https://control.example.test", "access-a", fetch);
@@ -41,6 +52,11 @@ describe("generated SDK Dev sharing calls", () => {
       `POST /v1/projects/${PROJECT_ID}/preview/token?environment=prod one`,
     ]);
     project = "01K2F3G4H5J6K7M8N9P0QRSTVX";
+    await expect(
+      api.preview("get", { projectId: PROJECT_ID, environment: "prod" }),
+    ).rejects.toThrow("Invalid preview response");
+    project = PROJECT_ID;
+    includeReadiness = false;
     await expect(
       api.preview("get", { projectId: PROJECT_ID, environment: "prod" }),
     ).rejects.toThrow("Invalid preview response");

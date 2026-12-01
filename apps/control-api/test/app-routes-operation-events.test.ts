@@ -1,4 +1,4 @@
-import { parseUlid, type Operation } from "@ohmyhost/platform";
+import { createOperationDeploymentResult, parseUlid, type Operation } from "@ohmyhost/platform";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createControlApi, type ControlApiDependencies } from "../src/index.js";
@@ -92,6 +92,34 @@ function consume(response: Response) {
   })();
   return { chunks, text: () => chunks.join(""), finished };
 }
+
+it("returns the public URL on a succeeded Prod deployment operation", async () => {
+  const url = "https://calm-panda-builds.check.omh.st";
+  const published = createOperationDeploymentResult({
+    operationId: OPERATION_ID,
+    deploymentId: STARTED_ID,
+    planId: QUEUED_ID,
+    artifactSha256: "a".repeat(64),
+    url,
+  });
+  const app = eventsApp(async () => ({
+    ...SUCCEEDED,
+    deploymentId: STARTED_ID,
+    kind: "deployment",
+    result: published,
+    events: SUCCEEDED.events.map((item) =>
+      item.type === "OperationSucceeded" ? { ...item, result: published } : item,
+    ),
+  }));
+  const response = await app.request(`${API}/v1/operations/${OPERATION_ID}`, { headers: BEARER });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    state: "succeeded",
+    result: { url },
+    next_step: expect.stringContaining(url),
+    say_to_user: expect.stringContaining(url),
+  });
+});
 
 describe("GET /v1/operations/:operation_id/events", () => {
   it("exposes valid mail DNS progress and falls back when the mail projection is malformed", async () => {

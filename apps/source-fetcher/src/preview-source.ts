@@ -3,11 +3,14 @@ import {
   packageManagerDeclaration,
   parsePackageManifest,
 } from "@ohmyhost/contracts/framework-source-rules";
-import type {
-  PreviewSourceDelta as WirePreviewSourceDelta,
-  PreviewSourceDescriptor,
-  PreviewSourceOperation,
-  SourceVersion,
+import { migrationFilesSha256 } from "@ohmyhost/contracts/database-migrations";
+import {
+  PREVIEW_DATABASE_MAXIMUM_MIGRATIONS,
+  type PreviewSourceDatabase,
+  type PreviewSourceDelta as WirePreviewSourceDelta,
+  type PreviewSourceDescriptor,
+  type PreviewSourceOperation,
+  type SourceVersion,
 } from "@ohmyhost/contracts/previews";
 import type { FrameworkPlan } from "@ohmyhost/platform";
 import { inspectFrameworkArchive, readPreviewArchive } from "./vite-archive-inspector.js";
@@ -84,6 +87,33 @@ function installFacts(
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the saved version declares a database, which migration files it holds (relative to their folder) and one
+ * digest of their names and contents, the same digest a migration job records for the files it applied.
+ */
+async function databaseFacts(
+  files: Awaited<ReturnType<typeof readPreviewArchive>>,
+  plan: FrameworkPlan,
+): Promise<PreviewSourceDatabase> {
+  if (!plan.database.enabled) return { enabled: false, migrations: [] };
+  const root = plan.applicationRoot === "." ? "" : `${plan.applicationRoot}/`;
+  const folder = `${root}${plan.database.migrations}/`;
+  const listed = [...files]
+    .filter(([path]) => path.startsWith(folder))
+    .map(([path, file]) => ({ path: path.slice(folder.length), bytes: file.bytes }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .slice(0, PREVIEW_DATABASE_MAXIMUM_MIGRATIONS);
+  return {
+    enabled: true,
+    migrations: listed.map((file) => file.path),
+    filesSha256: await migrationFilesSha256(
+      await Promise.all(
+        listed.map(async (file) => ({ path: file.path, sha256: await digest(file.bytes) })),
+      ),
+    ),
+  };
 }
 
 /** Private runtime port: Core authorizes the exact current target before and after acquisition. */
@@ -183,6 +213,7 @@ export function createPreviewSourceReader(input: {
         dependenciesChanged: from === null || operations.some((item) => dependency.test(item.path)),
         install: installFacts(next),
         inspection,
+        database: await databaseFacts(next, inspection.frameworkPlan),
       };
     },
   });

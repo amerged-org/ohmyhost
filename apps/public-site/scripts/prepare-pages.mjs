@@ -249,9 +249,12 @@ function applyApprovedHomepageChanges(html) {
       "<li>More capacity when you need it <em>uses credits</em></li>",
     '<span class="sales">Bigger than this? Talk to us.</span>':
       '<a class="sales" href="/contact">Bigger than this? Talk to us.</a>',
-    "Dev and prod, both included": "Dev and prod for every project",
+    "Dev and prod both included. <b>Our MCP walks your agent through the split.</b>":
+      "Preview privately on Free or Paid. <b>Publish when ready. Paid also includes a Dev site for testing.</b>",
+    "<li>Hosting</li>": "<li>Live site hosting</li><li>Private live preview</li>",
+    "Dev and prod, both included": "A Dev site for deployment testing",
     "Dev and prod environments are included for each project, not billed as two. Quiet projects use close to zero credits.":
-      "Every project has Dev and Prod. Isolated data uses two independently metered databases; retained resources use credits even when traffic is quiet.",
+      "Free and Paid include a private live preview and live site hosting. Paid also includes a Dev site for testing. Isolated data uses two independently metered databases. Retained resources use credits even when traffic is quiet.",
     "Quiet projects burn almost nothing. Busy ones take credits as they go — top up any time.":
       "Idle database compute can suspend. Retained storage and deployed resources still use credits — top up any time.",
     "<span><h3>a quiet month</h3><u>≈ 0 credits</u></span>":

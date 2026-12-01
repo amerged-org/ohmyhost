@@ -172,10 +172,64 @@ it("rolls back a failed multi-chunk replacement and permanently fences a retired
       },
     };
     const object = new NextCacheObject({ storage } as never, {} as never);
+    expect(object.delete({ key: "/missing", expectedGeneration: 0 })).toEqual({
+      kind: "deleted",
+      generation: 1,
+    });
+    expect(object.get({ key: "/missing", cacheType: "cache" })).toEqual({
+      kind: "tombstone",
+      generation: 1,
+    });
+    db.exec("UPDATE cache_meta SET generation=0");
     const key = "/article",
       cacheType = "cache";
     expect(object.get({ key, cacheType })).toEqual({ kind: "missing", generation: 0 });
-    const first = JSON.stringify({ html: "original" });
+    const first = JSON.stringify({ html: 'original [,{}] "' });
+    for (const valueJson of [
+      "[".repeat(256) + "0" + "]".repeat(256),
+      JSON.stringify(Array.from({ length: 100_001 }, () => 0)),
+    ]) {
+      expect
+        .soft(() => object.put({ key, cacheType, valueJson, expectedGeneration: 0 }))
+        .toThrow("NEXT_CACHE_INVALID");
+    }
+    db.exec(`WITH RECURSIVE names(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM names WHERE n<8192)
+      INSERT INTO cache_entries SELECT 'old-'||n,'cache','tombstone',0,n,0 FROM names`);
+    object.put({ key: "/room", cacheType, valueJson: first, expectedGeneration: 0 });
+    expect(
+      Number(db.prepare("SELECT count(*) n FROM cache_entries").get()?.["n"]),
+    ).toBeLessThanOrEqual(8192);
+    expect(object.get({ key: "old-1", cacheType })).toEqual({ kind: "tombstone", generation: 0 });
+    object.delete({ key: "/no-new-row", expectedGeneration: 0 });
+    expect(
+      db.prepare("SELECT kind FROM cache_entries WHERE cache_key='/no-new-row'").get(),
+    ).toBeUndefined();
+    db.exec(
+      "DELETE FROM cache_entries; DELETE FROM cache_chunks; DELETE FROM cache_seed_fence; UPDATE cache_meta SET bytes=0,generation=0",
+    );
+    // Seed byte accounting at capacity without materializing the newer entries' payloads.
+    db.exec(`WITH RECURSIVE entries(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM entries WHERE n<6)
+      INSERT INTO cache_entries SELECT 'newer-'||n,'cache','value',
+        CASE WHEN n=6 THEN 67108864-5*12582912-2 ELSE 12582912 END,n+1,0 FROM entries;
+      INSERT INTO cache_entries VALUES('oldest','fetch','value',2,1,0);
+      INSERT INTO cache_chunks VALUES('oldest','fetch',0,x'7b7d');
+      UPDATE cache_meta SET bytes=67108864`);
+    object.put({ key: "new", cacheType, valueJson: "{}", expectedGeneration: 0 });
+    expect(object.get({ key: "oldest", cacheType: "fetch" })).toEqual({
+      kind: "tombstone",
+      generation: 0,
+    });
+    expect(
+      db.prepare("SELECT count(*) n FROM cache_chunks WHERE cache_key='oldest'").get()?.["n"],
+    ).toBe(0);
+    expect(
+      db
+        .prepare("SELECT cache_key FROM cache_entries ORDER BY cache_key")
+        .all()
+        .map((row) => row["cache_key"]),
+    ).toEqual(["new", "newer-1", "newer-2", "newer-3", "newer-4", "newer-5", "newer-6"]);
+    expect(db.prepare("SELECT bytes FROM cache_meta").get()?.["bytes"]).toBe(64 * 1024 * 1024);
+    db.exec("DELETE FROM cache_entries; DELETE FROM cache_chunks; UPDATE cache_meta SET bytes=0");
     object.put({ key, cacheType, valueJson: first, expectedGeneration: 0 });
     db.exec(
       "CREATE TRIGGER fail_chunk BEFORE INSERT ON cache_chunks WHEN NEW.position=1 BEGIN SELECT RAISE(ABORT,'fixture_chunk_failure'); END",

@@ -1,3 +1,4 @@
+import { executeContainerJob, type ContainerJobOperationId } from "@ohmyhost/sdk-ts";
 import { executeConnectionCommand, type ConnectionCommand } from "@ohmyhost/product-cli";
 import { randomUUID } from "node:crypto";
 import { parsePreviewView } from "@ohmyhost/contracts";
@@ -15,7 +16,7 @@ import {
   assertProjectDatabaseWriteReceipt,
 } from "@ohmyhost/contracts/database-access";
 import { assertOrganizationAccount } from "@ohmyhost/contracts/credit-pricing";
-import { assertDatabaseCompute } from "@ohmyhost/contracts/database-compute";
+import { assertDatabaseComputeRead } from "@ohmyhost/contracts/database-compute";
 import {
   assertDatabaseExecutionUsagePage,
   assertDatabaseSchedule,
@@ -76,6 +77,7 @@ import {
   setProjectNotes,
   getDatabaseCompute,
   changeDatabaseCompute,
+  migrateDatabase,
   createClient,
   createProjectExport,
   getProjectExport,
@@ -106,6 +108,7 @@ import {
   submitFeedback,
   getFeedback,
   createOrganization,
+  createSecretInputRequest,
   deleteEnvironmentSecret,
   deleteProject,
   getCurrentIdentity,
@@ -116,6 +119,7 @@ import {
   getProject,
   getProjectSource,
   getProjectStatus,
+  getSecretInputRequest,
   linkProjectSource,
   connectGithubOrganization,
   getGithubOrganizationConnection,
@@ -204,7 +208,7 @@ import {
   publicWorkspace,
   selectWorkspace,
   InteractiveSessionRequiredError,
-  NativeKeyringProfileRegistry,
+  createProfileRegistry,
   GeneratedSdkManagedSourceApi,
   type ManagedSourceApi,
   type AuthenticatedProductApiOverrides,
@@ -228,8 +232,9 @@ export class SavedLoginCredentialError extends ProductApiAuthenticationError {
   public constructor(
     code: ProductApiAuthenticationError["code"],
     readonly profile: LocalProfile,
+    record?: string,
   ) {
-    super(code);
+    super(code, record);
   }
 }
 
@@ -243,19 +248,22 @@ export async function createAuthenticatedLocalMcpClient(
 ): Promise<LocalMcpProductClient> {
   const platform = resolveProductCliEnvironment(overrides.environment);
   const registry =
-    overrides.profiles ?? new NativeKeyringProfileRegistry(undefined, platform.credentialService);
+    overrides.profiles ?? createProfileRegistry(platform.credentialService, overrides.platform);
   // The login whose credential is read is the one a failed renewal concerns.
   let read: LocalProfile | undefined;
-  const profiles: ProfileRegistry = {
-    list: () => registry.list(),
-    credential: (profile) => {
-      read = profile;
-      return registry.credential(profile);
+  // Every member is the registry's own; only credential() is observed.
+  const profiles: ProfileRegistry = new Proxy(registry, {
+    get: (target, property) => {
+      if (property === "credential")
+        return (profile: LocalProfile) => {
+          read = profile;
+          return target.credential(profile);
+        };
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? (value as () => unknown).bind(target) : value;
     },
-    save: (profile, credential, replaces) => registry.save(profile, credential, replaces),
-    remove: (profile) => registry.remove(profile),
-    legacy: () => registry.legacy(),
-  };
+  });
+
   try {
     const transport = await createAuthenticatedProductTransport(signal, {
       ...overrides,
@@ -272,7 +280,7 @@ export async function createAuthenticatedLocalMcpClient(
     );
   } catch (error) {
     if (error instanceof ProductApiAuthenticationError && read !== undefined)
-      throw new SavedLoginCredentialError(error.code, read);
+      throw new SavedLoginCredentialError(error.code, read, error.record);
     throw error;
   }
 }
@@ -370,13 +378,33 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
       { client: this.#client },
     );
   }
+  public async migrateDatabase(input: {
+    projectId: string;
+    environment: "dev" | "prod";
+    commitSha: string;
+    idempotencyKey: string;
+  }) {
+    return migrateDatabase(
+      {
+        project_id: input.projectId,
+        environment: input.environment,
+        commit_sha: input.commitSha,
+        confirm: true,
+        "Idempotency-Key": input.idempotencyKey,
+      },
+      { client: this.#client },
+    );
+  }
   public async getDatabaseCompute(input: { projectId: string; environment: "dev" | "prod" }) {
     const value = await getDatabaseCompute(
       { project_id: input.projectId, environment: input.environment },
       { client: this.#client },
     );
-    assertDatabaseCompute(value);
-    if (value.project_id !== input.projectId || value.environment !== input.environment)
+    assertDatabaseComputeRead(value);
+    if (
+      "project_id" in value &&
+      (value.project_id !== input.projectId || value.environment !== input.environment)
+    )
       throw new TypeError("Compute response scope mismatch");
     return value;
   }
@@ -438,6 +466,13 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
         {
           organization_id: input.organizationId,
           name: input.name,
+          ...(input.permissions === undefined
+            ? {}
+            : {
+                permissions: [...input.permissions] as NonNullable<
+                  Parameters<typeof createUserApiKey>[0]["permissions"]
+                >,
+              }),
           "Idempotency-Key": input.idempotencyKey,
         },
         { client: this.#client },
@@ -1002,15 +1037,21 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
   public async createDatabaseWebhook(
     input: Parameters<LocalMcpProductClient["createDatabaseWebhook"]>[0],
   ) {
+    // Header values are read from an owner-private file, like the activation's, never from an argument.
+    const request = await readPrivateWebhookCreateRequest({
+      url: input.url,
+      eventTypes: input.eventTypes,
+      headersFile: input.headersFile ?? null,
+    });
     const value = await createProjectDatabaseWebhook(
       {
         project_id: input.projectId,
         environment: input.environment,
         "Idempotency-Key": input.idempotencyKey,
         databaseWebhookCreateRequest: {
-          url: input.url,
-          event_types: [...input.eventTypes],
-          headers: { ...input.headers },
+          ...request,
+          event_types: [...request.event_types],
+          headers: { ...request.headers },
         },
       },
       { client: this.#client },
@@ -1308,6 +1349,9 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
     return executeManagedMail(this.#client, input);
   }
 
+  public containerJob(operation: ContainerJobOperationId, input: Record<string, unknown>) {
+    return executeContainerJob(this.#client, operation, input);
+  }
   public nativeAuth(input: NativeAuthCommand) {
     return executeNativeAuth(this.#client, input);
   }
@@ -1370,9 +1414,9 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
   ): Promise<ProjectCreateOperation> {
     return createProject(
       {
-        "Idempotency-Key": input.idempotencyKey,
+        ...(input.idempotencyKey === undefined ? {} : { "Idempotency-Key": input.idempotencyKey }),
         createProjectRequest: {
-          organization_id: input.organizationId,
+          ...(input.organizationId === undefined ? {} : { organization_id: input.organizationId }),
           name: input.name,
           ...(input.dataMode === undefined ? {} : { data_mode: input.dataMode }),
           ...(input.devAccessMode === undefined ? {} : { dev_access_mode: input.devAccessMode }),
@@ -1380,6 +1424,7 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
             ? {}
             : { include_development_environment: input.includeDevelopmentEnvironment }),
           ...(input.region === undefined ? {} : { region: input.region }),
+          ...(input.source === undefined ? {} : { source: input.source }),
         },
       },
       { client: this.#client },
@@ -1577,6 +1622,32 @@ export class GeneratedSdkLocalMcpClient implements LocalMcpProductClient {
         project_id: input.projectId,
         environment_id: input.environmentId,
         secret_name: input.name,
+      },
+      { client: this.#client },
+    );
+  }
+
+  public createSecretInputRequest(
+    input: Parameters<LocalMcpProductClient["createSecretInputRequest"]>[0],
+  ) {
+    return createSecretInputRequest(
+      {
+        project_id: input.projectId,
+        environment_id: input.environmentId,
+        createSecretInputRequest: { names: [...input.names] },
+      },
+      { client: this.#client },
+    );
+  }
+
+  public getSecretInputRequest(
+    input: Parameters<LocalMcpProductClient["getSecretInputRequest"]>[0],
+  ) {
+    return getSecretInputRequest(
+      {
+        project_id: input.projectId,
+        environment_id: input.environmentId,
+        request_id: input.requestId,
       },
       { client: this.#client },
     );

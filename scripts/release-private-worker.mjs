@@ -175,6 +175,150 @@ export const PREVIEW_RUNTIME_PROFILES = Object.freeze({
     suffix: "preview.omh.st",
   }),
 });
+const JOB_PUBLISHERS = {
+  development: {
+    name: "ohmyho-job-publisher-poc-private-fullstack",
+    hostname: "job-files.dev.ohmyho.st",
+    gatewayHostname: "jobs.dev.ohmyho.st",
+    rateLimits: [
+      { name: "JOB_AUTH_LIMITER", namespace_id: "2224", simple: { limit: 3000, period: 60 } },
+      { name: "JOB_PROJECT_LIMITER", namespace_id: "2222", simple: { limit: 600, period: 60 } },
+    ],
+  },
+  production: {
+    name: "ohmyho-job-publisher-production",
+    hostname: "job-files.ohmyho.st",
+    gatewayHostname: "jobs.ohmyho.st",
+    rateLimits: [
+      { name: "JOB_AUTH_LIMITER", namespace_id: "2223", simple: { limit: 3000, period: 60 } },
+      { name: "JOB_PROJECT_LIMITER", namespace_id: "2221", simple: { limit: 600, period: 60 } },
+    ],
+  },
+};
+export const isJobPublisherStep = (step) =>
+  step?.kind === "worker" &&
+  Object.values(JOB_PUBLISHERS).some((profile) => profile.name === step.workerName);
+
+export function validateJobPublisherConfiguration({
+  environment,
+  configuration: c,
+  repositoryRoot,
+}) {
+  const profile = JOB_PUBLISHERS[environment];
+  const deny = () => {
+    throw new Error("Job Publisher configuration is outside its closed capability profile");
+  };
+  if (!profile) deny();
+  const suffix = environment === "development" ? "poc-private-fullstack" : "production";
+  const expectedServices = [
+    ["JOB_APP_RUNTIME", `ohmyho-control-store-${suffix}`, "JobAppRuntime"],
+    ["JOB_AUTHORITY", `ohmyho-control-store-${suffix}`, "ContainerJobsExecutorRuntime"],
+    ["FILE_CORE", `ohmyho-control-store-${suffix}`, "JobFileStoreRuntime"],
+    ["JOB_PROJECT_STORAGE", `ohmyho-storage-gateway-${suffix}`, "JobProjectFileReader"],
+    ["JOB_SOURCE", `ohmyho-source-fetcher-${suffix}`, "JobSourceArchiveRuntime"],
+    ["JOB_RETIREMENT", `ohmyho-control-store-${suffix}`, "ContainerJobRetirementRuntime"],
+  ]
+    .map(([binding, service, entrypoint]) => ({ binding, service, entrypoint }))
+    .sort(byBinding);
+  const image = (directory) =>
+    repositoryRoot === undefined
+      ? `./${directory}/Dockerfile`
+      : resolve(repositoryRoot, "apps/job-publisher", directory, "Dockerfile");
+  const build_context = repositoryRoot === undefined ? "../.." : resolve(repositoryRoot);
+  const roles = [
+    ["builder", "JobBuild", "container", "JOB_BUILDS"],
+    ["publisher", "JobImagePublisher", "publisher", "JOB_IMAGE_PUBLISHERS"],
+  ];
+  const containers = roles.map(([binding, class_name, directory]) => ({
+    name: profile.name + "-" + binding,
+    class_name,
+    scheduling_policy: "durable_object",
+    images: { [binding]: { dockerfile: image(directory), build_context } },
+  }));
+  if (
+    !within(c, [
+      "$schema",
+      "name",
+      "main",
+      "account_id",
+      "compatibility_date",
+      "compatibility_flags",
+      "workers_dev",
+      "preview_urls",
+      "observability",
+      "rules",
+      "vars",
+      "secrets",
+      "ratelimits",
+      "services",
+      "r2_buckets",
+      "durable_objects",
+      "migrations",
+      "workflows",
+      "routes",
+      "triggers",
+      "containers",
+    ]) ||
+    c.name !== profile.name ||
+    c.account_id !== "00000000000000000000000000000001" ||
+    c.main !==
+      (repositoryRoot === undefined
+        ? "src/worker-main.ts"
+        : resolve(repositoryRoot, "apps/job-publisher/src/worker-main.ts")) ||
+    c.workers_dev !== false ||
+    c.preview_urls !== false ||
+    !isDeepStrictEqual(c.observability, { enabled: false }) ||
+    !isDeepStrictEqual(c.compatibility_flags, ["nodejs_compat", "enable_ctx_exports"]) ||
+    c.compatibility_date !== "2026-11-24" ||
+    !isDeepStrictEqual(c.rules, [
+      {
+        type: "Text",
+        globs: ["@ohmyhost/job-executor/worker.jobtemplate", "*-worker.jobtemplate"],
+        fallthrough: true,
+      },
+    ]) ||
+    !isDeepStrictEqual(c.vars, {
+      CLOUDFLARE_ACCOUNT_ID: c.account_id,
+      JOB_STAGE: environment,
+      JOB_GATEWAY_ORIGIN: "https://" + profile.gatewayHostname,
+      JOB_TRANSFER_ORIGIN: "https://" + profile.hostname,
+    }) ||
+    !isDeepStrictEqual(c.secrets, {
+      required: ["CLOUDFLARE_JOB_PUBLISH_TOKEN", "JOB_APP_TOKEN_SECRET"],
+    }) ||
+    !isDeepStrictEqual(c.ratelimits, profile.rateLimits) ||
+    !isDeepStrictEqual(c.triggers, { crons: ["* * * * *"] }) ||
+    !isDeepStrictEqual(c.routes, [
+      { pattern: profile.hostname, custom_domain: true },
+      { pattern: profile.gatewayHostname, custom_domain: true },
+    ]) ||
+    !isDeepStrictEqual([...(c.services ?? [])].sort(byBinding), expectedServices) ||
+    !isDeepStrictEqual(
+      c.r2_buckets,
+      ["eu", "us"].map((region) => ({
+        binding: "JOB_FILES_" + region.toUpperCase(),
+        bucket_name: `ohmyho-job-files-${environment}-${region}`,
+        jurisdiction: region,
+      })),
+    ) ||
+    !isDeepStrictEqual(c.durable_objects, {
+      bindings: roles.map(([, class_name, , name]) => ({ name, class_name })),
+    }) ||
+    !isDeepStrictEqual(c.migrations, [
+      { tag: "v1", new_sqlite_classes: roles.map((role) => role[1]) },
+    ]) ||
+    !isDeepStrictEqual(c.workflows, [
+      {
+        binding: "JOB_PUBLICATIONS",
+        name: "omh-job-versions-" + environment,
+        class_name: "JobPublication",
+      },
+    ]) ||
+    !isDeepStrictEqual(c.containers, containers)
+  )
+    deny();
+}
+
 /** Only these two exact names can take the Preview absent-to-private transition. */
 export const isPreviewRuntimeWorkerStep = (step) =>
   step?.kind === "worker" &&
@@ -402,7 +546,9 @@ export function validatePrivateWorkerStep(step, environment) {
 export function validatePrivateWorkerTrain(manifest, ancestors) {
   const created = manifest.steps.filter(isPrivateWorkerStep);
   const reference = manifest.developmentReference;
-  const preview = manifest.steps.some(isPreviewRuntimeWorkerStep);
+  const preview = manifest.steps.some(
+    (step) => isPreviewRuntimeWorkerStep(step) || isJobPublisherStep(step),
+  );
   if (created.length === 0 && !preview) {
     if (reference !== undefined)
       throw new Error("A Development creation reference needs a creation");
@@ -938,6 +1084,46 @@ export function requireInitialAbsence({ observation, manifest }) {
  */
 export function closedTransition({ baseline, observation, manifest, steps }) {
   const names = (value) => value.workers.map(({ workerName }) => workerName);
+  const publisher = manifest.steps.find(isJobPublisherStep);
+  let observedDomains = observation?.domains;
+  if (
+    publisher &&
+    Array.isArray(observedDomains) &&
+    Array.isArray(baseline?.workers) &&
+    isAbsentEntry(
+      baseline.workers.find((r) => r.workerName === publisher.workerName),
+      manifest.accountId,
+    )
+  ) {
+    const status = steps[publisher.id]?.status;
+    const expectedHosts = new Set([
+      JOB_PUBLISHERS[manifest.environment].hostname,
+      JOB_PUBLISHERS[manifest.environment].gatewayHostname,
+    ]);
+    const own = observedDomains.filter((d) => d.service === publisher.workerName);
+    if (
+      own.length > expectedHosts.size ||
+      (status === "completed" && own.length !== expectedHosts.size)
+    )
+      return false;
+    if (own.length) {
+      const seen = new Set();
+      for (const d of own) {
+        if (
+          !["running", "completed"].includes(status) ||
+          !expectedHosts.has(d.hostname) ||
+          seen.has(d.hostname) ||
+          d.environment !== "production" ||
+          !ACCOUNT.test(d.zone_id ?? "") ||
+          typeof d.id !== "string" ||
+          !d.id
+        )
+          return false;
+        seen.add(d.hostname);
+      }
+      observedDomains = observedDomains.filter((row) => !own.includes(row));
+    }
+  }
   if (
     !object(baseline) ||
     !object(observation) ||
@@ -945,7 +1131,7 @@ export function closedTransition({ baseline, observation, manifest, steps }) {
     !Array.isArray(observation.workers) ||
     !Array.isArray(baseline.domains) ||
     !Array.isArray(baseline.routes) ||
-    !isDeepStrictEqual(baseline.domains, observation.domains) ||
+    !isDeepStrictEqual(baseline.domains, observedDomains) ||
     !isDeepStrictEqual(baseline.routes, observation.routes) ||
     !isDeepStrictEqual(names(baseline), names(observation))
   )
@@ -963,12 +1149,17 @@ export function closedTransition({ baseline, observation, manifest, steps }) {
   );
   return baseline.workers.every((original, index) => {
     const live = observation.workers[index];
-    const preview = previews.get(original.workerName);
+    const preview =
+      publisher?.workerName === original.workerName ? publisher : previews.get(original.workerName);
     if (preview !== undefined) {
       if (!isAbsentEntry(original, manifest.accountId)) return isDeepStrictEqual(original, live);
       const status = steps[preview.id]?.status;
       if (isAbsentEntry(live, manifest.accountId)) return status !== "completed";
-      const target = [PREVIEW_RUNTIME_PROFILES[manifest.environment].cron];
+      const target = [
+        isJobPublisherStep(preview)
+          ? "* * * * *"
+          : PREVIEW_RUNTIME_PROFILES[manifest.environment].cron,
+      ];
       return (
         ["running", "completed"].includes(status) &&
         Object.keys(live).length === 3 &&

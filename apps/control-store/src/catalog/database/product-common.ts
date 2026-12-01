@@ -12,6 +12,14 @@ export const DATA_CHANGE_PENDING = `EXISTS(SELECT 1 FROM product_command_intents
  ON op.organization_id=i.organization_id AND op.project_id=i.project_id AND op.operation_id=i.operation_id
  WHERE i.organization_id=p.organization_id AND i.project_id=p.project_id AND i.event_type='ProjectDataChangeRequestedV1' AND op.state IN('queued','running'))`;
 
+/**
+ * A database migration job of the project is unfinished. The claims of a deployment, a compute change and an
+ * entitlement action refuse while it is, and the job is not accepted while any of them is open. `project` is the
+ * bound parameter of the project id.
+ */
+export const MIGRATION_UNFINISHED = (project: string) =>
+  `EXISTS(SELECT 1 FROM pgcf_database_migrations WHERE project_id=${project} AND completed_at IS NULL)`;
+
 /** Current PGCF SQL target, including the latest native registration and logical authorization. */
 export const SQL_TARGET = `SELECT e.environment_id,p.active_billing_epoch_id,p.lifecycle_version,p.ownership_version,p.data_mode,
  h.physical_environment_id,CAST(h.target_version AS TEXT) target_version,t.provider_project_id,t.database_id,t.size_class_id,
@@ -92,9 +100,11 @@ export function productTransition(
     operationEventId: string;
     auditEventId: string;
     now: string;
-    kind: "write" | "compute";
+    kind: "write" | "compute" | "migration";
     principalId?: string;
     failureCode?: string;
+    /** Closed migration facts (reason, file, statement index, SQLSTATE); stored on the operation row only. */
+    diagnostic?: Readonly<Record<string, unknown>>;
   },
 ): D1PreparedStatement[] {
   const event =
@@ -118,7 +128,7 @@ export function productTransition(
   const key =
     input.kind === "write"
       ? `database-write-${input.action === "start" ? "start" : "complete"}`
-      : `database-compute:${input.action}`;
+      : `database-${input.kind === "migration" ? "migration" : "compute"}:${input.action}`;
   return [
     db
       .prepare(
@@ -129,7 +139,13 @@ export function productTransition(
         scope.projectId,
         scope.operationId,
         state,
-        failure === null ? null : JSON.stringify(failure),
+        failure === null
+          ? null
+          : JSON.stringify(
+              input.diagnostic === undefined
+                ? failure
+                : { ...failure, diagnostic: input.diagnostic },
+            ),
         input.now,
         input.action === "start" ? addMilliseconds(input.now, OPERATION_LEASE_MILLISECONDS) : null,
         input.action === "start" ? "queued" : "running",
@@ -159,7 +175,11 @@ export function productTransition(
       actorType: input.principalId === undefined ? "service" : "principal",
       actorId:
         input.principalId ??
-        (input.kind === "write" ? "database-write" : "database-compute-change"),
+        (input.kind === "write"
+          ? "database-write"
+          : input.kind === "migration"
+            ? "database-migration"
+            : "database-compute-change"),
       payload: {},
       occurredAt: input.now,
     }),

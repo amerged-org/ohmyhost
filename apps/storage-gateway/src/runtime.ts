@@ -181,6 +181,11 @@ async function upload(value: unknown, dependencies: Dependencies) {
   if (claim.outcome === "completed") {
     return Object.freeze({ status: "completed" as const, transferId: claim.transferId });
   }
+  if (
+    claim.outcome === "existing" &&
+    canonicalNow(dependencies.now).getTime() > claim.expiresAt.getTime()
+  )
+    return Object.freeze({ status: "expired" as const, transferId: claim.transferId });
   const target = projectR2BucketTarget(
     project.projectId,
     project.environmentId,

@@ -40,7 +40,7 @@ import {
   type TestControl,
 } from "./support/control-d1.js";
 import { digest, projectInput } from "./support/seed.js";
-import { losingWriteResponses } from "./support/platform-fixtures.js";
+import { beforeFirstWrite, losingWriteResponses } from "./support/platform-fixtures.js";
 
 let control: TestControl;
 let context: CatalogContext;
@@ -452,6 +452,23 @@ describe("user API key requests", () => {
     await expect(
       claimUserApiKeyCreation(context, { ...claim(s, s.owner, "idem-p"), permissions: ["x"] }),
     ).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(
+      claimUserApiKeyCreation(context, {
+        ...claim(s, s.owner, "idem-admin"),
+        permissions: ["api-keys:manage"],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+    const narrowed = await claimUserApiKeyCreation(context, {
+      ...claim(s, s.owner, "idem-runtime", "local dev"),
+      permissions: ["runtime:use"],
+    });
+    expect(narrowed).toMatchObject({
+      action: "create",
+      permissions: ["runtime:use"],
+    });
+    await expect(
+      claimUserApiKeyCreation(context, claim(s, s.owner, "idem-runtime", "local dev")),
+    ).rejects.toMatchObject({ code: "idempotency_key_reused" });
     const again = await claimUserApiKeyCreation(context, {
       ...claim(s, s.owner, "idem-1"),
       requestId: newUlid(),
@@ -605,6 +622,69 @@ describe("user API key requests", () => {
       .bind(s.organizationId)
       .first<{ n: number }>();
     expect(count?.n).toBe(2);
+  });
+
+  it("checks terminal revocations and conflicting grants again in the own-key write batch", async () => {
+    const db = shardOf(control, 0);
+    for (const kind of ["organization", "user", "conflicting grant"] as const) {
+      const s = await seed();
+      const router = new SharedCoreRouter(
+        beforeFirstWrite(db, async () => {
+          const timestamp = "2026-10-28T12:00:00.000000Z";
+          if (kind === "conflicting grant") {
+            // Model conflicting legacy/imported data without the current unique active-scope index.
+            await db
+              .prepare("DROP INDEX IF EXISTS local_authorization_grants_one_active_scope")
+              .run();
+            await db
+              .prepare(
+                "INSERT INTO local_authorization_grants(organization_id,grant_id,principal_kind,principal_id,role,created_at) VALUES(?1,?2,'user',?3,'owner',?4)",
+              )
+              .bind(s.organizationId, newUlid(), `user:${s.member}`, timestamp)
+              .run();
+          } else {
+            await db
+              .prepare(
+                "INSERT INTO revocations(kind,resource_id,workos_organization_id,source_event_id,effective_at) VALUES(?1,?2,?3,?4,?5)",
+              )
+              .bind(
+                kind,
+                kind === "organization" ? s.workos : s.member,
+                s.workos,
+                `terminal_${s.workos}`,
+                timestamp,
+              )
+              .run();
+          }
+        }),
+      );
+      try {
+        await expect(
+          claimUserApiKeyCreation({ ...context, router }, claim(s, s.member, "idem-race-terminal")),
+          kind,
+        ).rejects.toMatchObject({ code: "resource_not_found" });
+        expect(
+          await db
+            .prepare("SELECT request_id FROM user_api_key_requests WHERE organization_id=?1")
+            .bind(s.organizationId)
+            .first(),
+        ).toBeNull();
+      } finally {
+        if (kind === "conflicting grant") {
+          await db
+            .prepare(
+              "DELETE FROM local_authorization_grants WHERE organization_id=?1 AND role='owner' AND principal_id=?2",
+            )
+            .bind(s.organizationId, `user:${s.member}`)
+            .run();
+          await db
+            .prepare(
+              "CREATE UNIQUE INDEX IF NOT EXISTS local_authorization_grants_one_active_scope ON local_authorization_grants (organization_id, principal_kind, principal_id, COALESCE(project_id, ''), COALESCE(environment_id, '')) WHERE revoked_at IS NULL",
+            )
+            .run();
+        }
+      }
+    }
   });
 
   it("refuses a claim whose authorization is lost between the check and the write, and writes nothing", async () => {

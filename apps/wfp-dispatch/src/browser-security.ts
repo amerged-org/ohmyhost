@@ -47,11 +47,12 @@ function setDirective(
  * A browser trims spaces and tabs around the cookie name, so `name =value` stores the same cookie; a header with no
  * "=" in its first segment is refused too, since a browser keeps it under an empty name.
  */
-export function refusesPlatformCookie(setCookie: string, name: string): boolean {
+export function refusesPlatformCookie(setCookie: string, name: string | RegExp): boolean {
   const first = setCookie.split(";", 1)[0] ?? "";
   const equals = first.indexOf("=");
   if (equals === -1) return true;
-  return first.slice(0, equals).replace(/^[ \t]+|[ \t]+$/gu, "") === name;
+  const cookieName = first.slice(0, equals).trim();
+  return typeof name === "string" ? cookieName === name : name.test(cookieName);
 }
 
 /** Configured origins extend the existing same-origin mutation rule; cookies need explicit consent. */

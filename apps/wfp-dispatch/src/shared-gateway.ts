@@ -15,8 +15,11 @@ import {
 } from "@ohmyhost/dev-access-tokens";
 import {
   buildEgressContext,
-  cpuLimitMessage,
-  isCpuLimitError,
+  dispatchRuntimeLimit,
+  isRuntimeLimitDiagnosticRoute,
+  normalizeDiagnosticDurationMs,
+  normalizeDiagnosticRequestId,
+  normalizeRuntimeDiagnosticRoute,
   WFP_DISPATCH_LIMITS,
 } from "@ohmyhost/contracts/wfp-dispatch";
 import { isDnsEgressOrigin } from "@ohmyhost/contracts/egress-origin";
@@ -115,7 +118,7 @@ const PROBE_HEADER = "x-ohmyhost-runtime-probe";
 // query, belongs to the app.
 const REDEEM_PATH = "/.ohmyhost/dev-access/redeem";
 const STATIC_POLICY =
-  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; manifest-src 'self'; worker-src 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; manifest-src 'self'; worker-src 'none'";
 const SECURITY_HEADERS = Object.freeze({
   "cross-origin-opener-policy": "same-origin",
   "cross-origin-resource-policy": "same-origin",
@@ -530,6 +533,10 @@ export function createSharedGatewayWorker(
               return nativeUnavailable();
             }
           }
+          const dispatchNonce = crypto.randomUUID().replaceAll("-", "");
+          const dispatchStartedAt = now().getTime();
+          const dispatchRoute = normalizeRuntimeDiagnosticRoute(url.pathname);
+          const dispatchRequestId = normalizeDiagnosticRequestId(request.headers.get("cf-ray"));
           try {
             const worker = environment.DISPATCHER.get(
               target.targetScriptName,
@@ -541,7 +548,10 @@ export function createSharedGatewayWorker(
                 },
               },
             );
-            const nonce = crypto.randomUUID().replaceAll("-", "");
+            const nonce = dispatchNonce;
+            const requestStartedAt = dispatchStartedAt;
+            const runtimeRoute = dispatchRoute;
+            const requestId = dispatchRequestId;
             const productionDocument =
               target.environmentName === "prod" &&
               request.method === "GET" &&
@@ -561,7 +571,7 @@ export function createSharedGatewayWorker(
             headers.set(
               "content-security-policy",
               browserContentSecurityPolicy(
-                edgePolicy(nonce, target.egressAllowedOrigins, false),
+                edgePolicy(nonce, target.egressAllowedOrigins),
                 target.browserPolicy,
               ),
             );
@@ -569,18 +579,47 @@ export function createSharedGatewayWorker(
             const dispatchStarted = eligible ? clock() : null;
             let response: Response;
             try {
-              response = await worker.fetch(new Request(upstream, { headers }));
-            } finally {
-              finish("workerDispatchMs", dispatchStarted);
-            }
-            if (response.status >= 500)
+              try {
+                response = await worker.fetch(new Request(upstream, { headers }));
+              } finally {
+                finish("workerDispatchMs", dispatchStarted);
+              }
+            } catch (error) {
+              const failure = dispatchRuntimeLimit(error);
+              if (failure === null) throw error;
               await publishDiagnostic(
                 environment,
                 target,
                 now(),
                 options.diagnosticSink,
                 diagnosticWindows,
+                failure.code,
+                isRuntimeLimitDiagnosticRoute(url.pathname) ? url.pathname : undefined,
+                { scriptName: target.targetScriptName, nonce },
               );
+              return plain(failure.message, failure.status, failure.code.toLowerCase());
+            }
+            if (response.status >= 500) {
+              const occurred = now();
+              const durationMs = normalizeDiagnosticDurationMs(
+                occurred.getTime() - requestStartedAt,
+              );
+              await publishDiagnostic(
+                environment,
+                target,
+                occurred,
+                options.diagnosticSink,
+                diagnosticWindows,
+                "RUNTIME_FAILED",
+                runtimeRoute,
+                { scriptName: target.targetScriptName, nonce },
+                {
+                  statusCode: response.status,
+                  ...(requestId === undefined ? {} : { requestId }),
+                  ...(durationMs === undefined ? {} : { durationMs }),
+                },
+              );
+            }
             return await secure(
               response,
               url.pathname,
@@ -594,19 +633,34 @@ export function createSharedGatewayWorker(
               target.nativeAuth !== undefined,
             );
           } catch (error) {
+            const occurred = now();
+            const isMissingWorker =
+              error instanceof Error && error.message.startsWith("Worker not found");
+            const durationMs = normalizeDiagnosticDurationMs(
+              occurred.getTime() - dispatchStartedAt,
+            );
             await publishDiagnostic(
               environment,
               target,
-              now(),
+              occurred,
               options.diagnosticSink,
               diagnosticWindows,
+              "RUNTIME_FAILED",
+              dispatchRoute,
+              isMissingWorker
+                ? undefined
+                : { scriptName: target.targetScriptName, nonce: dispatchNonce },
+              {
+                ...(isMissingWorker ? {} : { statusCode: 502 }),
+                ...(dispatchRequestId === undefined ? {} : { requestId: dispatchRequestId }),
+                ...(durationMs === undefined ? {} : { durationMs }),
+              },
             );
-            if (error instanceof Error && error.message.startsWith("Worker not found")) {
+            if (isMissingWorker) {
               // A replaced deployment must not stay unreachable behind a cached route.
               routes.delete(url.hostname);
               return plain("", 404);
             }
-            if (isCpuLimitError(error)) return plain(cpuLimitMessage(), 429);
             return plain(
               "Upstream unavailable: this app threw an exception or did not answer the request.",
               502,
@@ -1055,11 +1109,11 @@ function requestedBrowserDirective(
   );
 }
 
-function edgePolicy(nonce: string, origins: readonly string[], allowMedia: boolean): string {
+function edgePolicy(nonce: string, origins: readonly string[]): string {
   const imageSources = origins.filter((origin) =>
     /^https:\/\/[0-9a-f]{32}\.(?:eu|us)\.r2\.cloudflarestorage\.com$/u.test(origin),
   );
-  return `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; img-src 'self' data:${imageSources.length === 0 ? "" : ` ${imageSources.join(" ")}`};${allowMedia ? " media-src 'self' blob:;" : ""} font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'; worker-src 'none'`;
+  return `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; img-src 'self' data:${imageSources.length === 0 ? "" : ` ${imageSources.join(" ")}`}; media-src 'self' blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'; worker-src 'none'`;
 }
 
 async function secure(
@@ -1082,6 +1136,10 @@ async function secure(
           (cookie) =>
             cookie.length <= 4096 &&
             !refusesPlatformCookie(cookie, COOKIE_NAME) &&
+            !(
+              nativeAuth &&
+              refusesPlatformCookie(cookie, /^(?:__Host-|__Secure-)?omh_native(?:\.|$)/iu)
+            ) &&
             !cookie
               .split(";")
               .slice(1)
@@ -1089,16 +1147,10 @@ async function secure(
         )
     : [];
   const headers = new Headers(response.headers);
+  headers.delete("x-ohmyhost-error");
   const edge = headers.get("x-ohmyhost-runtime") === "edge-v1";
   const document =
     edge && headers.get("content-type")?.toLowerCase().startsWith("text/html") === true;
-  const allowMedia =
-    document &&
-    requestedBrowserDirective(
-      headers.get("content-security-policy"),
-      ";",
-      "media-src 'self' blob:",
-    );
   const allowMicrophone =
     document &&
     requestedBrowserDirective(headers.get("permissions-policy"), ",", "microphone=(self)");
@@ -1149,7 +1201,7 @@ async function secure(
     "content-security-policy",
     browserContentSecurityPolicy(
       edge
-        ? edgePolicy(nonce, origins, allowMedia)
+        ? edgePolicy(nonce, origins)
         : withFlag
           ? STATIC_POLICY.replace("style-src 'self'", `style-src 'self' 'nonce-${nonce}'`).replace(
               "connect-src 'none'",
@@ -1185,6 +1237,14 @@ async function secure(
 
 function nativeResponse(response: Response): Response {
   const headers = new Headers(response.headers);
+  for (const name of [
+    "strict-transport-security",
+    "x-content-type-options",
+    "x-frame-options",
+    "cross-origin-resource-policy",
+  ] as const)
+    headers.set(name, SECURITY_HEADERS[name]);
+  headers.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
   headers.set("cache-control", "no-store");
   headers.set("referrer-policy", "no-referrer");
   return new Response(response.body, {
@@ -1214,7 +1274,7 @@ function limitDecodedBytes(limit: number): TransformStream<Uint8Array, Uint8Arra
   });
 }
 
-function plain(body: string, status: number): Response {
+function plain(body: string, status: number, errorCode?: string): Response {
   // Unknown and inaccessible targets deliberately share the same explanation. Never disclose
   // whether a project, deployment, ticket or session exists in an unauthenticated response.
   return new Response(status === 404 && body === "" ? UNAVAILABLE_PAGE : body, {
@@ -1222,6 +1282,7 @@ function plain(body: string, status: number): Response {
     headers: {
       ...SECURITY_HEADERS,
       ...(status === 404 ? { "x-ohmyhost-gateway": "shared-v1" } : {}),
+      ...(errorCode === undefined ? {} : { "x-ohmyhost-error": errorCode }),
       "cache-control": "no-store",
       "content-security-policy": STATIC_POLICY,
       "content-type": "text/plain; charset=utf-8",
@@ -1250,9 +1311,18 @@ async function publishDiagnostic(
   now: Date,
   sink: ((value: unknown) => void) | undefined,
   windows: Map<string, Cached<true>>,
+  code = "RUNTIME_FAILED",
+  route?: string,
+  dispatch?: { scriptName: string; nonce: string },
+  details?: {
+    readonly statusCode?: number;
+    readonly requestId?: string;
+    readonly durationMs?: number;
+  },
 ): Promise<void> {
-  if (recall(windows, target.targetDeploymentId, now) !== undefined) return;
-  remember(windows, target.targetDeploymentId, true, now.getTime() + DIAGNOSTIC_WINDOW_MS);
+  const windowKey = `${target.targetDeploymentId}:${code}:${route ?? ""}`;
+  if (recall(windows, windowKey, now) !== undefined) return;
+  remember(windows, windowKey, true, now.getTime() + DIAGNOSTIC_WINDOW_MS);
   if (!(await diagnosticAdmitted(environment, target))) return;
   try {
     const value = environment.DIAGNOSTIC_MARKER_SIGNING_KEY_BASE64;
@@ -1281,8 +1351,13 @@ async function publishDiagnostic(
       environmentId: target.environmentId,
       deploymentId: target.targetDeploymentId,
       source: "runtime",
-      code: "RUNTIME_FAILED",
+      code,
       occurredAt: now.toISOString(),
+      ...(route === undefined ? {} : { route }),
+      ...(details?.statusCode === undefined ? {} : { statusCode: details.statusCode }),
+      ...(details?.requestId === undefined ? {} : { requestId: details.requestId }),
+      ...(details?.durationMs === undefined ? {} : { durationMs: details.durationMs }),
+      ...(dispatch === undefined ? {} : { dispatch }),
     };
     const bytes = new Uint8Array(
       await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(JSON.stringify(marker))),

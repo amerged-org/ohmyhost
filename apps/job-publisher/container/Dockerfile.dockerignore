@@ -1,0 +1,9 @@
+**
+!apps
+!apps/job-executor
+!apps/job-executor/guest
+!apps/job-executor/guest/main.go
+!apps/job-publisher
+!apps/job-publisher/container
+!apps/job-publisher/container/build.py
+!apps/job-publisher/container/start.sh

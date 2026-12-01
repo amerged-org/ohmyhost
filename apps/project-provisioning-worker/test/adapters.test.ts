@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCloudflareProjectProvisioningQueue,
   createCloudflareProjectProvisioningWorkflow,
+  createDirectProductCommandDispatch,
+  createDirectProjectProvisioningDispatch,
   ensureCloudflareProductCommandWorkflow,
   ensureCloudflareProjectProvisioningWorkflow,
 } from "../src/cloudflare-adapters.js";
@@ -98,6 +100,42 @@ describe("Cloudflare project provisioning adapters", () => {
       "completed",
     );
     expect(get).toHaveBeenCalledWith("workflow-1");
+  });
+
+  it("dispatches the original Workflow directly and waits for durable confirmation", async () => {
+    const options = { signal: new AbortController().signal };
+    const provisioningId = `project-provisioning-v1-${message.eventId}-${message.operationId}`;
+    const lostCreate = vi.fn(async () => Promise.reject(new Error("lost create response")));
+    const provisioningLookup = vi.fn(async () => ({ status: async () => ({ status: "queued" }) }));
+    const provision = createDirectProjectProvisioningDispatch({
+      create: lostCreate,
+      get: provisioningLookup,
+    });
+    await expect(
+      provision.send(serializeProjectProvisioningMessageV1(message), options),
+    ).resolves.toBe("sent");
+    expect(lostCreate).toHaveBeenCalledWith({ id: provisioningId, params: message });
+    expect(provisioningLookup).toHaveBeenCalledWith(provisioningId);
+
+    const create = vi.fn(async () => ({ status: async () => ({ status: "queued" }) }));
+    const get = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("lookup unavailable"))
+      .mockResolvedValueOnce({ status: async () => ({ status: "running" }) })
+      .mockResolvedValueOnce({ status: async () => ({ status: "terminated" }) });
+    const deploy = createDirectProductCommandDispatch({ create, get });
+    const serialized = JSON.stringify(deploymentMessage);
+    await expect(deploy.send(serialized, options)).resolves.toBe("uncertain");
+    await expect(deploy.send(serialized, options)).resolves.toBe("sent");
+    await expect(deploy.send(serialized, options)).resolves.toBe("uncertain");
+    expect(get.mock.calls).toEqual([
+      [deploymentWorkflowId],
+      [deploymentWorkflowId],
+      [deploymentWorkflowId],
+    ]);
+    expect(create.mock.calls).toEqual(
+      Array.from({ length: 3 }, () => [{ id: deploymentWorkflowId, params: deploymentMessage }]),
+    );
   });
 
   it.each([

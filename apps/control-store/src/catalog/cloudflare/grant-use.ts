@@ -23,10 +23,16 @@ const rotated = input.extend({
   accessExpiresAt: instant,
 });
 const live = `EXISTS(SELECT 1 FROM cloudflare_general_grant_uses use JOIN cloudflare_project_dns_grants g USING(organization_id,project_id) JOIN projects p USING(organization_id,project_id) WHERE use.organization_id=?1 AND use.project_id=?2 AND use.use_id=?3 AND use.expires_at>?4 AND g.authorization_id=use.authorization_id AND g.updated_at=use.grant_updated_at AND p.owner_state='active' AND p.lifecycle_state='active')`;
+// A forwarded link may wait a day for its recipient. Only a recent issue or consume fences refresh.
+const refreshExclusionMilliseconds = 10 * 60 * 1000;
+const recentAuthorization = (now: string, since: string) =>
+  `s.issued_at<=${now} AND s.expires_at>${now} AND (s.issued_at>${since} OR s.consumed_at>${since})`;
+
 /** Initial claim includes the original pending-authorization exclusion. A lost reply cannot authorize refresh. */
 export async function claimGeneralCloudflareGrantUse(context: CatalogContext, raw: unknown) {
   const i = input.parse(raw),
-    { db } = await routeOrganization(context, i.organizationId);
+    { db } = await routeOrganization(context, i.organizationId),
+    recentSince = addMilliseconds(i.now, -refreshExclusionMilliseconds);
   return runCommand<
     {
       active: boolean;
@@ -54,9 +60,9 @@ export async function claimGeneralCloudflareGrantUse(context: CatalogContext, ra
           .bind(i.organizationId, i.projectId),
         reader
           .prepare(
-            "SELECT 1 FROM cloudflare_project_authorization_states s JOIN cloudflare_project_dns_grants g USING(organization_id,project_id) WHERE s.organization_id=?1 AND s.project_id=?2 AND s.authorization_id<>g.authorization_id AND s.issued_at<=?3 AND s.expires_at>?3",
+            `SELECT 1 FROM cloudflare_project_authorization_states s JOIN cloudflare_project_dns_grants g USING(organization_id,project_id) WHERE s.organization_id=?1 AND s.project_id=?2 AND s.authorization_id<>g.authorization_id AND ${recentAuthorization("?3", "?4")}`,
           )
-          .bind(i.organizationId, i.projectId, i.now),
+          .bind(i.organizationId, i.projectId, i.now, recentSince),
         reader
           .prepare(
             "SELECT use_id,expires_at FROM cloudflare_general_grant_uses WHERE organization_id=?1 AND project_id=?2",
@@ -93,8 +99,8 @@ export async function claimGeneralCloudflareGrantUse(context: CatalogContext, ra
           guard(
             db,
             "precondition_changed",
-            "EXISTS(SELECT 1 FROM cloudflare_project_authorization_states s WHERE s.organization_id=?1 AND s.project_id=?2 AND s.authorization_id<>?3 AND s.issued_at<=?4 AND s.expires_at>?4)",
-            [i.organizationId, i.projectId, authorization, i.now],
+            `EXISTS(SELECT 1 FROM cloudflare_project_authorization_states s WHERE s.organization_id=?1 AND s.project_id=?2 AND s.authorization_id<>?3 AND ${recentAuthorization("?4", "?5")})`,
+            [i.organizationId, i.projectId, authorization, i.now, recentSince],
           ),
           db
             .prepare(

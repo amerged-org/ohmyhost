@@ -201,14 +201,12 @@ export function restrictionAllows(
   if (restriction.actions && !restriction.actions.includes(action)) return false;
   if (restriction.organizationIds && !restriction.organizationIds.includes(resource.organizationId))
     return false;
+  // These workspace collections filter their results by the credential's project IDs.
   if (
     resource.kind === "organization" &&
-    restriction.projectIds &&
-    (action === "projects:create" ||
-      action === "sources:link" ||
-      action === "sources:read" ||
-      action === "integrations:read" ||
-      action === "integrations:manage")
+    restriction.projectIds !== undefined &&
+    action !== "projects:read" &&
+    action !== "audit:read"
   )
     return false;
   if (

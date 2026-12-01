@@ -2,6 +2,9 @@ import { fileURLToPath } from "node:url";
 
 import { configDefaults, defineConfig } from "vitest/config";
 
+// Passing test bodies on the shared CI runner reached 9.9 s before fixture work.
+const timeout = process.env["CI"] === "true" ? 15_000 : 10_000;
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -61,6 +64,15 @@ export default defineConfig({
       ),
       "@ohmyhost/contracts/problem-policy": fileURLToPath(
         new URL("./packages/contracts/src/problem-policy.ts", import.meta.url),
+      ),
+      "@ohmyhost/contracts/chat-guidance": fileURLToPath(
+        new URL("./packages/contracts/src/chat-guidance.ts", import.meta.url),
+      ),
+      "@ohmyhost/contracts/database-events": fileURLToPath(
+        new URL("./packages/contracts/src/database-events.ts", import.meta.url),
+      ),
+      "@ohmyhost/contracts/native-auth": fileURLToPath(
+        new URL("./packages/contracts/src/native-auth.ts", import.meta.url),
       ),
       "@ohmyhost/contracts/browser-capabilities": fileURLToPath(
         new URL("./packages/contracts/src/browser-capabilities.ts", import.meta.url),
@@ -139,6 +151,7 @@ export default defineConfig({
     ],
     maxWorkers: 2,
     passWithNoTests: false,
-    testTimeout: 10_000,
+    testTimeout: timeout,
+    hookTimeout: timeout,
   },
 });

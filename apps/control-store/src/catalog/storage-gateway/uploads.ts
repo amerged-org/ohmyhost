@@ -190,6 +190,8 @@ const receipt = logical.extend({
   etag: z.string().regex(/^[0-9a-f]{32}(?:-[1-9][0-9]{0,4})?$/u),
   uploadedAt: z.date(),
 });
+const STORAGE_NOW = "(strftime('%Y-%m-%dT%H:%M:%f','now')||'000Z')";
+
 export async function completeStorageUpload(context: CatalogContext, raw: unknown) {
   const i = z.strictObject({ scope: scopeInput, input: receipt }).parse(raw),
     q = i.input;
@@ -202,7 +204,9 @@ export async function completeStorageUpload(context: CatalogContext, raw: unknow
     i,
     (db) =>
       db
-        .prepare("SELECT * FROM project_r2_upload_reservations WHERE transfer_id=?1")
+        .prepare(
+          `SELECT r.*,o.transfer_id completed_transfer_id,r.expires_at<${STORAGE_NOW} expired FROM project_r2_upload_reservations r LEFT JOIN project_r2_objects o USING(transfer_id) WHERE r.transfer_id=?1`,
+        )
         .bind(q.transferId)
         .first<Row>(),
     (db, r) => {
@@ -215,7 +219,8 @@ export async function completeStorageUpload(context: CatalogContext, raw: unknow
         r["content_type"] !== q.contentType ||
         Number(r["expected_bytes"]) !== q.size ||
         q.uploadedAt.getTime() < Math.floor(asDate(r["requested_at"]).getTime() / 1000) * 1000 ||
-        q.uploadedAt.getTime() > asDate(r["expires_at"]).getTime()
+        q.uploadedAt.getTime() > asDate(r["expires_at"]).getTime() ||
+        (r["expired"] === 1 && r["completed_transfer_id"] == null)
       )
         return { reject: new StorageGatewayConflictError() };
       const uploaded = q.uploadedAt.toISOString().replace("Z", "000Z");
@@ -229,7 +234,7 @@ export async function completeStorageUpload(context: CatalogContext, raw: unknow
           ),
           db
             .prepare(
-              "INSERT INTO project_r2_objects(organization_id,project_id,environment_id,transfer_id,object_key,content_type,size,etag,uploaded_at,created_at,data_environment_id,physical_object_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,(strftime('%Y-%m-%dT%H:%M:%f','now')||'000Z'),?10,?11) ON CONFLICT DO NOTHING RETURNING 1",
+              `INSERT INTO project_r2_objects(organization_id,project_id,environment_id,transfer_id,object_key,content_type,size,etag,uploaded_at,created_at,data_environment_id,physical_object_key) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,${STORAGE_NOW},?10,?11 FROM project_r2_upload_reservations WHERE transfer_id=?4 AND expires_at>=${STORAGE_NOW} ON CONFLICT DO NOTHING RETURNING 1`,
             )
             .bind(
               q.organizationId,

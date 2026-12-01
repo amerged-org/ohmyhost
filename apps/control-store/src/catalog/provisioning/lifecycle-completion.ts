@@ -1,3 +1,4 @@
+import { JOBS_REMAIN } from "./lifecycle-inventory.js";
 import { generatedJsonb } from "../../jsonb-generated.js";
 import { z } from "zod";
 import { parseOperationDataChangeResult, parseSharedGatewayReceipt } from "@ohmyhost/platform";
@@ -372,7 +373,7 @@ export async function completeProductLifecycleCommand(
           guard(
             db,
             "operation_conflict",
-            `EXISTS(${INVENTORY_REMAINS} AND NOT(inventory.provider='control' AND inventory.resource_kind='project')) OR EXISTS(SELECT 1 FROM native_export_effects effect WHERE effect.project_id=?2 AND effect.state NOT IN('tombstoned','absent')) OR EXISTS(SELECT 1 FROM project_recovery_jobs j WHERE j.project_id=?2 AND j.native_manifest IS NOT NULL AND NOT EXISTS(SELECT 1 FROM native_export_effects e WHERE e.organization_id=j.organization_id AND e.operation_id=j.operation_id))`,
+            `EXISTS(${INVENTORY_REMAINS} AND NOT(inventory.provider='control' AND inventory.resource_kind='project')) OR ${JOBS_REMAIN} OR EXISTS(SELECT 1 FROM native_export_effects effect WHERE effect.project_id=?2 AND effect.state NOT IN('tombstoned','absent')) OR EXISTS(SELECT 1 FROM project_recovery_jobs j WHERE j.project_id=?2 AND j.native_manifest IS NOT NULL AND NOT EXISTS(SELECT 1 FROM native_export_effects e WHERE e.organization_id=j.organization_id AND e.operation_id=j.operation_id))`,
             [i.organizationId, i.projectId, i.operationId],
           ),
           db

@@ -430,7 +430,10 @@ describe("project data change client surfaces", () => {
           arguments: { ...args, confirmed: true },
         });
         expect(changed.result?.isError).not.toBe(true);
-        expect(JSON.parse(changed.result?.content?.[0]?.text ?? "null")).toEqual(operation);
+        expect(JSON.parse(changed.result?.content?.[0]?.text ?? "null")).toEqual({
+          ...operation,
+          next_step: "Read operation_get using this operation's id until it finishes.",
+        });
         expect(fixture.calls.at(-1)).toMatchObject({
           path: `/v1/projects/${projectId}/data-changes`,
           method: "POST",

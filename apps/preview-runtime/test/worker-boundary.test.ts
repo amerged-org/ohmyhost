@@ -497,6 +497,8 @@ function sandboxFixture() {
     targetSource: source,
     appliedSource: source,
     lastActivityAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    failure: null,
     backup: null as { handle: string; expiresAt: string } | null,
   };
   const entries = new Map<string, unknown>(),
@@ -521,7 +523,12 @@ function sandboxFixture() {
   };
   const network: { props: unknown; target: string }[] = [],
     upstream: { port: number; request: Request }[] = [];
-  let contentType = "text/plain";
+  let guestHangs = false;
+  let guestResponse = {
+    body: "application",
+    status: 200,
+    headers: { "content-type": "text/plain" } as Record<string, string>,
+  };
   const container = {
     running: true,
     images: { preview: "image" },
@@ -543,9 +550,11 @@ function sandboxFixture() {
       return {
         async fetch(request: Request) {
           upstream.push({ port, request });
-          return new Response("application", {
+          if (guestHangs) return new Promise<Response>(() => {});
+          return new Response(guestResponse.body, {
+            status: guestResponse.status,
             headers: {
-              "content-type": contentType,
+              ...guestResponse.headers,
               "access-control-allow-origin": "https://allowed.example",
               "access-control-allow-credentials": "true",
             },
@@ -574,7 +583,15 @@ function sandboxFixture() {
     listBackupCleanup: vi.fn(async () => []),
   };
   const native = {
-    fetchPreview: vi.fn(async () => new Response("native")),
+    fetchPreview: vi.fn(
+      async () =>
+        new Response("native", {
+          headers: {
+            "set-cookie": `__Host-omh_native_preview_${id}.session_token=fixture; Path=/; Secure; HttpOnly`,
+            "content-security-policy": "default-src *",
+          },
+        }),
+    ),
     validatePreviewSession: vi.fn(async () => ({ subject: "customer" })),
     drainPreview: vi.fn(async () => {}),
   };
@@ -722,8 +739,11 @@ function sandboxFixture() {
     setRecord: (next: typeof record) => {
       record = next;
     },
-    setContentType: (value: string) => {
-      contentType = value;
+    setGuestHangs: (value: boolean) => {
+      guestHangs = value;
+    },
+    setGuestResponse: (body: string, headers: Record<string, string>, status = 200) => {
+      guestResponse = { body, headers, status };
     },
   };
 }
@@ -1083,6 +1103,10 @@ it("enforces browser scope and source consistency before proxying a ready previe
       )
     ).status,
   ).toBe(403);
+  f.setGuestResponse("application", {
+    "content-type": "text/plain",
+    "set-cookie": `__Host-omh_native_preview_${f.id}.session_token=fixture; Path=/; Secure`,
+  });
   const proxied = await actor.fetch(
     new Request(`${f.origin}/api/items`, {
       method: "POST",
@@ -1096,6 +1120,7 @@ it("enforces browser scope and source consistency before proxying a ready previe
     }),
   );
   expect(proxied.status).toBe(200);
+  expect(proxied.headers.getSetCookie()).toEqual([]);
   expect(proxied.headers.get("content-security-policy")).toContain(
     `connect-src 'self' ${f.origin.replace("https:", "wss:")}`,
   );
@@ -1103,6 +1128,28 @@ it("enforces browser scope and source consistency before proxying a ready previe
   expect(proxied.headers.has("access-control-allow-credentials")).toBe(false);
   const firstRequest = f.upstream[0];
   if (!firstRequest) throw new Error("missing proxied request");
+  // A small body is forwarded whole, and a guest that never answers is answered 504 after 30 seconds.
+  expect(await firstRequest.request.text()).toBe("value");
+  f.setGuestHangs(true);
+  vi.useFakeTimers();
+  try {
+    const held = actor.fetch(
+      new Request(`${f.origin}/api/items`, {
+        method: "POST",
+        headers: { origin: "https://allowed.example", referer: `${f.origin}/page` },
+        body: "value",
+      }),
+    );
+    // The deadline starts when the request reaches the guest.
+    for (let turn = 0; turn < 100 && f.upstream.length < 2; turn++)
+      await vi.advanceTimersByTimeAsync(10);
+    expect(f.upstream).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await held).status).toBe(504);
+  } finally {
+    vi.useRealTimers();
+    f.setGuestHangs(false);
+  }
   const { port, request } = firstRequest;
   expect(port).toBe(3003);
   expect(request.url).toBe(`${f.origin.replace("https:", "http:")}/api/items`);
@@ -1144,15 +1191,18 @@ it("enforces browser scope and source consistency before proxying a ready previe
     ).toBe(403);
   }
   for (const address of ["192.0.2.1", "2001:db8::1"]) {
-    expect(
-      await (
-        await actor.fetch(
-          new Request(`${f.origin}/api/auth/v1/session`, {
-            headers: { "x-ohmyhost-preview-client-address": address },
-          }),
-        )
-      ).text(),
-    ).toBe("native");
+    const response = await actor.fetch(
+      new Request(`${f.origin}/api/auth/v1/session`, {
+        headers: { "x-ohmyhost-preview-client-address": address },
+      }),
+    );
+    expect(await response.text()).toBe("native");
+    expect(response.headers.getSetCookie()).toEqual([
+      `__Host-omh_native_preview_${f.id}.session_token=fixture; Path=/; Secure; HttpOnly`,
+    ]);
+    expect(response.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
     expect(f.native.fetchPreview).toHaveBeenLastCalledWith(expect.any(Request), {
       fence: f.fence,
       publicOrigin: f.origin,
@@ -1250,8 +1300,56 @@ it("enforces browser scope and source consistency before proxying a ready previe
     },
   );
   try {
-    f.setContentType("text/html; charset=utf-8");
-    expect((await actor.fetch(new Request(`${f.origin}/`))).status).toBe(200);
+    const form = '<form method="post" action="/api/salon/login"><button>Sign in</button></form>';
+    const navigation = { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+    const html = { "content-type": "text/html; charset=utf-8" };
+    f.setGuestResponse(form, html);
+    const page = await actor.fetch(new Request(`${f.origin}/`, { headers: navigation }));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain(form);
+    expect(page.headers.get("referrer-policy")).toBe("same-origin");
+    const submitted = await actor.fetch(
+      new Request(`${f.origin}/api/salon/login`, {
+        method: "POST",
+        headers: { ...navigation, origin: f.origin },
+        body: "sample=demo",
+      }),
+    );
+    expect(submitted.status).toBe(200);
+    expect(submitted.headers.get("referrer-policy")).toBe("same-origin");
+    expect(
+      (
+        await actor.fetch(
+          new Request(`${f.origin}/api/salon/login`, {
+            method: "POST",
+            headers: { ...navigation, origin: "null" },
+            body: "sample=demo",
+          }),
+        )
+      ).status,
+    ).toBe(403);
+    for (const [headers, status] of [
+      [{ "content-type": "application/json" }, 200],
+      [{ ...html, "content-disposition": 'attachment; filename="download.html"' }, 200],
+      [html, 500],
+    ] as const) {
+      f.setGuestResponse("sample", headers, status);
+      expect(
+        (await actor.fetch(new Request(`${f.origin}/file`, { headers: navigation }))).headers.get(
+          "referrer-policy",
+        ),
+      ).toBe("no-referrer");
+    }
+    f.setGuestResponse(form, html);
+    expect(
+      (
+        await actor.fetch(
+          new Request(`${f.origin}/`, {
+            headers: { "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" },
+          }),
+        )
+      ).headers.get("referrer-policy"),
+    ).toBe("no-referrer");
     expect(inserted).toContain("/__ohmyhost/preview/activity");
     expect(inserted).toContain("e.isTrusted");
     expect(f.upstream.at(-1)?.port).toBe(3001);
@@ -1408,6 +1506,7 @@ it("rechecks a newer runtime generation before reporting a failed admission stat
     const response = await actor.fetch(new Request(`${f.origin}/__ohmyhost/preview/status`));
     expect(await response.json()).toEqual({
       state,
+      failureCode: null,
       phase: state === "starting" ? "source" : "ready",
       failure: null,
       failedAt: null,

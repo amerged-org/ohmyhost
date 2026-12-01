@@ -1,0 +1,52 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "ohmyho-job-executor-disabled",
+  "main": "src/worker-main.ts",
+  "account_id": "00000000000000000000000000000001",
+  "compatibility_date": "2026-11-24",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+  },
+  "services": [
+    {
+      "binding": "JOB_AUTHORITY",
+      "service": "ohmyho-control-store-disabled",
+      "entrypoint": "ContainerJobsExecutorRuntime",
+    },
+    {
+      "binding": "JOB_FILES",
+      "service": "ohmyho-job-publisher-disabled",
+      "entrypoint": "JobFilesRuntime",
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "JOB_ATTEMPTS",
+        "class_name": "JobAttempt",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["JobAttempt"],
+    },
+  ],
+  "containers": [
+    {
+      "name": "ohmyho-job-executor-disabled",
+      "class_name": "JobAttempt",
+      "scheduling_policy": "durable_object",
+    },
+  ],
+  "workflows": [
+    {
+      "name": "ohmyho-job-executor-disabled",
+      "binding": "JOB_INVOCATION",
+      "class_name": "JobInvocation",
+    },
+  ],
+}

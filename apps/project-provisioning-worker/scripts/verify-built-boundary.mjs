@@ -2,9 +2,38 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL, URL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const definitions = {
-  publisher: { main: "src/publisher-main.ts" },
+  publisher: {
+    main: "src/publisher-main.ts",
+    workflows: [
+      {
+        name: "ohmyhost-project-provisioning-v1",
+        binding: "PROJECT_PROVISIONING_WORKFLOW",
+        class_name: "ProjectProvisioningWorkflow",
+        script_name: "ohmyhost-project-provisioning-workflow",
+      },
+      {
+        name: "ohmyhost-deployment-workflow-v1",
+        binding: "DEPLOYMENT_WORKFLOW",
+        class_name: "DeploymentWorkflow",
+        script_name: "ohmyhost-deployment-workflow",
+      },
+    ],
+    services: [
+      {
+        binding: "MANAGED_SOURCE_PROCESSOR",
+        service: "ohmyho-control-api-disabled",
+        entrypoint: "ManagedSourceProcessor",
+      },
+      {
+        binding: "PROJECT_DISPATCH_RUNTIME",
+        service: "ohmyho-control-store-disabled",
+        entrypoint: "ProjectDispatchRuntime",
+      },
+    ],
+  },
   consumer: { main: "src/consumer-main.ts" },
   workflow: { main: "src/workflow-main.ts" },
   "deployment-workflow": { main: "src/deployment-workflow-main.ts" },
@@ -26,7 +55,9 @@ export async function verifyBuiltBoundary(root = new URL("../", import.meta.url)
     }
     if (
       (name === "publisher" &&
-        (config.queues?.producers?.length !== 1 || config.queues?.consumers !== undefined)) ||
+        (config.queues !== undefined ||
+          !isDeepStrictEqual(config.workflows, definitions.publisher.workflows) ||
+          !isDeepStrictEqual(config.services, definitions.publisher.services))) ||
       (name === "consumer" &&
         (config.queues?.consumers?.length !== 1 ||
           config.queues?.producers !== undefined ||

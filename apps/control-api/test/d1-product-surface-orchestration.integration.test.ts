@@ -138,12 +138,13 @@ const contextOf = (rig: ProductRig) => ({
   requestId: "req-orchestration",
 });
 /** One published Dev deployment whose plan uses the project's database, so a rollback or promotion touches data. */
-async function publishedWithDatabase(rig: ProductRig) {
+async function publishedWithDatabase(rig: ProductRig, risks?: readonly string[]) {
   const { published } = await seedPublishedClaim(rig, rig.devEnvironmentId, (operationId) =>
     seedWfpPublication(rig, {
       operationId,
       environmentId: rig.devEnvironmentId,
       frameworkPlan: sourceFrameworkPlan(true),
+      risks,
     }),
   );
   await releaseProviderClaim(rig);
@@ -331,6 +332,34 @@ describe("product surface managed source", () => {
 });
 
 describe("product surface deployments", () => {
+  it("refuses an unapproved Native Auth project before planning or accepting a previously issued plan", async () => {
+    const rig = await productRig(control);
+    await linkSource(rig);
+    const source = inspector(() => ({
+      ...inspected,
+      frameworkPlan: {
+        ...sourceFrameworkPlan(true),
+        auth: { provider: "omh-native", routePath: "/api/auth/v1", bindingName: "OHMYHOST_AUTH" },
+      },
+    }));
+    const target = { ...contextOf(rig), commitSha: COMMIT };
+    const disabledCore = createControlStore({
+      ...control.bindings,
+      CONTROL_NATIVE_AUTH_LAUNCH_POLICY: '{"mode":"disabled"}',
+    });
+    const disabled = surfaceOf(rig, {
+      sourceInspector: source.binding,
+      runtime: disabledCore.productApi as unknown as D1ProductSurfaceRuntime,
+    });
+    const launchDenied = { reason: "native_auth_launch_unavailable" };
+    await expect(disabled.planDeployment(target)).rejects.toMatchObject(launchDenied);
+    const approved = surfaceOf(rig, { sourceInspector: source.binding });
+    const planned = await approved.planDeployment(target);
+    const request = { ...mutationOf(rig), planId: parseUlid(String(planned.body["id"])) };
+    await expect(disabled.createDeployment(request)).rejects.toMatchObject(launchDenied);
+    await expect(approved.createDeployment(request)).resolves.toMatchObject({ status: 202 });
+  }, 60_000);
+
   it("plans an inspected commit, accepts the deployment against its plan once and lists and reads it", async () => {
     const rig = await productRig(control),
       { sourceConnectionId } = await linkSource(rig),
@@ -477,7 +506,7 @@ describe("product surface deployment planning refusals", () => {
         requirement: "tanstack-adapter",
       }),
     ).rejects.toMatchObject({ reason: "framework_conversion_required", diagnostic: null });
-    const syntax = { code: "source_syntax_invalid", path: "app/page.tsx" };
+    const syntax = { code: "source_syntax_error", path: "app/page.tsx", line: 2, column: 3 };
     await expect(
       plan({
         code: "source_framework_conversion_required",
@@ -547,7 +576,7 @@ describe("product surface deployment planning refusals", () => {
         ...context,
         commitSha: COMMIT,
       }),
-    ).rejects.toBeInstanceOf(ProductSurfaceUnavailableError);
+    ).rejects.toMatchObject({ reason: "deployment_source_not_ready" });
     expect(source.calls).toHaveLength(0);
 
     await linkSource(rig);
@@ -569,7 +598,7 @@ describe("product surface deployment planning refusals", () => {
         companionSource: { ...workerModule, schemaVersion: "ohmyhost.vite-api-companion/v1" },
       },
       { ...worker, companionSource: { ...workerModule, path: "src/ohmyhost/companion.ts" } },
-      { ...worker, companionSource: { ...workerModule, byteLength: 256 * 1024 + 1 } },
+      { ...worker, companionSource: { ...workerModule, byteLength: 1024 * 1024 + 1 } },
       { ...worker, companionSource: { ...workerModule, sha256: "invalid" } },
       { ...worker, companionSource: { ...workerModule, extra: 1 } },
     ]) {
@@ -578,6 +607,33 @@ describe("product surface deployment planning refusals", () => {
         surface.planDeployment({ ...context, commitSha: COMMIT }),
       ).rejects.toBeInstanceOf(ProductSurfaceUnavailableError);
     }
+    for (const code of [
+      "github_source_access_denied",
+      "source_archive_too_large",
+      "source_archive_unsupported",
+    ]) {
+      source.refuse(Object.assign(new Error("Source refused"), { code }));
+      await expect(surface.planDeployment({ ...context, commitSha: COMMIT })).rejects.toMatchObject(
+        {
+          reason: code,
+        },
+      );
+    }
+    // A current project can lose the selected source while the archive is being inspected.
+    const stale = surfaceOf(rig, {
+      sourceInspector: inspector().binding,
+      runtime: {
+        ...(rig.store.productApi as unknown as D1ProductSurfaceRuntime),
+        readApiPlanningSource: async (input: unknown) => {
+          const current = await rig.store.productApi.readApiPlanningSource(input);
+          if (current === null) throw new Error("Expected a planning source");
+          return { ...current, sourceGeneration: current.sourceGeneration + 1 };
+        },
+      },
+    });
+    await expect(stale.planDeployment({ ...context, commitSha: COMMIT })).rejects.toMatchObject({
+      reason: "deployment_source_changed",
+    });
     // A GitHub installation that is not a positive integer never reaches the inspector.
     for (const installationId of ["0", null]) {
       const unsafe = surfaceOf(rig, {
@@ -705,7 +761,7 @@ describe("product surface deployment planning targets", () => {
       await prodOnlySurface.planDeployment({ ...prodOnlyContext, commitSha: COMMIT }),
     ).toMatchObject({
       status: 200,
-      body: { environment: "prod", route: expect.not.stringContaining("dev-") },
+      body: { environment: "prod", route: `https://${prodOnlyRig.handle}.check.omh.st` },
     });
     await expect(
       prodOnlySurface.planDeployment({ ...prodOnlyContext, commitSha: COMMIT, environment: "dev" }),
@@ -1311,7 +1367,15 @@ describe("product surface promotion", () => {
   it("describes the separate Prod database of an isolated project and refuses a project with nothing in Dev", async () => {
     const isolated = await productRig(control, { shared: false });
     await linkSource(isolated);
-    const published = await publishedWithDatabase(isolated),
+    const replacement =
+      "Migration candidate replaces function public.first(integer) (must be created by an earlier migration).";
+    const refusal =
+      "Migration file 20261008090002_refused.sql is refused by current admission (destructive).";
+    const published = await publishedWithDatabase(isolated, [
+        "This Dev build may fail.",
+        replacement,
+        refusal,
+      ]),
       plan = await surfaceOf(isolated).planPromotion({
         ...contextOf(isolated),
         sourceDeploymentId: parseUlid(published.deploymentId),
@@ -1323,6 +1387,8 @@ describe("product surface promotion", () => {
     expect(plan?.body["risks"]).toEqual([
       "Production requests use the promoted artifact after activation.",
       "The separate prod database adds measured compute/storage consumption. Unsupported or conflicting migrations stop activation.",
+      replacement,
+      refusal,
     ]);
 
     const empty = await productRig(control),

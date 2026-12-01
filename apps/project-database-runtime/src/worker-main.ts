@@ -4,6 +4,7 @@ export {
   ProjectDatabaseEnvironment,
   ProjectDatabaseQa,
   ProjectDatabasePreview,
+  ProjectDatabaseLocalBridge,
 } from "./worker-service.js";
 
 export default {

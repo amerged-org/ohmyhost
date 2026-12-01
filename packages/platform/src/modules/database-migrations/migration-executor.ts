@@ -2,7 +2,9 @@ import {
   admitMigrationsAfterAppliedPrefix,
   DatabaseMigrationAdmissionError,
   parseDatabaseMigrationStatements,
+  readMigrationCreations,
   type DatabaseMigrationCaptureTrigger,
+  type DatabaseMigrationReplacement,
 } from "./sql-admission.js";
 
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/u;
@@ -98,6 +100,12 @@ export function firstNotAdmittedMigrationPath(
 export async function executeExpandOnlyMigrations(
   client: DatabaseMigrationClient,
   migrations: readonly VerifiedDatabaseMigration[],
+  options?: {
+    readonly beforeCommit?: (
+      client: DatabaseMigrationClient,
+      filePath: string | null,
+    ) => Promise<void>;
+  },
 ): Promise<DatabaseMigrationReceipt> {
   if (typeof client?.query !== "function") throw new TypeError("Migration client is invalid");
   // The ledger is only readable under the migrations lock, so the bundle is first held to its structural rules alone.
@@ -130,18 +138,26 @@ export async function executeExpandOnlyMigrations(
     );
     const appliedPaths: string[] = [];
     const allowedChanges = new Set<string>();
+    const replacements = new Map<string, string | null>();
     const touchedTables = new Map<string, string>();
     const replayedPaths = ledger.map((entry) => entry.path);
+    const provenance: MigrationProvenance = { functions: new Map(), triggers: new Set() };
+    const decode = new TextDecoder("utf-8", { fatal: true });
+    for (const migration of migrations.slice(0, ledger.length)) {
+      recordMigrationCreations(provenance, decode.decode(migration.body));
+    }
     // A snapshot after every applied file names the file whose change breaks the catalog; the
     // verdict itself stays the one of the whole run, from the first to the last snapshot.
     const snapshots: Readonly<{
       path: string;
       catalog: ReadonlyMap<string, string>;
       allowedChanges: ReadonlySet<string>;
+      replacements: ReadonlyMap<string, string | null>;
     }>[] = [];
     for (const migration of migrations.slice(ledger.length)) {
-      const sql = new TextDecoder("utf-8", { fatal: true }).decode(migration.body);
+      const sql = decode.decode(migration.body);
       try {
+        let droppedTrigger: TriggerReplacementRow | undefined;
         for (const [index, statement] of parseDatabaseMigrationStatements(sql).entries()) {
           const statementChanges = new Set<string>();
           if (statement.rlsTarget !== undefined) {
@@ -173,6 +189,18 @@ export async function executeExpandOnlyMigrations(
           // A preceding customer statement can alter session settings. Every SQL
           // parse must use the same ordinary-string semantics as static admission.
           await client.query("SET LOCAL standard_conforming_strings = on");
+          const target = statement.replacement;
+          const finishReplacement =
+            target === undefined
+              ? undefined
+              : await prepareReplacement(
+                  client,
+                  target,
+                  migration.path,
+                  droppedTrigger,
+                  replacements,
+                  provenance,
+                );
           try {
             await client.query({ text: statement.sql, values: [], queryMode: "extended" });
           } catch (error) {
@@ -198,6 +226,7 @@ export async function executeExpandOnlyMigrations(
               sqlstate: code,
             });
           }
+          droppedTrigger = await finishReplacement?.();
           const rlsAfter = await readCatalog(client, true);
           if (!preservesCatalog(rlsBefore, rlsAfter, statementChanges)) {
             throw new DatabaseMigrationExecutionError("catalog_changed", migration.path);
@@ -216,19 +245,27 @@ export async function executeExpandOnlyMigrations(
       if (inserted.rowCount !== 1) {
         throw new DatabaseMigrationExecutionError("ledger_conflict", migration.path);
       }
+      recordMigrationCreations(provenance, sql);
       appliedPaths.push(migration.path);
       snapshots.push({
         path: migration.path,
         catalog: await readCatalog(client),
         allowedChanges: new Set(allowedChanges),
+        replacements: new Map(replacements),
       });
     }
     const after = snapshots.at(-1)?.catalog ?? (await readCatalog(client));
-    if (!preservesCatalog(before, after, allowedChanges)) {
+    if (!preservesCatalog(before, after, allowedChanges, replacements)) {
       throw new DatabaseMigrationExecutionError(
         "catalog_changed",
         snapshots.find(
-          (snapshot) => !preservesCatalog(before, snapshot.catalog, snapshot.allowedChanges),
+          (snapshot) =>
+            !preservesCatalog(
+              before,
+              snapshot.catalog,
+              snapshot.allowedChanges,
+              snapshot.replacements,
+            ),
         )?.path ?? null,
       );
     }
@@ -248,6 +285,9 @@ export async function executeExpandOnlyMigrations(
       )
     ) {
       throw new DatabaseMigrationExecutionError("ledger_conflict", appliedPaths.at(-1) ?? null);
+    }
+    if (options?.beforeCommit) {
+      await options.beforeCommit(client, appliedPaths.at(-1) ?? migrations.at(-1)?.path ?? null);
     }
     const time = await client.query<{ completed_at: Date }>(
       "SELECT clock_timestamp() completed_at",
@@ -366,8 +406,13 @@ function preservesCatalog(
   before: ReadonlyMap<string, string>,
   after: ReadonlyMap<string, string>,
   allowedChanges: ReadonlySet<string>,
+  replacements?: ReadonlyMap<string, string | null>,
 ): boolean {
+  for (const [identity, definition] of replacements ?? []) {
+    if ((after.get(identity) ?? null) !== definition) return false;
+  }
   for (const [identity, definition] of before) {
+    if (replacements?.has(identity)) continue;
     if (!allowedChanges.has(identity) && after.get(identity) !== definition) return false;
   }
   for (const [identity, definition] of after) {
@@ -389,7 +434,7 @@ function preservesCatalog(
       .filter((value): value is string => value !== undefined),
   );
   for (const [identity, definition] of after) {
-    if (before.has(identity)) continue;
+    if (before.has(identity) || replacements?.has(identity)) continue;
     const columnRelation = /^column:(\d+):\d+$/u.exec(identity)?.[1];
     if (
       columnRelation !== undefined &&
@@ -430,6 +475,183 @@ function isVerifiedCapture(
     allowedChanges.has(`capture:${relation}`) &&
     CAPTURE_TRIGGER_DEFINITION.test(definition)
   );
+}
+
+const FUNCTION_DEFINITION = `p.proowner::text||':'||coalesce(p.proacl::text,'')||':'||
+  CASE WHEN p.prokind = 'a' THEN to_jsonb(p)::text||':'||to_jsonb(a)::text
+       ELSE pg_get_functiondef(p.oid) END`;
+
+type MigrationCreation = ReturnType<typeof readMigrationCreations>[number];
+type FunctionCreation = Extract<MigrationCreation, { kind: "function" }>;
+type MigrationProvenance = {
+  readonly functions: Map<string, FunctionCreation["args"][]>;
+  readonly triggers: Set<string>;
+};
+
+function recordMigrationCreations(provenance: MigrationProvenance, sql: string): void {
+  for (const creation of readMigrationCreations(sql)) {
+    if (creation.kind === "trigger") {
+      provenance.triggers.add(JSON.stringify([creation.schema, creation.table, creation.name]));
+    } else {
+      const key = JSON.stringify([creation.schema, creation.name]);
+      const overloads = provenance.functions.get(key) ?? [];
+      overloads.push(creation.args);
+      provenance.functions.set(key, overloads);
+    }
+  }
+}
+
+type FunctionReplacementRow = Readonly<{
+  identity: string;
+  tuple: string;
+  header: string;
+  hasProtectedDependents: boolean;
+  eligible: boolean;
+  definition: string;
+}>;
+
+type TriggerReplacementRow = Readonly<{
+  identity: string;
+  tuple: string;
+  enabled: string;
+  hasMetadata: boolean;
+  eligible: boolean;
+  definition: string;
+}>;
+
+/**
+ * Check exact identities around each command under the migrations lock. Store the verified definitions, rather
+ * than exempting the targets from the catalog check for the rest of the migration.
+ */
+async function prepareReplacement(
+  client: DatabaseMigrationClient,
+  target: DatabaseMigrationReplacement,
+  path: string,
+  dropped: TriggerReplacementRow | undefined,
+  replacements: Map<string, string | null>,
+  provenance: MigrationProvenance,
+): Promise<() => Promise<TriggerReplacementRow | undefined>> {
+  const refused = () => new DatabaseMigrationExecutionError("not_admitted", path);
+  if (target.kind === "function") {
+    const overloads = provenance.functions.get(JSON.stringify([target.schema, target.name]));
+    if (overloads === undefined) throw refused();
+    const read = async () =>
+      (
+        await client.query<FunctionReplacementRow>(
+          `WITH created_overloads AS (
+            SELECT ARRAY(
+              SELECT CASE WHEN pg_catalog.jsonb_typeof(arg) = 'string'
+                THEN pg_catalog.to_regtype(arg#>>'{}')::oid
+                ELSE (
+                  SELECT a.atttypid FROM pg_catalog.pg_attribute a
+                  WHERE a.attrelid=pg_catalog.to_regclass(arg->>'table') AND a.attname=arg->>'column'
+                    AND a.attnum > 0 AND NOT a.attisdropped
+                )
+              END
+              FROM pg_catalog.jsonb_array_elements(declaration) WITH ORDINALITY a(arg, position)
+              ORDER BY position
+            ) AS types
+            FROM pg_catalog.jsonb_array_elements($3::jsonb) AS declared(declaration)
+          )
+          SELECT 'function:'||p.oid AS identity, p.ctid::text AS tuple,
+         (pg_catalog.to_jsonb(p) - 'prosrc')::text AS header,
+         (p.proowner=current_user::pg_catalog.regrole AND p.prokind='f' AND NOT p.prosecdef
+          AND l.lanname IN ('sql','plpgsql') AND NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid=p.oid AND d.deptype='e'
+          ) AND EXISTS (
+            SELECT 1 FROM created_overloads WHERE types = ARRAY(SELECT unnest(p.proargtypes))
+          )) AS eligible,
+         EXISTS (
+           WITH RECURSIVE callers(oid) AS (
+             SELECT p.oid
+             UNION
+             SELECT d.objid FROM callers f JOIN pg_catalog.pg_depend d
+               ON d.refclassid='pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid=f.oid
+             WHERE d.classid='pg_catalog.pg_proc'::pg_catalog.regclass
+           )
+           SELECT 1 FROM callers f JOIN pg_catalog.pg_depend d
+             ON d.refclassid='pg_catalog.pg_proc'::pg_catalog.regclass AND d.refobjid=f.oid
+           WHERE d.classid IN ('pg_catalog.pg_class'::pg_catalog.regclass,
+                               'pg_catalog.pg_attrdef'::pg_catalog.regclass,
+                               'pg_catalog.pg_constraint'::pg_catalog.regclass,
+                               'pg_catalog.pg_policy'::pg_catalog.regclass)
+         ) AS "hasProtectedDependents", ${FUNCTION_DEFINITION} AS definition
+       FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+       JOIN pg_catalog.pg_language l ON l.oid=p.prolang LEFT JOIN pg_catalog.pg_aggregate a ON a.aggfnoid=p.oid
+       WHERE n.nspname=$1 AND p.proname=$2 ORDER BY p.oid`,
+          [target.schema, target.name, JSON.stringify(overloads)],
+        )
+      ).rows;
+    const before = await read();
+    if (!before.some((row) => row.eligible && !row.hasProtectedDependents)) throw refused();
+    return async () => {
+      const after = await read();
+      if (before.length !== after.length) throw refused();
+      let changed: FunctionReplacementRow | undefined;
+      for (const [index, current] of after.entries()) {
+        const prior = before[index];
+        if (prior?.identity !== current.identity || prior.header !== current.header)
+          throw refused();
+        // PostgreSQL writes a new pg_proc tuple even for an identical replacement. This identifies
+        // the actual overload without reimplementing PostgreSQL's type and argument resolution.
+        if (prior.tuple !== current.tuple) {
+          if (changed !== undefined || !prior.eligible || !current.eligible) throw refused();
+          if (prior.hasProtectedDependents) throw refused();
+          changed = current;
+        }
+      }
+      if (changed === undefined) throw refused();
+      replacements.set(changed.identity, changed.definition);
+      return undefined;
+    };
+  }
+  if (!provenance.triggers.has(JSON.stringify([target.schema, target.table, target.name]))) {
+    throw refused();
+  }
+  const read = async () =>
+    (
+      await client.query<TriggerReplacementRow>(
+        `SELECT 'trigger:'||c.oid||':'||t.oid AS identity, t.ctid::text AS tuple, t.tgenabled::text AS enabled,
+       (pg_catalog.obj_description(t.oid,'pg_trigger') IS NOT NULL
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_seclabel s WHERE s.classoid='pg_catalog.pg_trigger'::pg_catalog.regclass
+                   AND s.objoid=t.oid)) AS "hasMetadata",
+       (c.relkind='r' AND NOT c.relispartition AND c.relpersistence='p' AND c.relowner=current_user::pg_catalog.regrole
+        AND NOT t.tgisinternal AND t.tgconstraint=0 AND t.tgparentid=0 AND pn.nspname <> 'pgcf'
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_trigger'::pg_catalog.regclass
+                        AND d.objid=t.oid AND d.deptype='e')) AS eligible,
+       pg_catalog.pg_get_triggerdef(t.oid,true) AS definition
+     FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+     JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+     WHERE n.nspname=$1 AND c.relname=$2 AND t.tgname=$3`,
+        [target.schema, target.table, target.name],
+      )
+    ).rows[0];
+  const before = await read();
+  if (target.action === "recreate") {
+    if (before !== undefined || dropped === undefined) throw refused();
+  } else if (before?.eligible !== true || (target.action === "drop" && before.hasMetadata)) {
+    throw refused();
+  }
+  return async () => {
+    const after = await read();
+    const prior = target.action === "recreate" ? dropped : before;
+    if (prior === undefined) throw refused();
+    if (target.action === "drop") {
+      if (after !== undefined) throw refused();
+      replacements.set(prior.identity, null);
+      return prior;
+    }
+    if (
+      after?.eligible !== true ||
+      after.enabled !== prior.enabled ||
+      (target.action === "replace" &&
+        (after.identity !== prior.identity || after.tuple === prior.tuple))
+    )
+      throw refused();
+    replacements.set(after.identity, after.definition);
+    return undefined;
+  };
 }
 
 /** Resolve the one table of a capture trigger, with every column it publishes present. */
@@ -529,9 +751,7 @@ const CATALOG_SNAPSHOT_SQL = `WITH namespaces AS (
   JOIN pg_index i ON i.indexrelid=c.oid WHERE c.relkind='i'
   UNION ALL
   SELECT 'function:'||p.oid,
-         p.proowner::text||':'||coalesce(p.proacl::text,'')||':'||
-         CASE WHEN p.prokind = 'a' THEN to_jsonb(p)::text||':'||to_jsonb(a)::text
-              ELSE pg_get_functiondef(p.oid) END
+         ${FUNCTION_DEFINITION}
   FROM pg_proc p JOIN namespaces n ON n.oid=p.pronamespace
   LEFT JOIN pg_aggregate a ON a.aggfnoid=p.oid
   UNION ALL

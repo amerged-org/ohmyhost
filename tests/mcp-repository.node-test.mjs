@@ -13,10 +13,12 @@ import {
   prepareMcpRepository,
   renderMcpReadme,
   renderRegistryWorkflow,
+  renderServerJson,
 } from "../scripts/prepare-mcp-repository.mjs";
 import {
   copyClientSourceFiles,
   copyClientWorkspaceSource,
+  publicClientSourceWorkspaces,
   publicPackageMetadata,
   readBundledLicenseNotices,
   requireReleaseSource,
@@ -195,6 +197,13 @@ async function listTree(directory, base = directory) {
   return files.sort();
 }
 
+test("rebuilding the 0.1.90 mirror preserves its published registry revision", () => {
+  const server = renderServerJson({ version: "0.1.90" });
+  assert.equal(server.version, "0.1.91-registry.1");
+  assert.equal(server.packages[0].version, "0.1.90");
+  assert.equal(renderServerJson({ version: "0.1.91" }).version, "0.1.91");
+});
+
 test("the MCP mirror equals the registry tarball with a generated README and release stamp", async () => {
   const parent = await mkdtemp(join(tmpdir(), "ohmyhost-mcp-mirror-test-"));
   roots.push(parent);
@@ -211,6 +220,10 @@ test("the MCP mirror equals the registry tarball with a generated README and rel
   };
 
   const result = await prepareMcpRepository(input);
+  assert.match(
+    await readFile(join(clone, "README.md"), "utf8"),
+    /https:\/\/github\.com\/amerged-org\/ohmyhost\) is available under Elastic License 2\.0/u,
+  );
   assert.deepEqual(result, {
     clone,
     version: "0.1.21",
@@ -283,6 +296,7 @@ test("the MCP mirror equals the registry tarball with a generated README and rel
     ),
   );
   for (const link of [
+    "https://app.ohmyho.st/mcp",
     "https://docs.ohmyho.st/agents/mcp",
     "https://docs.ohmyho.st/support",
     "https://ohmyho.st/skills/ohmyhost-get-started/SKILL.md",
@@ -316,9 +330,10 @@ test("the MCP mirror equals the registry tarball with a generated README and rel
     $schema: "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
     name: "io.github.amerged-org/ohmyhost-mcp",
     title: "ohmyho.st",
-    description: server.description,
+    description:
+      "Preview and deploy web apps from local files or GitHub. Manage Postgres, email, domains and budgets.",
     repository: { url: "https://github.com/amerged-org/ohmyhost-mcp", source: "github" },
-    websiteUrl: "https://docs.ohmyho.st/agents/mcp",
+    websiteUrl: "https://ohmyho.st",
     version: "0.1.21",
     packages: [
       {
@@ -345,6 +360,7 @@ test("the MCP mirror equals the registry tarball with a generated README and rel
         ],
       },
     ],
+    remotes: [{ type: "streamable-http", url: "https://app.ohmyho.st/mcp" }],
   });
   assert.ok(server.description.length >= 1 && server.description.length <= 100);
   const workflow = await readFile(join(clone, ".github/workflows/publish-registry.yml"), "utf8");
@@ -584,6 +600,44 @@ test("the MCP mirror refuses a foreign or dirty clone, an older version, a closu
   );
 });
 
+test("the MCP mirror carries the contracts workspace's JSON schema files and nothing else under schemas/", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "ohmyhost-mcp-mirror-schemas-"));
+  roots.push(parent);
+  const schema = "src/packages/contracts/schemas/ohmyhost.schema.json";
+  const withSchema = await makeTarball(parent, {
+    ...PACKAGE_FILES,
+    [schema]: '{"type":"object"}\n',
+  });
+  const { clone } = await makeClone(parent);
+  await prepareMcpRepository({
+    clone,
+    version: "0.1.21",
+    sourceCommit: SOURCE,
+    harnessSetup,
+    catalog,
+    fetch: registry(withSchema),
+    now: () => new Date("2026-09-26T10:00:00.000Z"),
+  });
+  assert.equal(await readFile(join(clone, schema), "utf8"), '{"type":"object"}\n');
+
+  const other = await makeTarball(parent, {
+    ...PACKAGE_FILES,
+    "src/apps/mcp/schemas/other.schema.json": "{}\n",
+  });
+  const { clone: refused } = await makeClone(parent);
+  await assert.rejects(
+    prepareMcpRepository({
+      clone: refused,
+      version: "0.1.21",
+      sourceCommit: SOURCE,
+      harnessSetup,
+      catalog,
+      fetch: registry(other),
+    }),
+    /outside the public MCP closure: src\/apps\/mcp\/schemas\/other\.schema\.json/u,
+  );
+});
+
 test("the npm packages name support, retain their mirror and require reviewed bundled licence notices", async () => {
   const workspace = { name: "@ohmyhost/mcp", version: "0.1.22", private: true, type: "module" };
   const mcp = publicPackageMetadata(workspace, "mcp");
@@ -762,13 +816,7 @@ test("published client source preserves executable ESM helpers and their types w
     "24",
   );
 
-  const workspaces = [
-    "apps/mcp",
-    "apps/product-cli",
-    "packages/contracts",
-    "packages/workos-auth-contracts",
-    "packages/agent-skills",
-  ];
+  const workspaces = publicClientSourceWorkspaces("apps/mcp");
   const sourceVersions = {};
   for (const workspace of workspaces) {
     copyClientWorkspaceSource(repositoryRoot, workspace, delivered);
@@ -783,6 +831,11 @@ test("published client source preserves executable ESM helpers and their types w
   const sourceDependencies = new Map(
     ["ignore", "isomorphic-git"].map((name) => [name, productCliRequire.resolve(name)]),
   );
+  // The command-line client reads ohmyhost.yaml, so its source closure reaches these two packages.
+  const contractsRequire = createRequire(join(repositoryRoot, "packages/contracts/package.json"));
+  const contractsDependencies = new Map(
+    ["yaml", "ajv/dist/2020.js"].map((name) => [name, contractsRequire.resolve(name)]),
+  );
   const copiedWorkspace = await realpath(
     join(delivered, "apps/product-cli/src/source-workspace.ts"),
   );
@@ -793,7 +846,10 @@ test("published client source preserves executable ESM helpers and their types w
         'import { cliMetadataResult } from "./apps/product-cli/src/cli.ts";\n' +
         'import { createOhmyhostMcpServer } from "./apps/mcp/src/index.ts";\n' +
         'import { PINNED_BUN_VERSION } from "./packages/contracts/src/framework-build-script.ts";\n' +
-        'console.log(JSON.stringify({ cli: JSON.parse(cliMetadataResult("version").stdout).cli_version, mcp: createOhmyhostMcpServer().info.version, bun: PINNED_BUN_VERSION }));\n',
+        'import { createClient, executeContainerJob } from "./packages/sdk-ts/src/index.ts";\n' +
+        'const client = createClient({baseUrl:"https://fixture.invalid", fetch:async (request)=>Response.json({ method:request.method,url:request.url,key:request.headers.get("Idempotency-Key"),body:await request.json() })});\n' +
+        'const job = await executeContainerJob(client,"startContainerJobRun",{project_id:"project",environment_id:"env",quote_id:"quote",max_credit_micros:"20",idempotency_key:"one-start"});\n' +
+        'console.log(JSON.stringify({ cli: JSON.parse(cliMetadataResult("version").stdout).cli_version, mcp: createOhmyhostMcpServer().info.version, bun: PINNED_BUN_VERSION, job }));\n',
       resolveDir: delivered,
       sourcefile: "copied-client-imports.ts",
     },
@@ -814,6 +870,9 @@ test("published client source preserves executable ESM helpers and their types w
             if (importer !== copiedWorkspace) return;
             return { path: sourceDependencies.get(path) };
           });
+          builder.onResolve({ filter: /^(?:yaml|ajv\/dist\/2020\.js)$/ }, ({ path }) => ({
+            path: contractsDependencies.get(path),
+          }));
           builder.onResolve({ filter: /^@ohmyhost\// }, ({ path }) => {
             const [name, ...subpath] = path.slice("@ohmyhost/".length).split("/");
             const workspace = workspaces.find((value) => value.endsWith("/" + name));
@@ -861,6 +920,12 @@ test("published client source preserves executable ESM helpers and their types w
       cli: sourceVersions["apps/product-cli"],
       mcp: sourceVersions["apps/mcp"],
       bun: "1.2.22",
+      job: {
+        method: "POST",
+        url: "https://fixture.invalid/v1/projects/project/environments/env/job-runs",
+        key: "one-start",
+        body: { quote_id: "quote", max_credit_micros: "20" },
+      },
     }),
   );
   const privateWorkspace = join(root, "private-metadata");

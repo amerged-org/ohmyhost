@@ -2,6 +2,7 @@
 import type { Client as OhMyHostClient } from "./client/index.js";
 import {
   applyPaidProjectDomain,
+  cancelContainerJobRun,
   changeDatabaseCompute,
   changeProjectHandle,
   configureBillingRecharge,
@@ -11,6 +12,8 @@ import {
   createBillingCheckout,
   createBillingPortal,
   createCloudflareDnsAuthorization,
+  createContainerJobDownload,
+  createContainerJobUpload,
   createProjectDataChange,
   createProjectDatabaseTable,
   createProjectDatabaseWatch,
@@ -27,6 +30,8 @@ import {
   getBillingCheckout,
   getBillingRecharge,
   getCloudflareDnsAuthorizationStatus,
+  getContainerJobRun,
+  getContainerJobVersion,
   getDatabaseCompute,
   getFeedback,
   getManagedMailDomain,
@@ -50,10 +55,13 @@ import {
   listOrganizationMcpConnections,
   listProjectDatabaseAccess,
   listProjectDatabaseWatches,
+  migrateDatabase,
   planPaidProjectDomain,
   planProjectDataChange,
   planProjectDeletion,
+  publishContainerJobVersion,
   queryProjectDatabase,
+  quoteContainerJobRun,
   replayProjectDatabaseWebhookDelivery,
   retryManagedMailMessage,
   revokeOrganizationMcpConnection,
@@ -66,15 +74,16 @@ import {
   setProjectDevAccessMode,
   setProjectNotes,
   setProjectPoweredByFlag,
+  startContainerJobRun,
   submitFeedback,
   testProjectDatabaseWebhook,
   verifyManagedMailWebhook,
   writeProjectDatabase,
 } from "./sdk.gen.js";
 export const remoteMcpContractSha256 =
-  "490aa3b1c4d68906162af3f8d000fa37e93d0a52ef29fe52f57a83cbc5209294";
+  "f426622601e590142da467d66b39e2c16cbde3f78c96ab4daed33b251a50b237";
 export const remoteMcpContractVersion = "0.0.0";
-export const remoteMcpReleaseVersion = "0.1.70";
+export const remoteMcpReleaseVersion = "0.1.93";
 export interface RemoteMcpOperation {
   operationId: string;
   method: string;
@@ -107,6 +116,885 @@ export interface RemoteMcpToolDefinition extends RemoteMcpWorkflowTool {
   outputSchema?: unknown;
 }
 export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
+  {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "project_id",
+        "environment_id",
+        "idempotency_key",
+        "name",
+        "source_revision",
+        "context_path",
+        "dockerfile",
+        "entrypoint",
+        "max_runtime_seconds",
+        "max_build_credit_micros",
+      ],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Identifies one mutation and its canonical request payload.",
+          allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+        },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        source_revision: { type: "string", pattern: "^(?!0{40})[0-9a-f]{40}$" },
+        context_path: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description: "Relative path within the selected source revision.",
+          pattern:
+            "^(?:\\.|(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+)*)$",
+        },
+        dockerfile: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description: "Relative path within the selected source revision.",
+          pattern: "^(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+)*$",
+        },
+        entrypoint: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 256, pattern: "^[^\\u0000]+$" },
+          minItems: 1,
+          maxItems: 32,
+        },
+        max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+        max_build_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+      },
+    },
+    operationId: "publishContainerJobVersion",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions",
+    summary: "Publish a finite job version",
+    description:
+      "Publish one project job from its immutable saved source revision. Supply its build context, Dockerfile, argv and maximum accepted build charge in microcredits. Returns a queued build. Reuse the idempotency key only for this request.",
+    disposition: "named",
+    toolNames: ["container_job_version_publish"],
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: [
+              "source_revision",
+              "context_path",
+              "dockerfile",
+              "entrypoint",
+              "max_runtime_seconds",
+              "max_build_credit_micros",
+            ],
+            properties: {
+              source_revision: { type: "string", pattern: "^(?!0{40})[0-9a-f]{40}$" },
+              context_path: {
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+                description: "Relative path within the selected source revision.",
+                pattern:
+                  "^(?:\\.|(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+)*)$",
+              },
+              dockerfile: {
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+                description: "Relative path within the selected source revision.",
+                pattern:
+                  "^(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+)*$",
+              },
+              entrypoint: {
+                type: "array",
+                items: { type: "string", minLength: 1, maxLength: 256, pattern: "^[^\\u0000]+$" },
+                minItems: 1,
+                maxItems: 32,
+              },
+              max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+              max_build_credit_micros: {
+                type: "string",
+                pattern: "^(0|[1-9][0-9]{0,15})$",
+                description: "Integer microcredits. One credit equals 1000000 microcredits.",
+              },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "Idempotency-Key",
+        in: "header",
+        description: "Identifies one mutation and its canonical request payload.",
+        required: true,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "name",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["version_id", "name", "state", "max_build_credit_micros"],
+      properties: {
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        state: { type: "string", enum: ["queued"] },
+        max_build_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "name", "version_id"],
+      additionalProperties: false,
+    },
+    operationId: "getContainerJobVersion",
+    method: "GET",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions/{version_id}",
+    summary: "Read a finite job version",
+    description:
+      "Read this project's job version and build status. A ready version can be quoted for execution.",
+    disposition: "named",
+    toolNames: ["container_job_version_get"],
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "name",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+      },
+      {
+        name: "version_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "version_id",
+        "name",
+        "source_revision",
+        "max_runtime_seconds",
+        "region",
+        "state",
+        "charged_micros",
+      ],
+      properties: {
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        source_revision: { type: "string", pattern: "^(?!0{40})[0-9a-f]{40}$" },
+        max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+        region: { type: "string", enum: ["eu", "us"] },
+        state: { type: "string", enum: ["queued", "building", "ready", "failed"] },
+        charged_micros: {
+          anyOf: [
+            {
+              type: "string",
+              pattern: "^(0|[1-9][0-9]{0,15})$",
+              description: "Integer microcredits. One credit equals 1000000 microcredits.",
+            },
+            { type: "null" },
+          ],
+        },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["project_id", "environment_id", "version_id", "input_refs", "max_runtime_seconds"],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        input_refs: {
+          type: "array",
+          items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+          maxItems: 16,
+        },
+        parameters_ref: {
+          anyOf: [{ type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }, { type: "null" }],
+        },
+        max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+      },
+    },
+    operationId: "quoteContainerJobRun",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-quotes",
+    summary: "Quote a finite job run",
+    description:
+      "Return the expiring maximum run charge in microcredits for a ready version, ordered private file IDs and optional parameters file. Quoting is free.",
+    disposition: "named",
+    toolNames: ["container_job_quote"],
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["version_id", "input_refs", "max_runtime_seconds"],
+            properties: {
+              version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+              input_refs: {
+                type: "array",
+                items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+                maxItems: 16,
+              },
+              parameters_ref: {
+                anyOf: [{ type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }, { type: "null" }],
+              },
+              max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["quote_id", "version_id", "rate_card_id", "max_credit_micros", "expires_at"],
+      properties: {
+        quote_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        rate_card_id: { type: "string" },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "project_id",
+        "environment_id",
+        "idempotency_key",
+        "quote_id",
+        "max_credit_micros",
+      ],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Identifies one mutation and its canonical request payload.",
+          allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+        },
+        quote_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+      },
+    },
+    operationId: "startContainerJobRun",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-runs",
+    summary: "Start a finite job run",
+    description:
+      "Accept a previously quoted job, reserve up to the specified microcredits and queue its isolated container. A retry with the same idempotency key returns the original acceptance.",
+    disposition: "named",
+    toolNames: ["container_job_start"],
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["quote_id", "max_credit_micros"],
+            properties: {
+              quote_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+              max_credit_micros: {
+                type: "string",
+                pattern: "^(0|[1-9][0-9]{0,15})$",
+                description: "Integer microcredits. One credit equals 1000000 microcredits.",
+              },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "Idempotency-Key",
+        in: "header",
+        description: "Identifies one mutation and its canonical request payload.",
+        required: true,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["run_id", "state", "max_credit_micros", "status_url", "next_poll_after_seconds"],
+      properties: {
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: { type: "string", enum: ["queued"] },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        status_url: { type: "string" },
+        next_poll_after_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "run_id"],
+      additionalProperties: false,
+    },
+    operationId: "getContainerJobRun",
+    method: "GET",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}",
+    summary: "Read a finite job run",
+    description:
+      "Read the job state, confirmed cost and ordered output file IDs. Poll at the returned interval. Output IDs become available on success.",
+    disposition: "named",
+    toolNames: ["container_job_get"],
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "run_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "run_id",
+        "version_id",
+        "state",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "cancelled_at",
+        "max_credit_micros",
+        "charged_micros",
+        "outputs",
+        "next_poll_after_seconds",
+      ],
+      properties: {
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: {
+          type: "string",
+          enum: [
+            "queued",
+            "starting",
+            "running",
+            "cancelling",
+            "succeeded",
+            "cancelled",
+            "failed",
+            "timed_out",
+          ],
+        },
+        created_at: { type: "string", format: "date-time" },
+        started_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        finished_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        cancelled_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        charged_micros: {
+          anyOf: [
+            {
+              type: "string",
+              pattern: "^(0|[1-9][0-9]{0,15})$",
+              description: "Integer microcredits. One credit equals 1000000 microcredits.",
+            },
+            { type: "null" },
+          ],
+        },
+        outputs: {
+          type: "array",
+          items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+          maxItems: 16,
+        },
+        next_poll_after_seconds: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "run_id"],
+      additionalProperties: false,
+    },
+    operationId: "cancelContainerJobRun",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/cancel",
+    summary: "Cancel a finite job run",
+    description:
+      "Request cancellation of exactly one run. A queued job incurs no run cost. A running job settles measured duration up to its cap. Poll for confirmation.",
+    disposition: "named",
+    toolNames: ["container_job_cancel"],
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "run_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "run_id",
+        "version_id",
+        "state",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "cancelled_at",
+        "max_credit_micros",
+        "charged_micros",
+        "outputs",
+        "next_poll_after_seconds",
+      ],
+      properties: {
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: {
+          type: "string",
+          enum: [
+            "queued",
+            "starting",
+            "running",
+            "cancelling",
+            "succeeded",
+            "cancelled",
+            "failed",
+            "timed_out",
+          ],
+        },
+        created_at: { type: "string", format: "date-time" },
+        started_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        finished_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        cancelled_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        charged_micros: {
+          anyOf: [
+            {
+              type: "string",
+              pattern: "^(0|[1-9][0-9]{0,15})$",
+              description: "Integer microcredits. One credit equals 1000000 microcredits.",
+            },
+            { type: "null" },
+          ],
+        },
+        outputs: {
+          type: "array",
+          items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+          maxItems: 16,
+        },
+        next_poll_after_seconds: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["project_id", "environment_id", "kind", "size_bytes", "media_type"],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        kind: { type: "string", enum: ["input", "parameters"] },
+        size_bytes: { type: "integer", minimum: 0, maximum: 67108864 },
+        media_type: {
+          type: "string",
+          pattern: "^[a-z0-9][a-z0-9.+-]{0,63}/[a-z0-9][a-z0-9.+-]{0,63}$",
+          description:
+            "Lowercase MIME type. Parameters files require application/json and are limited to 65536 bytes.",
+        },
+      },
+    },
+    operationId: "createContainerJobUpload",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-inputs",
+    summary: "Request a private job input upload",
+    description:
+      "Create a short-lived PUT grant for one bounded private input or parameters file. Upload the exact bytes with the declared Content-Type. The file ID is then available for a quote.",
+    disposition: "named",
+    toolNames: ["container_job_input_upload"],
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["kind", "size_bytes", "media_type"],
+            properties: {
+              kind: { type: "string", enum: ["input", "parameters"] },
+              size_bytes: { type: "integer", minimum: 0, maximum: 67108864 },
+              media_type: {
+                type: "string",
+                pattern: "^[a-z0-9][a-z0-9.+-]{0,63}/[a-z0-9][a-z0-9.+-]{0,63}$",
+                description:
+                  "Lowercase MIME type. Parameters files require application/json and are limited to 65536 bytes.",
+              },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["file_id", "url", "method", "expires_at"],
+      properties: {
+        file_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        url: { type: "string", format: "uri" },
+        method: { type: "string", enum: ["PUT"] },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        file_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "run_id", "file_id"],
+      additionalProperties: false,
+    },
+    operationId: "createContainerJobDownload",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/outputs/{file_id}/download",
+    summary: "Request a private job result download",
+    description:
+      "Get a short-lived GET grant for one committed output of a successful run. Anyone holding this temporary URL can download that file until its expiry.",
+    disposition: "named",
+    toolNames: ["container_job_output_download"],
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "run_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "file_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["url", "method", "expires_at"],
+      properties: {
+        url: { type: "string", format: "uri" },
+        method: { type: "string", enum: ["GET"] },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
   {
     inputSchema: {
       type: "object",
@@ -159,7 +1047,20 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["id", "project_id", "environment", "status", "url", "source"],
+      required: [
+        "id",
+        "project_id",
+        "environment",
+        "status",
+        "url",
+        "source",
+        "applied_source",
+        "ready_to_show",
+        "expires_at",
+        "failure",
+        "retry_after_seconds",
+        "data",
+      ],
       properties: {
         id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
         project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
@@ -168,7 +1069,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         url: {
           type: "string",
           format: "uri",
-          description: "Stable private capability URL without an expiration time.",
+          description:
+            "Private capability URL. It stops working at expires_at; preview_open then creates a new preview with a new URL.",
         },
         source: {
           oneOf: [
@@ -178,11 +1080,143 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["sequence", "commit_sha"],
               properties: {
-                sequence: { type: "integer", minimum: 1 },
-                commit_sha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
               },
             },
           ],
+          description: "The saved version selected for this preview, or null if there is none.",
+        },
+        applied_source: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["sequence", "commit_sha"],
+              properties: {
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
+              },
+            },
+          ],
+          description:
+            "The version applied to the preview, or null if no version has been applied.",
+        },
+        ready_to_show: {
+          type: "boolean",
+          description:
+            "True when the preview is ready and its applied version has the same sequence as the saved version. The database never delays it; the preview shows the app, and saving data works once the app is published.",
+        },
+        expires_at: {
+          type: "string",
+          format: "date-time",
+          description:
+            "The immutable deadline, 24 hours after the preview was created. Activity, rotation and saves never move it.",
+        },
+        failure: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["code", "retryable", "next_step"],
+              properties: {
+                code: {
+                  type: "string",
+                  enum: [
+                    "source_migration_filename_noncanonical",
+                    "source_refused",
+                    "source_configuration_missing",
+                    "source_unavailable",
+                    "admission_credits",
+                    "admission_scope",
+                    "startup_install_failed",
+                    "startup_server_not_ready",
+                    "startup_server_exited",
+                    "startup_failed",
+                    "backup_recovery",
+                    "containment",
+                    "native_auth_launch_unavailable",
+                    "native_preparing",
+                    "paid_plan_required",
+                  ],
+                },
+                retryable: { type: "boolean" },
+                next_step: { type: "string", minLength: 1, maxLength: 1200 },
+                detail: {
+                  type: "object",
+                  additionalProperties: false,
+                  description: "The refused migration files, or the refused rule and file.",
+                  properties: {
+                    paths: {
+                      type: "array",
+                      maxItems: 5,
+                      items: { type: "string", minLength: 1, maxLength: 200 },
+                    },
+                    rule: { type: "string", minLength: 1, maxLength: 200 },
+                    path: { type: "string", minLength: 1, maxLength: 200 },
+                  },
+                },
+              },
+            },
+          ],
+          description:
+            "Why the last start attempt failed, or null. A failure of an older saved version is not reported.",
+        },
+        retry_after_seconds: {
+          description:
+            "Seconds before retrying a recoverable start or calling preview_open again while the starter is prepared, or null.",
+          oneOf: [{ type: "null" }, { type: "integer", minimum: 1, maximum: 10 }],
+        },
+        next_step: {
+          type: "string",
+          description: "Retry guidance when the managed starter is still being prepared.",
+        },
+        data: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["state", "environment", "shares_data_with", "options", "pending_files"],
+              properties: {
+                state: {
+                  type: "string",
+                  enum: ["not_required", "needs_database", "migrations_pending", "ready"],
+                  description:
+                    "not_required (the app declares no database), needs_database (declared, the environment has none), migrations_pending (a saved migration file is not applied there, or no finished migration job confirms the applied names and contents) or ready.",
+                },
+                environment: { type: "string", enum: ["dev", "prod"] },
+                shares_data_with: {
+                  oneOf: [{ type: "null" }, { type: "string", enum: ["prod"] }],
+                  description: "prod when this Dev database is also Prod's, otherwise null.",
+                },
+                options: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: 2,
+                  description:
+                    "The environment sets the user may choose to apply the files in (Dev needs a Paid workspace and a Dev site, otherwise prod only); with more than one environment, call database_migrate once per environment, dev first.",
+                  items: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 2,
+                    items: { type: "string", enum: ["dev", "prod"] },
+                  },
+                },
+                pending_files: {
+                  type: "array",
+                  maxItems: 20,
+                  description:
+                    "Saved migration files the environment's database does not hold yet.",
+                  items: { type: "string", minLength: 1, maxLength: 512 },
+                },
+              },
+            },
+          ],
+          description:
+            "What the app's database holds, for information only (it never delays ready_to_show), or null until a version has been applied and its database recorded.",
         },
       },
     },
@@ -210,7 +1244,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/preview",
     summary: "Open or create a project environment preview",
     description:
-      "Requires project write permission. Returns the existing stable URL or creates one. Opening its URL starts a sleeping preview; source saves update it independently of deployments.",
+      "Requires project write permission. Returns a private preview URL, which expires after 24 hours. When the managed starter is being prepared, waits within a shared 45-second budget for preparation and preview startup. If preparation remains pending, call preview_open again after retry_after_seconds. When a start fails, follow the failure's next step.",
     disposition: "named",
     toolNames: ["preview_open"],
     parameters: [
@@ -239,7 +1273,20 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["id", "project_id", "environment", "status", "url", "source"],
+      required: [
+        "id",
+        "project_id",
+        "environment",
+        "status",
+        "url",
+        "source",
+        "applied_source",
+        "ready_to_show",
+        "expires_at",
+        "failure",
+        "retry_after_seconds",
+        "data",
+      ],
       properties: {
         id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
         project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
@@ -248,7 +1295,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         url: {
           type: "string",
           format: "uri",
-          description: "Stable private capability URL without an expiration time.",
+          description:
+            "Private capability URL. It stops working at expires_at; preview_open then creates a new preview with a new URL.",
         },
         source: {
           oneOf: [
@@ -258,11 +1306,143 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["sequence", "commit_sha"],
               properties: {
-                sequence: { type: "integer", minimum: 1 },
-                commit_sha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
               },
             },
           ],
+          description: "The saved version selected for this preview, or null if there is none.",
+        },
+        applied_source: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["sequence", "commit_sha"],
+              properties: {
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
+              },
+            },
+          ],
+          description:
+            "The version applied to the preview, or null if no version has been applied.",
+        },
+        ready_to_show: {
+          type: "boolean",
+          description:
+            "True when the preview is ready and its applied version has the same sequence as the saved version. The database never delays it; the preview shows the app, and saving data works once the app is published.",
+        },
+        expires_at: {
+          type: "string",
+          format: "date-time",
+          description:
+            "The immutable deadline, 24 hours after the preview was created. Activity, rotation and saves never move it.",
+        },
+        failure: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["code", "retryable", "next_step"],
+              properties: {
+                code: {
+                  type: "string",
+                  enum: [
+                    "source_migration_filename_noncanonical",
+                    "source_refused",
+                    "source_configuration_missing",
+                    "source_unavailable",
+                    "admission_credits",
+                    "admission_scope",
+                    "startup_install_failed",
+                    "startup_server_not_ready",
+                    "startup_server_exited",
+                    "startup_failed",
+                    "backup_recovery",
+                    "containment",
+                    "native_auth_launch_unavailable",
+                    "native_preparing",
+                    "paid_plan_required",
+                  ],
+                },
+                retryable: { type: "boolean" },
+                next_step: { type: "string", minLength: 1, maxLength: 1200 },
+                detail: {
+                  type: "object",
+                  additionalProperties: false,
+                  description: "The refused migration files, or the refused rule and file.",
+                  properties: {
+                    paths: {
+                      type: "array",
+                      maxItems: 5,
+                      items: { type: "string", minLength: 1, maxLength: 200 },
+                    },
+                    rule: { type: "string", minLength: 1, maxLength: 200 },
+                    path: { type: "string", minLength: 1, maxLength: 200 },
+                  },
+                },
+              },
+            },
+          ],
+          description:
+            "Why the last start attempt failed, or null. A failure of an older saved version is not reported.",
+        },
+        retry_after_seconds: {
+          description:
+            "Seconds before retrying a recoverable start or calling preview_open again while the starter is prepared, or null.",
+          oneOf: [{ type: "null" }, { type: "integer", minimum: 1, maximum: 10 }],
+        },
+        next_step: {
+          type: "string",
+          description: "Retry guidance when the managed starter is still being prepared.",
+        },
+        data: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["state", "environment", "shares_data_with", "options", "pending_files"],
+              properties: {
+                state: {
+                  type: "string",
+                  enum: ["not_required", "needs_database", "migrations_pending", "ready"],
+                  description:
+                    "not_required (the app declares no database), needs_database (declared, the environment has none), migrations_pending (a saved migration file is not applied there, or no finished migration job confirms the applied names and contents) or ready.",
+                },
+                environment: { type: "string", enum: ["dev", "prod"] },
+                shares_data_with: {
+                  oneOf: [{ type: "null" }, { type: "string", enum: ["prod"] }],
+                  description: "prod when this Dev database is also Prod's, otherwise null.",
+                },
+                options: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: 2,
+                  description:
+                    "The environment sets the user may choose to apply the files in (Dev needs a Paid workspace and a Dev site, otherwise prod only); with more than one environment, call database_migrate once per environment, dev first.",
+                  items: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 2,
+                    items: { type: "string", enum: ["dev", "prod"] },
+                  },
+                },
+                pending_files: {
+                  type: "array",
+                  maxItems: 20,
+                  description:
+                    "Saved migration files the environment's database does not hold yet.",
+                  items: { type: "string", minLength: 1, maxLength: 512 },
+                },
+              },
+            },
+          ],
+          description:
+            "What the app's database holds, for information only (it never delays ready_to_show), or null until a version has been applied and its database recorded.",
         },
       },
     },
@@ -296,7 +1476,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/preview",
     summary: "Stop a project environment preview",
     description:
-      "Stops the runtime and removes its backups while preserving the stable URL. Repeat uncertain calls with the same idempotency key.",
+      "Stops the runtime and removes its backups while preserving the URL until its deadline. Repeat uncertain calls with the same idempotency key.",
     disposition: "named",
     toolNames: ["preview_stop"],
     parameters: [
@@ -332,7 +1512,20 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["id", "project_id", "environment", "status", "url", "source"],
+      required: [
+        "id",
+        "project_id",
+        "environment",
+        "status",
+        "url",
+        "source",
+        "applied_source",
+        "ready_to_show",
+        "expires_at",
+        "failure",
+        "retry_after_seconds",
+        "data",
+      ],
       properties: {
         id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
         project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
@@ -341,7 +1534,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         url: {
           type: "string",
           format: "uri",
-          description: "Stable private capability URL without an expiration time.",
+          description:
+            "Private capability URL. It stops working at expires_at; preview_open then creates a new preview with a new URL.",
         },
         source: {
           oneOf: [
@@ -351,11 +1545,143 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["sequence", "commit_sha"],
               properties: {
-                sequence: { type: "integer", minimum: 1 },
-                commit_sha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
               },
             },
           ],
+          description: "The saved version selected for this preview, or null if there is none.",
+        },
+        applied_source: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["sequence", "commit_sha"],
+              properties: {
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
+              },
+            },
+          ],
+          description:
+            "The version applied to the preview, or null if no version has been applied.",
+        },
+        ready_to_show: {
+          type: "boolean",
+          description:
+            "True when the preview is ready and its applied version has the same sequence as the saved version. The database never delays it; the preview shows the app, and saving data works once the app is published.",
+        },
+        expires_at: {
+          type: "string",
+          format: "date-time",
+          description:
+            "The immutable deadline, 24 hours after the preview was created. Activity, rotation and saves never move it.",
+        },
+        failure: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["code", "retryable", "next_step"],
+              properties: {
+                code: {
+                  type: "string",
+                  enum: [
+                    "source_migration_filename_noncanonical",
+                    "source_refused",
+                    "source_configuration_missing",
+                    "source_unavailable",
+                    "admission_credits",
+                    "admission_scope",
+                    "startup_install_failed",
+                    "startup_server_not_ready",
+                    "startup_server_exited",
+                    "startup_failed",
+                    "backup_recovery",
+                    "containment",
+                    "native_auth_launch_unavailable",
+                    "native_preparing",
+                    "paid_plan_required",
+                  ],
+                },
+                retryable: { type: "boolean" },
+                next_step: { type: "string", minLength: 1, maxLength: 1200 },
+                detail: {
+                  type: "object",
+                  additionalProperties: false,
+                  description: "The refused migration files, or the refused rule and file.",
+                  properties: {
+                    paths: {
+                      type: "array",
+                      maxItems: 5,
+                      items: { type: "string", minLength: 1, maxLength: 200 },
+                    },
+                    rule: { type: "string", minLength: 1, maxLength: 200 },
+                    path: { type: "string", minLength: 1, maxLength: 200 },
+                  },
+                },
+              },
+            },
+          ],
+          description:
+            "Why the last start attempt failed, or null. A failure of an older saved version is not reported.",
+        },
+        retry_after_seconds: {
+          description:
+            "Seconds before retrying a recoverable start or calling preview_open again while the starter is prepared, or null.",
+          oneOf: [{ type: "null" }, { type: "integer", minimum: 1, maximum: 10 }],
+        },
+        next_step: {
+          type: "string",
+          description: "Retry guidance when the managed starter is still being prepared.",
+        },
+        data: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["state", "environment", "shares_data_with", "options", "pending_files"],
+              properties: {
+                state: {
+                  type: "string",
+                  enum: ["not_required", "needs_database", "migrations_pending", "ready"],
+                  description:
+                    "not_required (the app declares no database), needs_database (declared, the environment has none), migrations_pending (a saved migration file is not applied there, or no finished migration job confirms the applied names and contents) or ready.",
+                },
+                environment: { type: "string", enum: ["dev", "prod"] },
+                shares_data_with: {
+                  oneOf: [{ type: "null" }, { type: "string", enum: ["prod"] }],
+                  description: "prod when this Dev database is also Prod's, otherwise null.",
+                },
+                options: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: 2,
+                  description:
+                    "The environment sets the user may choose to apply the files in (Dev needs a Paid workspace and a Dev site, otherwise prod only); with more than one environment, call database_migrate once per environment, dev first.",
+                  items: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 2,
+                    items: { type: "string", enum: ["dev", "prod"] },
+                  },
+                },
+                pending_files: {
+                  type: "array",
+                  maxItems: 20,
+                  description:
+                    "Saved migration files the environment's database does not hold yet.",
+                  items: { type: "string", minLength: 1, maxLength: 512 },
+                },
+              },
+            },
+          ],
+          description:
+            "What the app's database holds, for information only (it never delays ready_to_show), or null until a version has been applied and its database recorded.",
         },
       },
     },
@@ -425,7 +1751,20 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["id", "project_id", "environment", "status", "url", "source"],
+      required: [
+        "id",
+        "project_id",
+        "environment",
+        "status",
+        "url",
+        "source",
+        "applied_source",
+        "ready_to_show",
+        "expires_at",
+        "failure",
+        "retry_after_seconds",
+        "data",
+      ],
       properties: {
         id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
         project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
@@ -434,7 +1773,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         url: {
           type: "string",
           format: "uri",
-          description: "Stable private capability URL without an expiration time.",
+          description:
+            "Private capability URL. It stops working at expires_at; preview_open then creates a new preview with a new URL.",
         },
         source: {
           oneOf: [
@@ -444,11 +1784,143 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["sequence", "commit_sha"],
               properties: {
-                sequence: { type: "integer", minimum: 1 },
-                commit_sha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
               },
             },
           ],
+          description: "The saved version selected for this preview, or null if there is none.",
+        },
+        applied_source: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["sequence", "commit_sha"],
+              properties: {
+                sequence: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                commit_sha: { type: "string", pattern: "^(?!0{40}$)[0-9a-f]{40}$" },
+              },
+            },
+          ],
+          description:
+            "The version applied to the preview, or null if no version has been applied.",
+        },
+        ready_to_show: {
+          type: "boolean",
+          description:
+            "True when the preview is ready and its applied version has the same sequence as the saved version. The database never delays it; the preview shows the app, and saving data works once the app is published.",
+        },
+        expires_at: {
+          type: "string",
+          format: "date-time",
+          description:
+            "The immutable deadline, 24 hours after the preview was created. Activity, rotation and saves never move it.",
+        },
+        failure: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["code", "retryable", "next_step"],
+              properties: {
+                code: {
+                  type: "string",
+                  enum: [
+                    "source_migration_filename_noncanonical",
+                    "source_refused",
+                    "source_configuration_missing",
+                    "source_unavailable",
+                    "admission_credits",
+                    "admission_scope",
+                    "startup_install_failed",
+                    "startup_server_not_ready",
+                    "startup_server_exited",
+                    "startup_failed",
+                    "backup_recovery",
+                    "containment",
+                    "native_auth_launch_unavailable",
+                    "native_preparing",
+                    "paid_plan_required",
+                  ],
+                },
+                retryable: { type: "boolean" },
+                next_step: { type: "string", minLength: 1, maxLength: 1200 },
+                detail: {
+                  type: "object",
+                  additionalProperties: false,
+                  description: "The refused migration files, or the refused rule and file.",
+                  properties: {
+                    paths: {
+                      type: "array",
+                      maxItems: 5,
+                      items: { type: "string", minLength: 1, maxLength: 200 },
+                    },
+                    rule: { type: "string", minLength: 1, maxLength: 200 },
+                    path: { type: "string", minLength: 1, maxLength: 200 },
+                  },
+                },
+              },
+            },
+          ],
+          description:
+            "Why the last start attempt failed, or null. A failure of an older saved version is not reported.",
+        },
+        retry_after_seconds: {
+          description:
+            "Seconds before retrying a recoverable start or calling preview_open again while the starter is prepared, or null.",
+          oneOf: [{ type: "null" }, { type: "integer", minimum: 1, maximum: 10 }],
+        },
+        next_step: {
+          type: "string",
+          description: "Retry guidance when the managed starter is still being prepared.",
+        },
+        data: {
+          oneOf: [
+            { type: "null" },
+            {
+              type: "object",
+              additionalProperties: false,
+              required: ["state", "environment", "shares_data_with", "options", "pending_files"],
+              properties: {
+                state: {
+                  type: "string",
+                  enum: ["not_required", "needs_database", "migrations_pending", "ready"],
+                  description:
+                    "not_required (the app declares no database), needs_database (declared, the environment has none), migrations_pending (a saved migration file is not applied there, or no finished migration job confirms the applied names and contents) or ready.",
+                },
+                environment: { type: "string", enum: ["dev", "prod"] },
+                shares_data_with: {
+                  oneOf: [{ type: "null" }, { type: "string", enum: ["prod"] }],
+                  description: "prod when this Dev database is also Prod's, otherwise null.",
+                },
+                options: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: 2,
+                  description:
+                    "The environment sets the user may choose to apply the files in (Dev needs a Paid workspace and a Dev site, otherwise prod only); with more than one environment, call database_migrate once per environment, dev first.",
+                  items: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 2,
+                    items: { type: "string", enum: ["dev", "prod"] },
+                  },
+                },
+                pending_files: {
+                  type: "array",
+                  maxItems: 20,
+                  description:
+                    "Saved migration files the environment's database does not hold yet.",
+                  items: { type: "string", minLength: 1, maxLength: 512 },
+                },
+              },
+            },
+          ],
+          description:
+            "What the app's database holds, for information only (it never delays ready_to_show), or null until a version has been applied and its database recorded.",
         },
       },
     },
@@ -804,6 +2276,227 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
           },
         },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "organization_id",
+        "grant_id",
+        "idempotency_key",
+        "provider_organization_id",
+        "team_id",
+        "selections",
+      ],
+      properties: {
+        organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        grant_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          pattern: "^[A-Za-z0-9._:-]+$",
+          description:
+            "Identifies one mutation and its canonical request payload; only letters, digits and the characters . _ : - are accepted.",
+        },
+        provider_organization_id: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+        team_id: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+        selections: {
+          type: "array",
+          minItems: 1,
+          maxItems: 64,
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["app_name", "app_version"],
+            anyOf: [{ required: ["module_ids"] }, { required: ["endpoint_names"] }],
+            properties: {
+              app_name: {
+                type: "string",
+                pattern: "^[A-Za-z0-9_-]{1,128}$",
+                description: "A Make standard app identifier.",
+              },
+              app_version: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+              module_ids: {
+                type: "array",
+                minItems: 1,
+                maxItems: 64,
+                uniqueItems: true,
+                items: { type: "string", pattern: "^[A-Za-z0-9_.:-]{1,128}$" },
+              },
+              endpoint_names: {
+                type: "array",
+                minItems: 1,
+                maxItems: 64,
+                uniqueItems: true,
+                items: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$" },
+              },
+            },
+          },
+        },
+      },
+    },
+    operationId: "createMakeCredentialRequest",
+    method: "POST",
+    path: "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests",
+    summary: "Create a native Make Credential Request",
+    description:
+      "Uses the workspace owner's Make grant to create a private Make authorization link for selected standard app modules or Endpoints. Retry the same logical request with the same idempotency key and selections. Treat an uncertain result as pending investigation.",
+    disposition: "named",
+    toolNames: ["integration_credential_request_create"],
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["provider_organization_id", "team_id", "selections"],
+            properties: {
+              provider_organization_id: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+              team_id: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+              selections: {
+                type: "array",
+                minItems: 1,
+                maxItems: 64,
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["app_name", "app_version"],
+                  anyOf: [{ required: ["module_ids"] }, { required: ["endpoint_names"] }],
+                  properties: {
+                    app_name: {
+                      type: "string",
+                      pattern: "^[A-Za-z0-9_-]{1,128}$",
+                      description: "A Make standard app identifier.",
+                    },
+                    app_version: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                    module_ids: {
+                      type: "array",
+                      minItems: 1,
+                      maxItems: 64,
+                      uniqueItems: true,
+                      items: { type: "string", pattern: "^[A-Za-z0-9_.:-]{1,128}$" },
+                    },
+                    endpoint_names: {
+                      type: "array",
+                      minItems: 1,
+                      maxItems: 64,
+                      uniqueItems: true,
+                      items: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "organization_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "grant_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "Idempotency-Key",
+        in: "header",
+        description:
+          "Identifies one mutation and its canonical request payload; only letters, digits and the characters . _ : - are accepted.",
+        required: true,
+        schema: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9._:-]+$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["state"],
+      properties: {
+        state: { enum: ["created", "running", "uncertain", "reconnect_required"] },
+        request_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
+        provider_status: { type: "string", minLength: 1, maxLength: 64 },
+        authorization_url: {
+          type: "string",
+          format: "uri",
+          description: "Private Make link available only on create or replay.",
+        },
+        expires_at: { type: ["string", "null"], format: "date-time" },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      properties: {
+        organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        grant_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        request_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      },
+      required: ["organization_id", "grant_id", "request_id"],
+      additionalProperties: false,
+    },
+    operationId: "getMakeCredentialRequest",
+    method: "GET",
+    path: "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests/{request_id}",
+    summary: "Read native Make Credential Request status",
+    description:
+      "Reads the current Make status for the owning workspace grant. The private authorization link is available in the create response.",
+    disposition: "named",
+    toolNames: ["integration_credential_request_status"],
+    parameters: [
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "organization_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "grant_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "request_id",
+        in: "path",
+        required: true,
+        schema: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["state"],
+      properties: {
+        state: { enum: ["created", "running", "uncertain", "reconnect_required"] },
+        request_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
+        provider_status: { type: "string", minLength: 1, maxLength: 64 },
+        expires_at: { type: ["string", "null"], format: "date-time" },
       },
     },
   },
@@ -1238,69 +2931,95 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       },
     ],
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "enabled",
-        "configurationRevision",
-        "revocationEpoch",
-        "signupPolicy",
-        "canonicalOrigin",
-        "applicationName",
-        "allowedRedirectPaths",
-        "resetPasswordPath",
-        "invitationPath",
-        "readiness",
-      ],
-      properties: {
-        enabled: {
-          type: "boolean",
-          description: "Persistent Owner setting; source deployment cannot clear a pause.",
-        },
-        configurationRevision: { type: "integer", minimum: 0 },
-        revocationEpoch: { type: "integer", minimum: 0 },
-        signupPolicy: { type: "string", enum: ["open", "invite-only"] },
-        canonicalOrigin: { type: ["string", "null"], format: "uri" },
-        applicationName: { type: "string", minLength: 1, maxLength: 128 },
-        allowedRedirectPaths: {
-          type: "array",
-          minItems: 1,
-          maxItems: 16,
-          uniqueItems: true,
-          items: {
-            type: "string",
-            maxLength: 256,
-            pattern: "^/(?!/)(?!.*//)(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[A-Za-z0-9/_~.-]*$",
-            description:
-              "Absolute application path without query, fragment, percent escapes, backslashes or dot segments.",
-          },
-        },
-        resetPasswordPath: {
-          type: "string",
-          maxLength: 256,
-          pattern: "^/(?!/)(?!.*//)(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[A-Za-z0-9/_~.-]*$",
-          description:
-            "Absolute application path without query, fragment, percent escapes, backslashes or dot segments.",
-        },
-        invitationPath: {
-          type: "string",
-          maxLength: 256,
-          pattern: "^/(?!/)(?!.*//)(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[A-Za-z0-9/_~.-]*$",
-          description:
-            "Absolute application path without query, fragment, percent escapes, backslashes or dot segments.",
-        },
-        readiness: {
+      oneOf: [
+        {
           type: "object",
           additionalProperties: false,
-          required: ["paid", "sender", "origin", "storage"],
+          required: [
+            "enabled",
+            "configurationRevision",
+            "revocationEpoch",
+            "signupPolicy",
+            "canonicalOrigin",
+            "applicationName",
+            "allowedRedirectPaths",
+            "resetPasswordPath",
+            "invitationPath",
+            "readiness",
+          ],
           properties: {
-            paid: { type: "boolean" },
-            sender: { type: "boolean" },
-            origin: { type: "boolean" },
-            storage: { type: "boolean" },
+            enabled: {
+              type: "boolean",
+              description: "Persistent Owner setting; source deployment cannot clear a pause.",
+            },
+            configurationRevision: { type: "integer", minimum: 0 },
+            revocationEpoch: { type: "integer", minimum: 0 },
+            signupPolicy: { type: "string", enum: ["open", "invite-only"] },
+            canonicalOrigin: { type: ["string", "null"], format: "uri" },
+            applicationName: { type: "string", minLength: 1, maxLength: 128 },
+            allowedRedirectPaths: {
+              type: "array",
+              minItems: 1,
+              maxItems: 16,
+              uniqueItems: true,
+              items: {
+                type: "string",
+                maxLength: 256,
+                pattern:
+                  "^/(?!/)(?!.*//)(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[A-Za-z0-9/_~.-]*$",
+                description:
+                  "Absolute application path without query, fragment, percent escapes, backslashes or dot segments.",
+              },
+            },
+            resetPasswordPath: {
+              type: "string",
+              maxLength: 256,
+              pattern:
+                "^/(?!/)(?!.*//)(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[A-Za-z0-9/_~.-]*$",
+              description:
+                "Absolute application path without query, fragment, percent escapes, backslashes or dot segments.",
+            },
+            invitationPath: {
+              type: "string",
+              maxLength: 256,
+              pattern:
+                "^/(?!/)(?!.*//)(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[A-Za-z0-9/_~.-]*$",
+              description:
+                "Absolute application path without query, fragment, percent escapes, backslashes or dot segments.",
+            },
+            readiness: {
+              type: "object",
+              additionalProperties: false,
+              required: ["paid", "sender", "origin", "storage"],
+              properties: {
+                paid: { type: "boolean" },
+                sender: { type: "boolean" },
+                origin: { type: "boolean" },
+                storage: { type: "boolean" },
+              },
+            },
           },
         },
-      },
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["status", "readiness"],
+          properties: {
+            status: { type: "string", const: "not_set_up" },
+            readiness: {
+              type: "object",
+              additionalProperties: false,
+              required: ["plan", "project_approval", "sender_domain", "app_identity"],
+              properties: {
+                plan: { type: "string", enum: ["done", "missing"] },
+                project_approval: { type: "string", enum: ["done", "missing"] },
+                sender_domain: { type: "string", enum: ["done", "missing"] },
+                app_identity: { type: "string", enum: ["done", "missing"] },
+              },
+            },
+          },
+        },
+      ],
     },
   },
   {
@@ -2922,7 +4641,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       description:
-        "Short-lived credential-free redirect information for one Cloudflare OAuth authorization.",
+        "Private browser link for one Cloudflare OAuth authorization. Project DNS uses an ohmyho.st confirmation link. Application identity and workspace sender DNS use direct Cloudflare links with the initiating portal session.",
       additionalProperties: false,
       required: ["authorization_id", "authorization_url", "expires_at"],
       properties: {
@@ -2932,9 +4651,16 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
           format: "uri",
           minLength: 20,
           maxLength: 4096,
-          pattern: "^https://dash\\.cloudflare\\.com/oauth2/auth\\?",
+          pattern:
+            "^https://(?:(?:dev\\.)?app\\.ohmyho\\.st/v1/cloudflare/oauth/authorize\\?request=f1\\.[0-7][0-9A-HJKMNP-TV-Z]{25}\\.[A-Za-z0-9_-]{43}$|dash\\.cloudflare\\.com/oauth2/auth\\?)",
         },
         expires_at: { type: "string", format: "date-time" },
+        verification_code: {
+          type: "string",
+          pattern: "^[0-9A-F]{6}$",
+          description:
+            "Present for project confirmation links. Tell the DNS admin this code through a channel they trust.",
+        },
       },
     },
   },
@@ -3129,7 +4855,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/environments/{environment_id}/mail-domain-binding",
     summary: "Read project sender settings",
     description:
-      "Explicit workspace sender authority and target project authority are checked independently. Shared sending requires current verified application identity with the same registrable main domain. Receiving and mailbox routing remain separate.",
+      "Explicit workspace sender authority and target project authority are checked independently. Shared sending requires current verified application identity with the same registrable main domain. Receiving and mailbox routing remain separate. Callers without sender read access receive 404 whether or not a binding exists.",
     disposition: "named",
     toolNames: ["mail_binding_get"],
     parameters: [
@@ -3154,70 +4880,87 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       },
     ],
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "mail_domain_id",
-        "organization_id",
-        "project_id",
-        "environment_id",
-        "revision",
-        "sending",
-        "sender_addresses",
-        "default_from",
-        "default_reply_to",
-        "legacy",
-        "status",
-        "application_domain_identity",
-      ],
-      properties: {
-        mail_domain_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        environment_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        revision: { type: "integer", minimum: 1 },
-        sending: { type: "boolean" },
-        sender_addresses: {
-          type: "array",
-          maxItems: 32,
-          uniqueItems: true,
-          items: { type: "string", minLength: 3, maxLength: 254 },
-        },
-        default_from: {
-          oneOf: [{ type: "string", minLength: 3, maxLength: 254 }, { type: "null" }],
-        },
-        default_reply_to: {
-          oneOf: [{ type: "string", minLength: 3, maxLength: 254 }, { type: "null" }],
-        },
-        legacy: { type: "boolean" },
-        status: { type: "string", enum: ["active", "detached", "suspended"] },
-        application_domain_identity: {
-          oneOf: [
-            {
-              type: "object",
-              additionalProperties: false,
-              required: ["hostname", "registrable_domain", "revision", "status"],
-              properties: {
-                hostname: {
-                  type: "string",
-                  minLength: 4,
-                  maxLength: 253,
-                  pattern: "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
-                },
-                registrable_domain: {
-                  type: "string",
-                  minLength: 4,
-                  maxLength: 253,
-                  pattern: "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
-                },
-                revision: { type: "integer", minimum: 1 },
-                status: { type: "string", enum: ["pending", "verified", "expired", "revoked"] },
-              },
-            },
-            { type: "null" },
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: [
+            "mail_domain_id",
+            "organization_id",
+            "project_id",
+            "environment_id",
+            "revision",
+            "sending",
+            "sender_addresses",
+            "default_from",
+            "default_reply_to",
+            "legacy",
+            "status",
+            "application_domain_identity",
           ],
+          properties: {
+            mail_domain_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            environment_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            revision: { type: "integer", minimum: 1 },
+            sending: { type: "boolean" },
+            sender_addresses: {
+              type: "array",
+              maxItems: 32,
+              uniqueItems: true,
+              items: { type: "string", minLength: 3, maxLength: 254 },
+            },
+            default_from: {
+              oneOf: [{ type: "string", minLength: 3, maxLength: 254 }, { type: "null" }],
+            },
+            default_reply_to: {
+              oneOf: [{ type: "string", minLength: 3, maxLength: 254 }, { type: "null" }],
+            },
+            legacy: { type: "boolean" },
+            status: { type: "string", enum: ["active", "detached", "suspended"] },
+            application_domain_identity: {
+              oneOf: [
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["hostname", "registrable_domain", "revision", "status"],
+                  properties: {
+                    hostname: {
+                      type: "string",
+                      minLength: 4,
+                      maxLength: 253,
+                      pattern:
+                        "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
+                    },
+                    registrable_domain: {
+                      type: "string",
+                      minLength: 4,
+                      maxLength: 253,
+                      pattern:
+                        "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
+                    },
+                    revision: { type: "integer", minimum: 1 },
+                    status: { type: "string", enum: ["pending", "verified", "expired", "revoked"] },
+                  },
+                },
+                { type: "null" },
+              ],
+            },
+          },
         },
-      },
+        {
+          type: "object",
+          description:
+            "The caller can view the scope and the requested resource has no configuration yet.",
+          additionalProperties: false,
+          required: ["status", "next_step"],
+          properties: {
+            status: { type: "string", const: "not_set_up" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      ],
     },
   },
   {
@@ -3568,49 +5311,64 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       },
     ],
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "organization_id",
-        "project_id",
-        "hostname",
-        "registrable_domain",
-        "status",
-        "revision",
-        "challenge",
-        "verified_at",
-        "expires_at",
-      ],
-      properties: {
-        organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        hostname: {
-          type: "string",
-          minLength: 4,
-          maxLength: 253,
-          pattern: "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
-        },
-        registrable_domain: {
-          type: "string",
-          minLength: 4,
-          maxLength: 253,
-          pattern: "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
-        },
-        status: { type: "string", enum: ["pending", "verified", "expired", "revoked"] },
-        revision: { type: "integer", minimum: 1 },
-        challenge: {
+      oneOf: [
+        {
           type: "object",
           additionalProperties: false,
-          required: ["type", "name", "value"],
+          required: [
+            "organization_id",
+            "project_id",
+            "hostname",
+            "registrable_domain",
+            "status",
+            "revision",
+            "challenge",
+            "verified_at",
+            "expires_at",
+          ],
           properties: {
-            type: { type: "string", const: "TXT" },
-            name: { type: "string", minLength: 4, maxLength: 253 },
-            value: { type: "string", minLength: 16, maxLength: 255 },
+            organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            hostname: {
+              type: "string",
+              minLength: 4,
+              maxLength: 253,
+              pattern: "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
+            },
+            registrable_domain: {
+              type: "string",
+              minLength: 4,
+              maxLength: 253,
+              pattern: "^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$",
+            },
+            status: { type: "string", enum: ["pending", "verified", "expired", "revoked"] },
+            revision: { type: "integer", minimum: 1 },
+            challenge: {
+              type: "object",
+              additionalProperties: false,
+              required: ["type", "name", "value"],
+              properties: {
+                type: { type: "string", const: "TXT" },
+                name: { type: "string", minLength: 4, maxLength: 253 },
+                value: { type: "string", minLength: 16, maxLength: 255 },
+              },
+            },
+            verified_at: { oneOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+            expires_at: { type: "string", format: "date-time" },
           },
         },
-        verified_at: { oneOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
-        expires_at: { type: "string", format: "date-time" },
-      },
+        {
+          type: "object",
+          description:
+            "The caller can view the scope and the requested resource has no configuration yet.",
+          additionalProperties: false,
+          required: ["status", "next_step"],
+          properties: {
+            status: { type: "string", const: "not_set_up" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      ],
     },
   },
   {
@@ -4028,7 +5786,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       description:
-        "Short-lived credential-free redirect information for one Cloudflare OAuth authorization.",
+        "Private browser link for one Cloudflare OAuth authorization. Project DNS uses an ohmyho.st confirmation link. Application identity and workspace sender DNS use direct Cloudflare links with the initiating portal session.",
       additionalProperties: false,
       required: ["authorization_id", "authorization_url", "expires_at"],
       properties: {
@@ -4038,9 +5796,16 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
           format: "uri",
           minLength: 20,
           maxLength: 4096,
-          pattern: "^https://dash\\.cloudflare\\.com/oauth2/auth\\?",
+          pattern:
+            "^https://(?:(?:dev\\.)?app\\.ohmyho\\.st/v1/cloudflare/oauth/authorize\\?request=f1\\.[0-7][0-9A-HJKMNP-TV-Z]{25}\\.[A-Za-z0-9_-]{43}$|dash\\.cloudflare\\.com/oauth2/auth\\?)",
         },
         expires_at: { type: "string", format: "date-time" },
+        verification_code: {
+          type: "string",
+          pattern: "^[0-9A-F]{6}$",
+          description:
+            "Present for project confirmation links. Tell the DNS admin this code through a channel they trust.",
+        },
       },
     },
   },
@@ -5068,6 +6833,52 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         },
         organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
         name: { type: "string", minLength: 1, maxLength: 64 },
+        permissions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 33,
+          uniqueItems: true,
+          description:
+            'Optional non-empty subset of grantable product permissions to narrow this token (for example `["runtime:use"]` for local development against Dev). Omit to grant the default user-token set. `api-keys:manage` is never grantable.',
+          items: {
+            type: "string",
+            enum: [
+              "feedback:create",
+              "credits:read",
+              "billing:manage",
+              "projects:create",
+              "projects:read",
+              "projects:write",
+              "projects:dev-access",
+              "projects:rollback-plan",
+              "projects:rollback",
+              "projects:promote-plan",
+              "projects:promote",
+              "projects:delete-plan",
+              "projects:delete",
+              "sources:link",
+              "sources:read",
+              "deployments:plan",
+              "deployments:create",
+              "deployments:read",
+              "operations:read",
+              "operations:reconcile",
+              "logs:read",
+              "integrations:read",
+              "integrations:manage",
+              "auth:read",
+              "auth:manage",
+              "secrets:read",
+              "secrets:write",
+              "secrets:delete",
+              "audit:read",
+              "mail-domains:read",
+              "mail-domains:use",
+              "mail-domains:admin",
+              "runtime:use",
+            ],
+          },
+        },
       },
     },
     operationId: "createUserApiKey",
@@ -5088,7 +6899,55 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             type: "object",
             additionalProperties: false,
             required: ["name"],
-            properties: { name: { type: "string", minLength: 1, maxLength: 64 } },
+            properties: {
+              name: { type: "string", minLength: 1, maxLength: 64 },
+              permissions: {
+                type: "array",
+                minItems: 1,
+                maxItems: 33,
+                uniqueItems: true,
+                description:
+                  'Optional non-empty subset of grantable product permissions to narrow this token (for example `["runtime:use"]` for local development against Dev). Omit to grant the default user-token set. `api-keys:manage` is never grantable.',
+                items: {
+                  type: "string",
+                  enum: [
+                    "feedback:create",
+                    "credits:read",
+                    "billing:manage",
+                    "projects:create",
+                    "projects:read",
+                    "projects:write",
+                    "projects:dev-access",
+                    "projects:rollback-plan",
+                    "projects:rollback",
+                    "projects:promote-plan",
+                    "projects:promote",
+                    "projects:delete-plan",
+                    "projects:delete",
+                    "sources:link",
+                    "sources:read",
+                    "deployments:plan",
+                    "deployments:create",
+                    "deployments:read",
+                    "operations:read",
+                    "operations:reconcile",
+                    "logs:read",
+                    "integrations:read",
+                    "integrations:manage",
+                    "auth:read",
+                    "auth:manage",
+                    "secrets:read",
+                    "secrets:write",
+                    "secrets:delete",
+                    "audit:read",
+                    "mail-domains:read",
+                    "mail-domains:use",
+                    "mail-domains:admin",
+                    "runtime:use",
+                  ],
+                },
+              },
+            },
           },
         },
       },
@@ -5802,7 +7661,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/cloudflare/oauth/callback",
     summary: "Complete one Cloudflare DNS authorization",
     description:
-      "Successful callbacks require code and state and complete one previously authenticated project authorization, only in a browser signed in to the portal as the user who started it; without that session the callback answers a confirmation problem and consumes nothing. Provider rejection instead supplies error and optional error_description, error_uri and state; it returns a static actionable problem without completing authorization or reflecting provider input. Success and error parameters cannot be combined. This callback grants no general unauthenticated product access.",
+      "Successful callbacks require code and state. A project DNS authorization completes in the same browser that confirmed the ohmyho.st handoff, with no ohmyho.st sign-in required. The exchange uses S256 PKCE. A missing or invalid browser confirmation consumes nothing. The project callback explains whether to reopen the same link, request a new link, or revoke the Cloudflare authorization after a failed cleanup. Separate application identity and workspace sender authorizations require the initiating user's portal session. Provider rejection instead supplies error and optional error_description, error_uri and state; it returns a static actionable problem without completing authorization or reflecting provider input. Success and error parameters cannot be combined. This callback grants no general unauthenticated product access.",
     disposition: "excluded",
     toolNames: [],
     reason: "Browser OAuth callback; use the existing protected DNS authorization workflow.",
@@ -5831,7 +7690,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/me",
     summary: "Get the current authenticated identity",
     description:
-      "Returns the stable ohmyhost actor, the current user's or API-key owner's email, and the credential's organization scope with current display names. Machine-to-machine credentials have a null email. Organizations match organization_ids in the same order.",
+      "Returns the stable ohmyhost actor, the current user's or API-key owner's email, and the credential's organization scope with current display names. Machine-to-machine credentials have a null email. Organizations match organization_ids in the same order. Each workspace includes plan and remaining credits when authorized and available. Includes first-app guidance when the caller can read projects and has none in scope.",
     disposition: "named",
     toolNames: ["identity_get"],
     parameters: [
@@ -5850,6 +7709,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["actor_id", "email", "organization_ids", "organizations"],
       properties: {
+        next_step: {
+          type: "string",
+          description:
+            "First-app guidance when the caller can read projects and has none in scope.",
+        },
+        say_to_user: { type: "string" },
         actor_id: { type: "string", minLength: 1, maxLength: 256 },
         email: {
           type: ["string", "null"],
@@ -5867,7 +7732,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         },
         organizations: {
           type: "array",
-          description: "Current names for exactly the organization_ids scope, in the same order.",
+          description:
+            "Current names for exactly the organization_ids scope, in the same order, plus effective plan and available credits where the caller can read the workspace account.",
           items: {
             type: "object",
             additionalProperties: false,
@@ -5881,6 +7747,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 pattern: "^(?![\\s\\S]*[\\u0000-\\u001F\\u007F])\\S(?:[\\s\\S]*\\S)?(?![\\s\\S])",
                 description:
                   "Current organization display name without surrounding whitespace or ASCII control characters.",
+              },
+              plan: { type: "string", enum: ["free", "paid"] },
+              remaining_credits_micros: {
+                type: "string",
+                pattern: "^(0|[1-9][0-9]{0,18})$",
+                description: "Available credits in millionths, after open reservations.",
               },
             },
           },
@@ -6440,9 +8312,9 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     operationId: "configureBillingRecharge",
     method: "PUT",
     path: "/v1/organizations/{organization_id}/billing/recharge",
-    summary: "Enable or disable explicitly authorized auto-recharge",
+    summary: "Enable or disable auto-recharge",
     description:
-      "Owner-only. An agent must obtain explicit approval for off-session charges and the gross monthly spending cap before enabling. Each refill costs USD 9 before tax for 1000 top-up credits when available credits fall below 100. Active Paid access is required to enable recharge and initiate a payment; bought credits never expire, also after a downgrade to Free. A saved Stripe card is required; follow setup_url if returned. Current revision prevents stale edits; retry the original Idempotency-Key and payload after uncertainty. Disable prevents new charge initiation; already initiated payments may complete. No subscription or Paid features are created.",
+      "Owner-only. Enabling records the Owner's consent to off-session charges and the gross monthly spending cap. Each refill costs USD 9 before tax for 1000 top-up credits when available credits fall below 100. Active Paid access is required to enable recharge and initiate a payment; bought credits never expire, also after a downgrade to Free. A saved Stripe card is required; follow setup_url if returned. Current revision prevents stale edits; retry the original Idempotency-Key and payload after uncertainty. Disable prevents new charge initiation; already initiated payments may complete. No subscription or Paid features are created.",
     disposition: "named",
     toolNames: ["billing_recharge_configure"],
     requestBody: {
@@ -6863,6 +8735,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -6890,7 +8774,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -6906,6 +8790,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -6926,6 +8811,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -7066,6 +8953,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -7147,7 +9098,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                   additionalProperties: false,
                   required: ["reason", "file"],
                   description:
-                    "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                    "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
                   properties: {
                     reason: {
                       type: "string",
@@ -7168,6 +9119,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                   enum: [
                     "operation_failed",
                     "operation_abandoned",
+                    "native_auth_launch_unavailable",
                     "authorization_changed",
                     "source_commit_conflict",
                     "source_snapshot_invalid",
@@ -7188,6 +9140,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                     "database_compute_plan_changed",
                     "database_compute_rejected",
                     "database_migration_failed",
+                    "database_migrate_failed",
+                    "database_migrate_unavailable",
                     "insufficient_organization_credits",
                     "project_budget_exceeded",
                     "paid_plan_required",
@@ -7577,7 +9531,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects",
     summary: "List projects visible to the current authenticated identity",
     description:
-      "Returns a stable ULID-ordered page across only the caller's authorized organizations. A session that selected no workspace can see nothing and returns organization_required (409) instead of an empty page; select a workspace and repeat.",
+      "Returns a stable ULID-ordered page across only the caller's authorized organizations. A session that selected no workspace can see nothing and returns organization_required (409) instead of an empty page; select a workspace and repeat. An empty initial page includes first-app guidance.",
     disposition: "named",
     toolNames: ["project_list"],
     parameters: [
@@ -7608,6 +9562,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["items"],
       properties: {
+        next_step: { type: "string", description: "First-app guidance on an empty initial page." },
+        say_to_user: { type: "string" },
         items: {
           type: "array",
           items: {
@@ -7659,19 +9615,19 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       type: "object",
       description: "Phase 1 project creation request. The server assigns resource identifiers.",
       additionalProperties: false,
-      required: ["idempotency_key", "organization_id", "name"],
+      required: ["name"],
       properties: {
         idempotency_key: {
           type: "string",
           minLength: 1,
           maxLength: 128,
-          description: "Identifies one mutation and its canonical request payload.",
+          description:
+            "Omit to use a new server-generated key per request. A retry without a key may create a second project.",
         },
         include_development_environment: {
           type: "boolean",
-          default: true,
           description:
-            "Set false to create only Prod; Dev can be added later. Omission preserves existing Dev and Prod creation behavior.",
+            "Defaults to false on Free and true on Paid. Set false to create only Prod. Explicitly requesting Dev requires Paid.",
         },
         source: {
           type: "object",
@@ -7682,7 +9638,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             template: { type: "string", enum: ["vite-react", "empty"] },
           },
         },
-        organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        organization_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description:
+            "Workspace to create in. Omit when the caller has exactly one visible workspace.",
+        },
         data_mode: {
           type: "string",
           enum: ["shared", "isolated"],
@@ -7706,7 +9667,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects",
     summary: "Create a project",
     description:
-      "Atomically records the project and a durable operation for asynchronous processing. The accepted answer and an identical idempotent replay both return the new project_id.",
+      "Atomically records the project and a durable operation. A single visible workspace is selected automatically. With zero or several workspaces, supply organization_id. The accepted answer and an identical replay with the same key both return the new project_id.",
     disposition: "named",
     toolNames: ["project_create"],
     requestBody: {
@@ -7718,13 +9679,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             description:
               "Phase 1 project creation request. The server assigns resource identifiers.",
             additionalProperties: false,
-            required: ["organization_id", "name"],
+            required: ["name"],
             properties: {
               include_development_environment: {
                 type: "boolean",
-                default: true,
                 description:
-                  "Set false to create only Prod; Dev can be added later. Omission preserves existing Dev and Prod creation behavior.",
+                  "Defaults to false on Free and true on Paid. Set false to create only Prod. Explicitly requesting Dev requires Paid.",
               },
               source: {
                 type: "object",
@@ -7735,7 +9695,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                   template: { type: "string", enum: ["vite-react", "empty"] },
                 },
               },
-              organization_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+              organization_id: {
+                type: "string",
+                pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+                description:
+                  "Workspace to create in. Omit when the caller has exactly one visible workspace.",
+              },
               data_mode: {
                 type: "string",
                 enum: ["shared", "isolated"],
@@ -7772,8 +9737,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       {
         name: "Idempotency-Key",
         in: "header",
-        description: "Identifies one mutation and its canonical request payload.",
-        required: true,
+        description:
+          "Omit to use a new server-generated key per request. A retry without a key may create a second project.",
         schema: { type: "string", minLength: 1, maxLength: 128 },
       },
     ],
@@ -7789,6 +9754,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         created_at: { type: "string", format: "date-time" },
         updated_at: { type: "string", format: "date-time" },
         project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        next_step: {
+          type: "string",
+          description:
+            "How to show a managed starter with preview_open or continue setting up source.",
+        },
+        say_to_user: { type: "string" },
       },
     },
   },
@@ -7957,6 +9928,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -7984,7 +9967,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -8000,6 +9983,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -8020,6 +10004,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -8160,6 +10146,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -8336,7 +10386,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/environments/dev",
     summary: "Add Dev to a production-only project",
     description:
-      "Creates a Dev environment without changing Prod. Shared data reuses the current Prod data assignment; isolated data receives its own assignment. An identical idempotent retry returns the original accepted operation. Projects that already have Dev return development_environment_exists.",
+      "Requires a Paid workspace. Shared data reuses the current Prod data assignment; isolated data receives its own assignment. An identical idempotent retry returns the original accepted operation. Projects that already have Dev return development_environment_exists.",
     disposition: "named",
     toolNames: ["project_development_add"],
     requestBody: {
@@ -8377,6 +10427,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -8404,7 +10466,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -8420,6 +10482,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -8440,6 +10503,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -8580,6 +10645,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -8698,6 +10827,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                     "updated_at",
                   ],
                   properties: {
+                    usual_duration_seconds: {
+                      type: "integer",
+                      const: 60,
+                      description: "Usual preparation time on a pending source read.",
+                    },
+                    next_step: {
+                      type: "string",
+                      minLength: 1,
+                      maxLength: 500,
+                      description:
+                        "Pending source guidance on polling the original initialization.",
+                    },
                     provider: { type: "string", const: "github" },
                     installation_id: { type: "string", pattern: "^[1-9][0-9]*$", maxLength: 20 },
                     repository_full_name: {
@@ -8728,6 +10869,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                     "updated_at",
                   ],
                   properties: {
+                    usual_duration_seconds: {
+                      type: "integer",
+                      const: 60,
+                      description: "Usual preparation time on a pending source read.",
+                    },
+                    next_step: {
+                      type: "string",
+                      minLength: 1,
+                      maxLength: 500,
+                      description:
+                        "Pending source guidance on polling the original initialization.",
+                    },
                     initialization_operation_id: {
                       type: "string",
                       pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -8834,6 +10987,14 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                   format: "uri",
                   pattern: "^https://",
                 },
+                next_step: {
+                  type: "string",
+                  description: "How to verify the active live site at its public URL.",
+                },
+                say_to_user: {
+                  type: "string",
+                  description: "User-facing guidance that includes the active live site URL.",
+                },
                 created_at: { type: "string", format: "date-time" },
                 updated_at: { type: "string", format: "date-time" },
               },
@@ -8861,6 +11022,30 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             { type: "null" },
           ],
         },
+        expected_dev_url: {
+          description:
+            "Deterministic Dev gateway address this project will receive once deployed, or null when the project has no Dev environment.",
+          oneOf: [
+            {
+              type: "string",
+              format: "uri",
+              pattern: "^https://dev-[a-z0-9]+(?:-[a-z0-9]+){0,4}\\.(?:dev\\.)?check\\.omh\\.st$",
+            },
+            { type: "null" },
+          ],
+        },
+        expected_prod_url: {
+          description:
+            "Deterministic Prod gateway address this project will receive once deployed.",
+          oneOf: [
+            {
+              type: "string",
+              format: "uri",
+              pattern: "^https://[a-z0-9]+(?:-[a-z0-9]+){0,4}\\.(?:dev\\.)?check\\.omh\\.st$",
+            },
+            { type: "null" },
+          ],
+        },
         latest_operation: {
           oneOf: [
             {
@@ -8870,6 +11055,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["id", "state", "created_at", "updated_at"],
               properties: {
+                next_step: {
+                  type: "string",
+                  maxLength: 500,
+                  description:
+                    "How to verify a successful Prod deployment at its public URL, when applicable.",
+                },
+                say_to_user: {
+                  type: "string",
+                  maxLength: 500,
+                  description:
+                    "User-facing guidance that includes the public URL of a successful Prod deployment.",
+                },
                 blocking_operation_id: {
                   type: "string",
                   pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -8900,7 +11097,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                       additionalProperties: false,
                       required: ["reason", "file"],
                       description:
-                        "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                        "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
                       properties: {
                         reason: {
                           type: "string",
@@ -8921,6 +11118,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                       enum: [
                         "operation_failed",
                         "operation_abandoned",
+                        "native_auth_launch_unavailable",
                         "authorization_changed",
                         "source_commit_conflict",
                         "source_snapshot_invalid",
@@ -8941,6 +11139,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                         "database_compute_plan_changed",
                         "database_compute_rejected",
                         "database_migration_failed",
+                        "database_migrate_failed",
+                        "database_migrate_unavailable",
                         "insufficient_organization_credits",
                         "project_budget_exceeded",
                         "paid_plan_required",
@@ -9090,6 +11290,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                     },
                     observed_at: { type: "string", format: "date-time" },
                     suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+                    code: { type: "string", const: "reconciliation_required" },
+                    failing_step: {
+                      type: "string",
+                      enum: [
+                        "provider_verification",
+                        "workflow_execution",
+                        "dispatch",
+                        "workflow_recovery",
+                      ],
+                    },
+                    cause: {
+                      type: "string",
+                      enum: [
+                        "provider_observation_uncertain",
+                        "workflow_ended",
+                        "delivery_unconfirmed",
+                        "unknown",
+                      ],
+                    },
+                    can_reconcile: {
+                      type: "boolean",
+                      description:
+                        "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+                    },
+                  },
+                },
+                work: {
+                  type: "object",
+                  description:
+                    "Current work on an operation status read. Usual duration is an estimate in seconds.",
+                  additionalProperties: false,
+                  required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+                  properties: {
+                    kind: {
+                      type: "string",
+                      enum: [
+                        "project_create",
+                        "development_environment_add",
+                        "project_handle_change",
+                        "deployment",
+                        "deployment_promotion",
+                        "deployment_rollback",
+                        "source_link",
+                        "source_initialize",
+                        "source_save",
+                        "project_delete",
+                        "project_data_change",
+                        "database_compute_change",
+                        "database_migration",
+                        "database_write",
+                        "project_recovery",
+                        "other",
+                      ],
+                    },
+                    step: {
+                      type: "string",
+                      pattern: "^[a-z][a-z_]{0,63}$",
+                      description:
+                        "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+                    },
+                    age_seconds: { type: "integer", minimum: 0 },
+                    usual_duration_seconds: { type: "integer", minimum: 1 },
+                    wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+                    next_step: { type: "string", minLength: 1, maxLength: 500 },
                   },
                 },
               },
@@ -9815,7 +12079,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/source:link",
     summary: "Link a GitHub source repository",
     description:
-      "Uses the workspace GitHub connection to admit a source-link operation without another browser authorization or a build. The caller must have current sources:link permission and the connected installation must cover the repository. If the workspace is not connected, run github connect first; if repository access is missing, update the installation through its settings URL. Repeat identical arguments and key after uncertainty.",
+      "Uses the workspace GitHub connection to admit a source-link operation without another browser authorization or a build. The caller must have current sources:link permission and the connected installation must cover the repository. If the workspace is not connected, run github connect first; if repository access is missing, update the installation through its settings URL. A project bound to managed source returns 409 source_switch_unsupported once the link reaches Core. Repeat identical arguments and key after uncertainty.",
     disposition: "named",
     toolNames: ["source_link"],
     requestBody: {
@@ -9874,6 +12138,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -9901,7 +12177,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -9917,6 +12193,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -9937,6 +12214,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -10077,6 +12356,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -10147,6 +12490,17 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             "updated_at",
           ],
           properties: {
+            usual_duration_seconds: {
+              type: "integer",
+              const: 60,
+              description: "Usual preparation time on a pending source read.",
+            },
+            next_step: {
+              type: "string",
+              minLength: 1,
+              maxLength: 500,
+              description: "Pending source guidance on polling the original initialization.",
+            },
             provider: { type: "string", const: "github" },
             installation_id: { type: "string", pattern: "^[1-9][0-9]*$", maxLength: 20 },
             repository_full_name: {
@@ -10175,6 +12529,17 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             "updated_at",
           ],
           properties: {
+            usual_duration_seconds: {
+              type: "integer",
+              const: 60,
+              description: "Usual preparation time on a pending source read.",
+            },
+            next_step: {
+              type: "string",
+              minLength: 1,
+              maxLength: 500,
+              description: "Pending source guidance on polling the original initialization.",
+            },
             source_connection_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
             source_generation: { type: "integer", minimum: 1, maximum: 2147483646 },
             provider: { type: "string", const: "github" },
@@ -10207,6 +12572,17 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             "updated_at",
           ],
           properties: {
+            usual_duration_seconds: {
+              type: "integer",
+              const: 60,
+              description: "Usual preparation time on a pending source read.",
+            },
+            next_step: {
+              type: "string",
+              minLength: 1,
+              maxLength: 500,
+              description: "Pending source guidance on polling the original initialization.",
+            },
             initialization_operation_id: {
               type: "string",
               pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -10307,6 +12683,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -10334,7 +12722,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -10350,6 +12738,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -10370,6 +12759,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -10510,6 +12901,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -10939,6 +13394,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -10966,7 +13433,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -10982,6 +13449,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -11002,6 +13470,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -11142,6 +13612,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -11237,6 +13771,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -11264,7 +13810,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -11280,6 +13826,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -11300,6 +13847,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -11440,6 +13989,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -11545,6 +14158,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -11572,7 +14197,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -11588,6 +14213,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -11608,6 +14234,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -11748,6 +14376,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -12085,6 +14777,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -12112,7 +14816,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -12128,6 +14832,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -12148,6 +14853,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -12288,6 +14995,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -12426,6 +15197,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -12453,7 +15236,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -12469,6 +15252,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -12489,6 +15273,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -12629,6 +15415,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -12836,7 +15686,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/cloudflare-dns/authorization",
     summary: "Start project-scoped Cloudflare DNS authorization",
     description:
-      "Creates or replays one short-lived authorization URL for the customer Cloudflare zone bound to the project's Paid domain. Pending requests replay the original handoff. Expired or consumed requests return cloudflare_authorization_closed (409); read current DNS authorization status and reuse a valid matching grant, or request a fresh authorization with a new key. No provider credential is returned.",
+      "Creates or replays one private 24-hour ohmyho.st confirmation link for the exact customer Cloudflare zone bound to the project's proven Paid hostname or declared mail sender. The requester needs a verified ohmyho.st account email. Send the link privately and tell the DNS administrator the verification code through a channel they trust. The admin checks the verified requester and code, then approves at Cloudflare in the same browser without an ohmyho.st session. Pending requests replay the original handoff. Expired or consumed requests return cloudflare_authorization_closed (409); read current DNS authorization status and reuse a valid matching grant, or request a fresh authorization with a new key. No provider credential is returned.",
     disposition: "named",
     toolNames: ["domain_cloudflare_authorize"],
     requestBody: {
@@ -12885,7 +15735,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     outputSchema: {
       type: "object",
       description:
-        "Short-lived credential-free redirect information for one Cloudflare OAuth authorization.",
+        "Private browser link for one Cloudflare OAuth authorization. Project DNS uses an ohmyho.st confirmation link. Application identity and workspace sender DNS use direct Cloudflare links with the initiating portal session.",
       additionalProperties: false,
       required: ["authorization_id", "authorization_url", "expires_at"],
       properties: {
@@ -12895,9 +15745,16 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
           format: "uri",
           minLength: 20,
           maxLength: 4096,
-          pattern: "^https://dash\\.cloudflare\\.com/oauth2/auth\\?",
+          pattern:
+            "^https://(?:(?:dev\\.)?app\\.ohmyho\\.st/v1/cloudflare/oauth/authorize\\?request=f1\\.[0-7][0-9A-HJKMNP-TV-Z]{25}\\.[A-Za-z0-9_-]{43}$|dash\\.cloudflare\\.com/oauth2/auth\\?)",
         },
         expires_at: { type: "string", format: "date-time" },
+        verification_code: {
+          type: "string",
+          pattern: "^[0-9A-F]{6}$",
+          description:
+            "Present for project confirmation links. Tell the DNS admin this code through a channel they trust.",
+        },
       },
     },
   },
@@ -13012,7 +15869,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/handle",
     summary: "Move a project to a chosen address",
     description:
-      "Starts a durable operation that re-publishes the project's Dev and Prod gateways at the chosen address and stores it only once both serve it. The previous address stops answering and returns to the pool for any project to claim. Ask GET /v1/project-handles/{handle} first; a taken, unusable or unchanged address is refused before any gateway moves, and a project with an operation in flight is refused until it finishes.",
+      "Starts a durable operation that re-publishes the project's Dev and Prod gateways at the chosen address and stores it only once both serve it. The previous address stops answering and is held for 30 days against other organizations; the same organization may take it back at once. Ask GET /v1/project-handles/{handle} first; a taken, unusable or unchanged address is refused before any gateway moves, and a project with an operation in flight is refused until it finishes.",
     disposition: "named",
     toolNames: ["project_handle_set"],
     requestBody: {
@@ -13074,6 +15931,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -13101,7 +15970,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -13117,6 +15986,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -13137,6 +16007,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -13277,6 +16149,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -13340,6 +16276,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -13367,7 +16315,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -13383,6 +16331,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -13403,6 +16352,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -13543,6 +16494,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -13667,7 +16682,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/paid-domain",
     summary: "Apply one Paid customer-owned hostname",
     description:
-      "Requires Paid access (a Stripe period or a grant) or, for a Free workspace, a project that currently shows the powered-by flag, and no expired credit-exhaustion grace. Returns paid_plan_required otherwise, or insufficient_organization_credits after seven days with no available credits, without provider mutation. Top-ups lift a credit-exhaustion block but never start or extend Paid access. Without an active Prod deployment, apply declares the hostname as awaiting_deployment, enabling Cloudflare consent without provider resources, DNS changes or domain charges. After a successful Prod deployment, replay the same hostname and idempotency key to activate it. A key already used for this connection returns idempotency_key_reused (409) when its request changed or its connection has since ended. The same member's fresh key for this hostname's live connection is answered with that connection as it stands and provisions nothing; only the original key activates an awaiting_deployment connection. A fresh key for another hostname, or for a connection another member configured, answers domain_already_configured (409); the project's one connection must be deleted first to replace it. A connection still being deleted answers domain_deleting (409) until its deletion finishes.",
+      "Requires Paid access (a Stripe period or a grant) or, for a Free workspace, a project that currently shows the powered-by flag, and no expired credit-exhaustion grace. Returns paid_plan_required otherwise, or insufficient_organization_credits after seven days with no available credits, without provider mutation. Top-ups lift a credit-exhaustion block but never start or extend Paid access. Without an active Prod deployment, apply declares the hostname as awaiting_deployment, enabling Cloudflare consent without provider resources, DNS changes or domain charges. DNS authorization and publishing the live site are separate customer decisions. Ask before starting a Prod deployment. Once Prod is healthy, replay the same hostname and idempotency key to activate it. A key already used for this connection returns idempotency_key_reused (409) when its request changed or its connection has since ended. The same member's fresh key for this hostname's live connection is answered with that connection as it stands and provisions nothing; only the original key activates an awaiting_deployment connection. A fresh key for another hostname, or for a connection another member configured, answers domain_already_configured (409); the project's one connection must be deleted first to replace it. A connection still being deleted answers domain_deleting (409) until its deletion finishes.",
     disposition: "named",
     toolNames: ["domain_paid_apply"],
     requestBody: {
@@ -14049,7 +17064,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/deployments:plan",
     summary: "Plan a deployment",
     description:
-      "Resolves immutable inputs and estimates effects without provider mutation or billable work. An omitted `environment` selects Dev when it exists, otherwise Prod. A Prod plan builds straight into Prod, including for a project with shared data; database migrations then affect both environments when Dev exists. Managed mail requires a confirmed Paid service period; it is checked again before build reservation. Selecting the managed Better Auth bridge does not require managed mail or Paid access. An old sender configuration is not Paid authority. A commit the platform does not admit answers 409 with a nonretryable problem code; for framework_conversion_required, detail is a fixed catalog sentence that names the file, the rule and the required change whenever the refusal is typed.",
+      "Resolves immutable inputs and estimates effects without provider mutation or billable work. An omitted `environment` selects Dev when it exists, otherwise Prod. A Prod plan builds straight into Prod, including for a project with shared data; database migrations then affect both environments when Dev exists. Managed mail requires a confirmed Paid service period; it is checked again before build reservation. Selecting the managed Better Auth bridge does not require managed mail or Paid access. An old sender configuration is not Paid authority. Native Auth requires rollout approval for this workspace and project; a missing approval returns 409 native_auth_launch_unavailable before a build is reserved. A source refusal returns a nonretryable 409 with suggested_action. A missing or changed planning source returns deployment_source_not_ready or deployment_source_changed. GitHub installation access can be refused with github_source_access_denied. An archive exceeding inspection limits returns source_archive_too_large. Unsupported tar structure returns source_archive_unsupported. Temporary provider failures, incomplete or corrupt gzip downloads, and an exceeded 27-second server planning deadline return a retryable 503. For framework_conversion_required, detail names the rule when the refusal is typed. An invalid ohmyhost.yaml includes configuration_diagnostic and, when its framework and package manager are identified, valid_example. For source_syntax_error, detail names the file and its one-based line and column without including a source excerpt.",
     disposition: "named",
     toolNames: ["deployment_plan"],
     requestBody: {
@@ -14156,6 +17171,14 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
           format: "uri",
           pattern: "^https://",
         },
+        next_step: {
+          type: "string",
+          description: "How to publish the planned live site and verify the returned URL.",
+        },
+        say_to_user: {
+          type: "string",
+          description: "User-facing guidance that includes the planned live site URL.",
+        },
         resource_effects: {
           type: "array",
           items: { type: "string", minLength: 1, maxLength: 512 },
@@ -14226,7 +17249,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/deployments",
     summary: "Create a deployment",
     description:
-      "Reserves the quoted build credits from the shared organization pool and starts the exact reviewed plan as one durable operation. Insufficient available credits or an explicit project stop budget rejects before operation creation or provider work. Repeating the accepted request never reserves twice.",
+      "Reserves the quoted build credits from the shared organization pool and starts the exact reviewed plan as one durable operation. Insufficient available credits or an explicit project stop budget rejects before operation creation or provider work. Repeating the accepted request never reserves twice. Native Auth rollout access is checked again before accepting a new request. A pre-provider loss of access during initial Native setup ends the operation with native_auth_launch_unavailable.",
     disposition: "named",
     toolNames: ["deployment_create"],
     requestBody: {
@@ -14272,6 +17295,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -14299,7 +17334,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -14315,6 +17350,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -14335,6 +17371,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -14475,6 +17513,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -14596,6 +17698,14 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 format: "uri",
                 pattern: "^https://",
               },
+              next_step: {
+                type: "string",
+                description: "How to verify the active live site at its public URL.",
+              },
+              say_to_user: {
+                type: "string",
+                description: "User-facing guidance that includes the active live site URL.",
+              },
               created_at: { type: "string", format: "date-time" },
               updated_at: { type: "string", format: "date-time" },
             },
@@ -14700,6 +17810,14 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
           format: "uri",
           pattern: "^https://",
         },
+        next_step: {
+          type: "string",
+          description: "How to verify the active live site at its public URL.",
+        },
+        say_to_user: {
+          type: "string",
+          description: "User-facing guidance that includes the active live site URL.",
+        },
         created_at: { type: "string", format: "date-time" },
         updated_at: { type: "string", format: "date-time" },
       },
@@ -14729,7 +17847,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     method: "GET",
     path: "/v1/projects/{project_id}/deployments/{deployment_id}/logs",
     summary: "List normalized deployment diagnostics",
-    description: "List normalized deployment diagnostics",
+    description:
+      "CPU_LIMIT_EXCEEDED records a matching Cloudflare Tail CPU outcome. The gateway returns HTTP 503 for a dispatch resource limit. RUNTIME_RESOURCE_LIMIT_EXCEEDED reports a possible CPU or memory limit in the deployment log. Either code can include a known literal path without a query string.",
     disposition: "named",
     toolNames: ["deployment_logs"],
     parameters: [
@@ -14779,7 +17898,12 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               code: { type: "string", pattern: "^[A-Z][A-Z0-9_]{1,63}$" },
               message: { type: "string", pattern: "^[A-Z][A-Z0-9_]{1,127}$" },
               exception_class: { type: "string", maxLength: 128 },
-              file: { type: "string", maxLength: 512 },
+              file: {
+                type: "string",
+                maxLength: 512,
+                description:
+                  "The diagnostic may identify a file without a line or column. Unavailable coordinates are omitted.",
+              },
               line: { type: "integer", minimum: 1 },
               column: { type: "integer", minimum: 0 },
               route: { type: "string", maxLength: 512 },
@@ -14791,7 +17915,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 minLength: 1,
                 maxLength: 16384,
                 description:
-                  "The customer's own output with control characters removed before storage: on BUILD_FAILED the tail of the install/build output (newest lines last), on HEALTH_CHECK_FAILED the head of the body the health check was answered with (at most 4096 characters, never a header). A running application holds its environment's secrets and this answer is not scanned for them, so, like a query of the project's database, a HEALTH_CHECK_FAILED excerpt is returned only to an owner of the project; never answer a health check with a secret.",
+                  "Diagnostic output with control characters removed before storage. On BUILD_FAILED this is the tail of the install/build log (newest lines last), which may include a platform packaging diagnostic. On HEALTH_CHECK_FAILED this is the head of the body the health check was answered with (at most 4096 characters, never a header). A running application holds its environment's secrets and this answer is not scanned for them, so, like a query of the project's database, a HEALTH_CHECK_FAILED excerpt is returned only to an owner of the project; never answer a health check with a secret.",
               },
               excerpt_truncated: {
                 type: "boolean",
@@ -14803,7 +17927,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 minimum: 100,
                 maximum: 599,
                 description:
-                  "The HTTP status the health check was answered with; present only on HEALTH_CHECK_FAILED. The probe is a cookieless GET of route that follows no redirect, so a 3xx is unhealthy too.",
+                  "The HTTP status returned on HEALTH_CHECK_FAILED (100-599; cookieless GET without redirects, so 3xx is unhealthy too) or on RUNTIME_FAILED / RUNTIME_EXCEPTION (500-599 from the shared customer gateway).",
               },
               occurred_at: { type: "string", format: "date-time" },
             },
@@ -14871,6 +17995,379 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
         schema: { type: "integer", minimum: 1, maximum: 100, default: 100 },
       },
     ],
+  },
+  {
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["project_id", "idempotency_key", "environment", "commit_sha", "confirm"],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Identifies one mutation and its canonical request payload.",
+          allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+        },
+        environment: { type: "string", enum: ["dev", "prod"] },
+        commit_sha: {
+          type: "string",
+          pattern: "^(?!0{40}$)[0-9a-f]{40}$",
+          description: "The saved version whose migration files are applied.",
+        },
+        confirm: { type: "boolean", const: true },
+      },
+    },
+    operationId: "migrateDatabase",
+    method: "POST",
+    path: "/v1/projects/{project_id}/database/migrations",
+    summary: "Apply the saved migration files to a database",
+    description:
+      "Requires deployment access to the project and explicit confirmation of where the tables are created. Reads the migration files of the saved commit, creates the environment's database when it has none exactly as the first deployment would, and applies the files that the database ledger does not hold, expand-only and in order. It never builds, deploys or publishes. Dev and Prod change together when the project shares one database between them. Dev needs an active Paid workspace, and Prod or a Dev that shares its database with Prod needs publication permission on an MCP connection. A project change that is still running, or a deployment that is queued, refuses the request. The response is an operation that starts within about a minute; poll it until it succeeds or names the failed file in error.migration. One attempt runs per job; if it ends unavailable, repeat the request.",
+    disposition: "named",
+    toolNames: ["database_migrate"],
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["environment", "commit_sha", "confirm"],
+            properties: {
+              environment: { type: "string", enum: ["dev", "prod"] },
+              commit_sha: {
+                type: "string",
+                pattern: "^(?!0{40}$)[0-9a-f]{40}$",
+                description: "The saved version whose migration files are applied.",
+              },
+              confirm: { type: "boolean", const: true },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "Idempotency-Key",
+        in: "header",
+        description: "Identifies one mutation and its canonical request payload.",
+        required: true,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      description:
+        "Durable record returned for an accepted asynchronous mutation. Optional reconciliation is a current observation for queued/running work, separate from immutable terminal state. A completed reconciliation attempt alone does not mean the operation succeeded.",
+      additionalProperties: false,
+      required: ["id", "state", "created_at", "updated_at"],
+      properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
+        blocking_operation_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description:
+            "The active operation holding this queued operation's project mutation claim.",
+        },
+        deployment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description:
+            "The deployment this operation created (deploy, promotion or rollback), in every state. After a failure, read its diagnostics with deployment logs.",
+        },
+        id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: { type: "string", enum: ["queued", "running", "succeeded", "failed", "cancelled"] },
+        created_at: { type: "string", format: "date-time" },
+        updated_at: { type: "string", format: "date-time" },
+        result: { type: "object", additionalProperties: true },
+        error: {
+          type: "object",
+          additionalProperties: false,
+          required: ["code", "message", "retryable", "suggested_action"],
+          properties: {
+            migration: {
+              type: "object",
+              additionalProperties: false,
+              required: ["reason", "file"],
+              description:
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
+              properties: {
+                reason: {
+                  type: "string",
+                  enum: ["catalog_changed", "execution_failed", "ledger_conflict", "not_admitted"],
+                },
+                file: { oneOf: [{ type: "string", maxLength: 512 }, { type: "null" }] },
+                statement_index: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                sqlstate: { type: "string", pattern: "^[0-9A-Z]{5}$" },
+              },
+            },
+            code: {
+              type: "string",
+              enum: [
+                "operation_failed",
+                "operation_abandoned",
+                "native_auth_launch_unavailable",
+                "authorization_changed",
+                "source_commit_conflict",
+                "source_snapshot_invalid",
+                "source_upload_expired",
+                "recovery_dispatch_failed",
+                "recovery_job_failed",
+                "recovery_input_expired",
+                "recovery_database_unavailable",
+                "recovery_checksum_mismatch",
+                "recovery_scope_unavailable",
+                "recovery_archive_too_large",
+                "build_not_started",
+                "build_failed",
+                "database_write_rejected",
+                "database_write_unavailable",
+                "database_write_outcome_unknown",
+                "database_compute_failed",
+                "database_compute_plan_changed",
+                "database_compute_rejected",
+                "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
+                "insufficient_organization_credits",
+                "project_budget_exceeded",
+                "paid_plan_required",
+                "runtime_candidate_failed",
+                "runtime_candidate_rejected",
+                "storage_jurisdiction_conflict",
+                "provider_state_absent",
+                "auto_deploy_plan_rejected",
+                "auto_deploy_repository_renamed",
+                "promotion_source_stale",
+                "promotion_target_stale",
+                "project_handle_taken",
+                "managed_source_dispatch_failed",
+              ],
+            },
+            message: { type: "string", minLength: 1, maxLength: 512 },
+            retryable: {
+              type: "boolean",
+              const: false,
+              description:
+                "A terminal operation cannot be retried in place; follow suggested_action.",
+            },
+            suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            detail: {
+              type: "string",
+              minLength: 1,
+              maxLength: 2000,
+              description:
+                "Present only on auto_deploy_plan_rejected when planning the pushed commit returned a typed refusal. It is the same fixed catalog sentence that the planning 409 problem returns as detail, naming the file, the rule and the required change.",
+            },
+          },
+        },
+        progress: {
+          type: "object",
+          additionalProperties: false,
+          description:
+            "Current deployment dependency observation, separate from immutable operation history. Poll the same operation; mail readiness does not mean application activation.",
+          required: [
+            "phase",
+            "project_id",
+            "deployment_id",
+            "observed_at",
+            "next_poll_after_seconds",
+            "suggested_action",
+          ],
+          properties: {
+            mail: {
+              type: "object",
+              additionalProperties: false,
+              required: ["domain", "status", "configured_at", "dns_records"],
+              description:
+                "Current mail verification details, present only while waiting_for_mail. Follow these records without rebuilding the deployment.",
+              properties: {
+                domain: { type: "string", minLength: 1, maxLength: 253 },
+                status: {
+                  type: "string",
+                  enum: [
+                    "configured",
+                    "delegation_required",
+                    "ready",
+                    "verification_pending",
+                    "verification_failed",
+                  ],
+                },
+                configured_at: { type: "string", format: "date-time" },
+                observed_at: { type: "string", format: "date-time" },
+                verification_issue: {
+                  oneOf: [
+                    {
+                      type: "string",
+                      enum: [
+                        "identity_missing",
+                        "identity_verification_failed",
+                        "dkim_verification_failed",
+                        "dkim_records_changed",
+                        "tenant_association_missing",
+                      ],
+                    },
+                    { type: "null" },
+                  ],
+                },
+                next_check_after_seconds: {
+                  oneOf: [{ type: "integer", enum: [60, 3600] }, { type: "null" }],
+                },
+                sending: { type: "string", enum: ["disabled", "pending", "ready", "failed"] },
+                receiving: { type: "string", enum: ["disabled", "pending", "ready", "failed"] },
+                dns_records: {
+                  type: "array",
+                  maxItems: 64,
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["type", "name", "value", "status"],
+                    properties: {
+                      type: { type: "string", enum: ["MX", "TXT", "CNAME"] },
+                      name: { type: "string", minLength: 1, maxLength: 253 },
+                      value: { type: "string", minLength: 1, maxLength: 4096 },
+                      status: { type: "string", minLength: 1, maxLength: 64 },
+                      priority: { type: "integer", minimum: 0, maximum: 65535 },
+                    },
+                  },
+                },
+              },
+            },
+            build_completed_at: {
+              type: "string",
+              format: "date-time",
+              description:
+                "Actual successful build completion time when this operation ran a build; omitted for reused artifacts without a current build.",
+            },
+            phase: {
+              type: "string",
+              enum: [
+                "queued",
+                "building",
+                "publishing",
+                "waiting_for_mail",
+                "mail_status_unavailable",
+              ],
+            },
+            project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            deployment_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            observed_at: { type: "string", format: "date-time" },
+            next_poll_after_seconds: { type: "integer", const: 60 },
+            suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+        reconciliation: {
+          type: "object",
+          additionalProperties: false,
+          required: ["state", "attempt_id", "observed_at", "suggested_action"],
+          properties: {
+            state: { type: "string", enum: ["required", "pending"] },
+            attempt_id: {
+              oneOf: [{ type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }, { type: "null" }],
+              description:
+                "Active attempt for pending reconciliation; null when a new confirmed reconciliation is required.",
+            },
+            observed_at: { type: "string", format: "date-time" },
+            suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      },
+    },
   },
   {
     inputSchema: {
@@ -15001,6 +18498,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -15028,7 +18537,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -15044,6 +18553,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -15064,6 +18574,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -15204,6 +18716,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -15228,7 +18804,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/database/compute",
     summary: "Read actual managed database compute configuration",
     description:
-      "Project readers can observe current Dev or Prod compute without receiving provider IDs or credentials and without executing SQL or waking the database. Explicitly shared data resolves to the same physical database for both environments. A null database means the owned environment has no confirmed managed placement. Provider failures return a problem, never invented defaults. Configuration describes observed settings, not a completed resize operation. suspend_timeout_seconds is the configured provider value; 0 means provider default and -1 means never suspend.",
+      "Project readers can observe current Dev or Prod compute without receiving provider IDs or credentials and without executing SQL or waking the database. Explicitly shared data resolves to the same physical database for both environments. An owned environment without a confirmed placement returns not_set_up with guidance to wait for active provisioning or to set up the database. A missing environment returns 404. Provider failures return a problem, never invented defaults. Configuration describes observed settings, not a completed resize operation. suspend_timeout_seconds is the configured provider value; 0 means provider default and -1 means never suspend.",
     disposition: "named",
     toolNames: ["database_compute_get"],
     parameters: [
@@ -15253,61 +18829,76 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       },
     ],
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["project_id", "environment", "data_mode", "observed_at", "database"],
-      properties: {
-        project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        environment: { type: "string", enum: ["dev", "prod"] },
-        data_mode: { type: "string", enum: ["shared", "isolated"] },
-        observed_at: { type: "string", format: "date-time" },
-        database: {
-          oneOf: [
-            { type: "null" },
-            {
-              type: "object",
-              additionalProperties: false,
-              description:
-                "Fixed resources; storage includes engine and WAL overhead. First provisioning is distinct from a sleeping database.",
-              required: [
-                "provider",
-                "size_class_id",
-                "memory_mib",
-                "cpu_millicores",
-                "storage_mib",
-                "max_connections",
-                "suspend_timeout_seconds",
-                "state",
-                "pending_state",
-                "disabled",
-                "region",
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["project_id", "environment", "data_mode", "observed_at", "database"],
+          properties: {
+            project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            environment: { type: "string", enum: ["dev", "prod"] },
+            data_mode: { type: "string", enum: ["shared", "isolated"] },
+            observed_at: { type: "string", format: "date-time" },
+            database: {
+              oneOf: [
+                { type: "null" },
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  description:
+                    "Fixed resources; storage includes engine and WAL overhead. First provisioning is distinct from a sleeping database.",
+                  required: [
+                    "provider",
+                    "size_class_id",
+                    "memory_mib",
+                    "cpu_millicores",
+                    "storage_mib",
+                    "max_connections",
+                    "suspend_timeout_seconds",
+                    "state",
+                    "pending_state",
+                    "disabled",
+                    "region",
+                  ],
+                  properties: {
+                    provider: { type: "string", const: "pgcf" },
+                    size_class_id: {
+                      type: "string",
+                      enum: ["r256-s500m", "r512-s1g", "r1024-s2g", "r2048-s4g", "r4096-s8g"],
+                    },
+                    memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
+                    cpu_millicores: { type: "integer", enum: [250, 500, 1000, 2000] },
+                    storage_mib: { type: "integer", enum: [500, 1024, 2048, 4096, 8192] },
+                    max_connections: { type: "integer", enum: [20, 40, 80, 160, 200] },
+                    suspend_timeout_seconds: { type: "integer", minimum: 60, maximum: 900 },
+                    state: {
+                      type: "string",
+                      enum: ["provisioning", "cold", "warm", "suspended", "error"],
+                    },
+                    pending_state: {
+                      type: ["string", "null"],
+                      enum: ["provisioning", "cold", "warm", "suspended", "error", null],
+                    },
+                    disabled: { type: "boolean" },
+                    region: { type: "string", enum: ["us", "eu"] },
+                  },
+                },
               ],
-              properties: {
-                provider: { type: "string", const: "pgcf" },
-                size_class_id: {
-                  type: "string",
-                  enum: ["r256-s500m", "r512-s1g", "r1024-s2g", "r2048-s4g", "r4096-s8g"],
-                },
-                memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
-                cpu_millicores: { type: "integer", enum: [250, 500, 1000, 2000] },
-                storage_mib: { type: "integer", enum: [500, 1024, 2048, 4096, 8192] },
-                max_connections: { type: "integer", enum: [20, 40, 80, 160, 200] },
-                suspend_timeout_seconds: { type: "integer", minimum: 60, maximum: 900 },
-                state: {
-                  type: "string",
-                  enum: ["provisioning", "cold", "warm", "suspended", "error"],
-                },
-                pending_state: {
-                  type: ["string", "null"],
-                  enum: ["provisioning", "cold", "warm", "suspended", "error", null],
-                },
-                disabled: { type: "boolean" },
-                region: { type: "string", enum: ["us", "eu"] },
-              },
             },
-          ],
+          },
         },
-      },
+        {
+          type: "object",
+          description:
+            "The caller can view the scope and the requested resource has no configuration yet.",
+          additionalProperties: false,
+          required: ["status", "next_step"],
+          properties: {
+            status: { type: "string", const: "not_set_up" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      ],
     },
   },
   {
@@ -15357,7 +18948,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/database/write",
     summary: "Execute one bounded database write in Dev or Prod",
     description:
-      "Owner-authorized INSERT, UPDATE or DELETE through the restricted runtime role, including ordinary upsert. Environment is mandatory. One direct statement and transaction, five-second timeout and at most 1000 directly affected rows; customer triggers and cascades may affect more rows. Rows are not returned. The durable Idempotency-Key receipt persists until project deletion. Same-key retries observe the original execution attempt; unknown outcomes never automatically execute again. Inspect target data before deliberately choosing a new key. Schema changes use GitHub migrations. Database compute is metered normally and existing credit grace and Stop budgets apply. Application row-level security policies remain effective for writes.",
+      "Owner-authorized INSERT, UPDATE or DELETE through the restricted runtime role, including ordinary upsert. Environment is mandatory. One direct statement and transaction, five-second timeout and at most 1000 directly affected rows; customer triggers and cascades may affect more rows. Rows are not returned. The durable Idempotency-Key receipt persists until project deletion. Same-key retries observe the original execution attempt; unknown outcomes never automatically execute again. Inspect target data before deliberately choosing a new key. Schema changes use GitHub migrations. Database compute is metered normally and existing credit grace and Stop budgets apply. Application row-level security policies remain effective for writes. A confirmed missing database returns database_not_set_up (409). A temporary database setup lookup failure returns retryable service_unavailable (503).",
     disposition: "named",
     toolNames: ["database_write"],
     requestBody: {
@@ -15433,7 +19024,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                   additionalProperties: false,
                   required: ["reason", "file"],
                   description:
-                    "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                    "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
                   properties: {
                     reason: {
                       type: "string",
@@ -15454,6 +19045,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                   enum: [
                     "operation_failed",
                     "operation_abandoned",
+                    "native_auth_launch_unavailable",
                     "authorization_changed",
                     "source_commit_conflict",
                     "source_snapshot_invalid",
@@ -15474,6 +19066,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                     "database_compute_plan_changed",
                     "database_compute_rejected",
                     "database_migration_failed",
+                    "database_migrate_failed",
+                    "database_migrate_unavailable",
                     "insufficient_organization_credits",
                     "project_budget_exceeded",
                     "paid_plan_required",
@@ -15528,11 +19122,13 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
           type: "string",
           minLength: 1,
           maxLength: 4096,
-          pattern: "^\\s*(?:SELECT|WITH)\\b",
+          pattern: "^\\s*(?:[Ss][Ee][Ll][Ee][Cc][Tt]|[Ww][Ii][Tt][Hh])\\b",
+          description:
+            "One SELECT or WITH statement in any letter case, at most 4,096 bytes, without a trailing semicolon, because it runs as a subquery.",
         },
         parameters: {
           type: "array",
-          maxItems: 50,
+          maxItems: 32,
           items: {
             oneOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }],
           },
@@ -15544,7 +19140,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/database/query",
     summary: "Run one bounded read-only Dev or Prod database query",
     description:
-      "Executes one SELECT through the project's least-privilege read-only role. Application row-level security policies apply and may filter rows; a complete SQL archive uses the separate authorized export workflow. Connection credentials are never returned.",
+      "Executes one SELECT through the project's least-privilege read-only role. Application row-level security policies apply and may filter rows; a complete SQL archive uses the separate authorized export workflow. Connection credentials are never returned. A confirmed missing database returns database_not_set_up (409). The read request authorizes no setup. A temporary database setup lookup failure returns retryable service_unavailable (503).",
     disposition: "named",
     toolNames: ["database_query"],
     requestBody: {
@@ -15561,11 +19157,13 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 type: "string",
                 minLength: 1,
                 maxLength: 4096,
-                pattern: "^\\s*(?:SELECT|WITH)\\b",
+                pattern: "^\\s*(?:[Ss][Ee][Ll][Ee][Cc][Tt]|[Ww][Ii][Tt][Hh])\\b",
+                description:
+                  "One SELECT or WITH statement in any letter case, at most 4,096 bytes, without a trailing semicolon, because it runs as a subquery.",
               },
               parameters: {
                 type: "array",
-                maxItems: 50,
+                maxItems: 32,
                 items: {
                   oneOf: [
                     { type: "string" },
@@ -16109,7 +19707,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/projects/{project_id}/database/tables",
     summary: "Create a table in the project's database",
     description:
-      "Creates one ordinary table in the public schema of one environment's database, with the columns and the primary key the request names. Repeating an identical request answers the existing table with 200; a table of the same name with another definition is refused with database_table_conflict (409). The request wakes a sleeping database. A reached Stop budget refuses with project_budget_exceeded (402). At most 100 tables exist per database.",
+      "Creates one ordinary table in the public schema of one environment's database, with the columns and the primary key the request names. Repeating an identical request answers the existing table with 200; a table of the same name with another definition is refused with database_table_conflict (409). The request wakes a sleeping database. A reached Stop budget refuses with project_budget_exceeded (402). At most 100 tables exist per database. A confirmed missing database returns database_not_set_up (409). A temporary database setup lookup failure returns retryable service_unavailable (503).",
     disposition: "named",
     toolNames: ["database_table_create"],
     requestBody: {
@@ -18368,44 +21966,59 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       },
     ],
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "name",
-        "environment",
-        "cron",
-        "every_seconds",
-        "statements",
-        "timeout_ms",
-        "enabled",
-        "next_run_at",
-        "created_at",
-      ],
       oneOf: [
         {
+          type: "object",
+          additionalProperties: false,
+          required: [
+            "name",
+            "environment",
+            "cron",
+            "every_seconds",
+            "statements",
+            "timeout_ms",
+            "enabled",
+            "next_run_at",
+            "created_at",
+          ],
+          oneOf: [
+            {
+              properties: {
+                cron: { type: "string", minLength: 9, maxLength: 120 },
+                every_seconds: { type: "null" },
+              },
+            },
+            {
+              properties: {
+                cron: { type: "null" },
+                every_seconds: { type: "integer", minimum: 60, maximum: 2678400 },
+              },
+            },
+          ],
           properties: {
-            cron: { type: "string", minLength: 9, maxLength: 120 },
-            every_seconds: { type: "null" },
+            name: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,62}$" },
+            environment: { type: "string", enum: ["dev", "prod"] },
+            cron: { type: ["string", "null"] },
+            every_seconds: { type: ["integer", "null"] },
+            statements: { type: "array", maxItems: 20, items: { type: "string" } },
+            timeout_ms: { type: "integer", minimum: 1000, maximum: 30000 },
+            enabled: { type: "boolean" },
+            next_run_at: { type: ["string", "null"], format: "date-time" },
+            created_at: { type: "string", format: "date-time" },
           },
         },
         {
+          type: "object",
+          description:
+            "The caller can view the scope and the requested resource has no configuration yet.",
+          additionalProperties: false,
+          required: ["status", "next_step"],
           properties: {
-            cron: { type: "null" },
-            every_seconds: { type: "integer", minimum: 60, maximum: 2678400 },
+            status: { type: "string", const: "not_set_up" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       ],
-      properties: {
-        name: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,62}$" },
-        environment: { type: "string", enum: ["dev", "prod"] },
-        cron: { type: ["string", "null"] },
-        every_seconds: { type: ["integer", "null"] },
-        statements: { type: "array", maxItems: 20, items: { type: "string" } },
-        timeout_ms: { type: "integer", minimum: 1000, maximum: 30000 },
-        enabled: { type: "boolean" },
-        next_run_at: { type: ["string", "null"], format: "date-time" },
-        created_at: { type: "string", format: "date-time" },
-      },
     },
   },
   {
@@ -18514,7 +22127,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     method: "GET",
     path: "/v1/projects/{project_id}/database/schedules/{name}/runs",
     summary: "List the recent runs of one database schedule",
-    description: "Returns the newest runs first, with the outcome of each run.",
+    description:
+      "Returns the newest runs first, with the outcome of each run. A missing schedule returns 404.",
     disposition: "named",
     toolNames: ["database_schedule_run_list"],
     parameters: [
@@ -19101,6 +22715,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -19128,7 +22754,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -19144,6 +22770,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -19164,6 +22791,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -19304,6 +22933,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -19547,6 +23240,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -19574,7 +23279,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -19590,6 +23295,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -19610,6 +23316,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -19750,6 +23458,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -20315,6 +24087,196 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
   {
     inputSchema: {
       type: "object",
+      additionalProperties: false,
+      required: ["project_id", "environment_id", "names"],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        names: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          uniqueItems: true,
+          description: "The secret names the form asks for, each with its own masked field.",
+          items: { type: "string", pattern: "^[A-Z][A-Z0-9_]{0,127}$" },
+        },
+      },
+    },
+    operationId: "createSecretInputRequest",
+    method: "POST",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests",
+    summary: "Request a protected secret form",
+    description:
+      'Creates a protected form for one to ten secrets of one environment and answers its link. The person opens the link without signing in, enters each value in a masked field and saves; the values never cross this API or the agent\'s context. The link is valid for 24 hours and spends on the first save with valid values. Requires a signed-in CLI session or a user API token that carries `secrets:write` on this project and environment; a connected chat client uses `secret_input_request` instead. The link stays bound to the credential that created it, and at save time the platform checks again that the token still exists and carries `secrets:write`, or that the session is still active, and that the user still holds `secrets:write` here. A revoked token, an ended session or a lost permission ends the link; `ohmyhost logout` only removes the login from that machine and does not end an open link. When the provider cannot be asked, the form answers "try again in a moment" and the link stays valid. Read the outcome per name with the request ID.',
+    disposition: "protected-handoff",
+    toolNames: [],
+    reason:
+      "A connected chat keeps using the secret_input_request portal form with its own client identity; this operation serves a signed-in CLI session or a user API token, which have no client identity.",
+    requestBody: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["names"],
+            properties: {
+              names: {
+                type: "array",
+                minItems: 1,
+                maxItems: 10,
+                uniqueItems: true,
+                description: "The secret names the form asks for, each with its own masked field.",
+                items: { type: "string", pattern: "^[A-Z][A-Z0-9_]{0,127}$" },
+              },
+            },
+          },
+        },
+      },
+    },
+    parameters: [
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["request_id", "url", "expires_at"],
+      properties: {
+        request_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
+        url: {
+          type: "string",
+          format: "uri",
+          description:
+            "The protected form link. It is a capability; hand it only to the person who enters the values.",
+        },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        request_id: {
+          type: "string",
+          pattern: "^[a-f0-9]{64}$",
+          description: "The request ID that the creation answered.",
+        },
+      },
+      required: ["project_id", "environment_id", "request_id"],
+      additionalProperties: false,
+    },
+    operationId: "getSecretInputRequest",
+    method: "GET",
+    path: "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests/{request_id}",
+    summary: "Read a protected secret form outcome",
+    description:
+      "Answers `pending`, `expired`, `saved` or `incomplete`. Once the form was submitted or expired, `secrets` lists each requested name as `saved`, `failed` or `unconfirmed`. The read is for the user who created the request, and only for a credential that passes `secrets:write` on this project and environment today; the request ID alone opens nothing. Values are never returned.",
+    disposition: "equivalent-workflow",
+    toolNames: [],
+    reason:
+      "A connected chat reads the same outcome through connection_status with the request ID.",
+    parameters: [
+      {
+        name: "X-Request-Id",
+        in: "header",
+        description: "Optional caller-provided correlation identifier.",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      {
+        name: "project_id",
+        in: "path",
+        description: "Project identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "environment_id",
+        in: "path",
+        description: "Environment identifier.",
+        required: true,
+        schema: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      {
+        name: "request_id",
+        in: "path",
+        required: true,
+        description: "The request ID that the creation answered.",
+        schema: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      },
+    ],
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["request_id", "state", "expires_at"],
+      properties: {
+        request_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
+        state: {
+          type: "string",
+          enum: ["pending", "expired", "saved", "incomplete"],
+          description:
+            "pending: not saved yet, or saving now. expired: the link ran out unused. saved: every name was saved. incomplete: at least one name failed or could not be confirmed.",
+        },
+        expires_at: { type: "string", format: "date-time" },
+        secrets: {
+          type: "array",
+          description:
+            "Present once the form was submitted or expired; a name that was never written is unconfirmed.",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["name", "state"],
+            properties: {
+              name: { type: "string" },
+              state: { type: "string", enum: ["saved", "failed", "unconfirmed"] },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    inputSchema: {
+      type: "object",
       properties: {
         operation_id: {
           type: "string",
@@ -20328,8 +24290,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     operationId: "getOperation",
     method: "GET",
     path: "/v1/operations/{operation_id}",
-    summary: "Get an operation",
-    description: "Get an operation",
+    summary: "Get an operation and its last recorded provider verification step",
+    description: "Get an operation and its last recorded provider verification step",
     disposition: "named",
     toolNames: ["operation_get"],
     parameters: [
@@ -20355,6 +24317,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -20382,7 +24356,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -20398,6 +24372,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -20418,6 +24393,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -20558,6 +24535,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -20587,7 +24628,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
     path: "/v1/operations/{operation_id}:reconcile",
     summary: "Reconcile an uncertain platform delivery or provider mutation",
     description:
-      "Owner-only, idempotent recovery for an operation retained after an uncertain platform delivery or provider mutation. The control plane derives the exact recovery decision, including any deterministic internal Workflow handoff; the request has no body. Exhausted lifecycle recovery returns reconciliation_exhausted (409, retryable false); stop retries and report the original operation through feedback. An operation with no uncertain delivery or provider mutation pending returns reconciliation_not_pending (409, retryable false).",
+      "Owner-only, idempotent recovery for an operation retained after an uncertain platform delivery or provider mutation. Read the operation for a reconciliation_required state. The control plane derives the exact recovery decision, including any deterministic internal Workflow handoff. Use the original write's idempotency key and read the original operation in the returned Location. The request has no body. Exhausted lifecycle recovery returns reconciliation_exhausted (409, retryable false); stop retries and report the original operation through feedback. An operation with no uncertain delivery or provider mutation pending returns reconciliation_not_pending (409, retryable false).",
     disposition: "named",
     toolNames: ["operation_reconcile"],
     parameters: [
@@ -22069,6 +26110,18 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -22096,7 +26149,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -22112,6 +26165,7 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -22132,6 +26186,8 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -22272,6 +26328,70 @@ export const remoteMcpOperations: readonly RemoteMcpOperation[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -22305,7 +26425,7 @@ export const remoteMcpWorkflowTools: readonly RemoteMcpWorkflowTool[] = [
     name: "api_reference",
     title: "Read the Master Tool Contract",
     description:
-      "Find documented API operations, exact schemas and remote MCP support in the deployed Master Tool Contract. This lookup never executes an API operation. See https://github.com/amerged-org/ohmyhost for the ohmyho.st hosting platform (OMH) and https://github.com/amerged-org/cloudflare-postgres for its PostgreSQL infrastructure (PGCF).",
+      "Find documented API operations, exact schemas and remote MCP support in the deployed Master Tool Contract. This documentation lookup executes no API operation.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -22313,8 +26433,567 @@ export const remoteMcpWorkflowTools: readonly RemoteMcpWorkflowTool[] = [
       openWorldHint: false,
     },
   },
+  {
+    name: "preview_draft",
+    title: "Create or update temporary live preview (no login required)",
+    description:
+      "Creates or updates a temporary 24-hour live preview on ohmyho.st without signing in (including a small unclaimed Postgres database up to 5 tables and 5 MiB when ohmyhost.yaml declares database migrations; exceeding that returns guest_database_limit_exceeded with claim_url to sign up and unlock full storage). Pass files to build and preview an app immediately (omitting package.json starts from the vite-react template). Returns preview_url, claim_url (to sign in and save permanently — archived to R2 after 24 hours and claimable for 30 days), draft_id and edit_token. Pass draft_id and edit_token on follow-up edits to replace files and update the same live preview in place.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
 ];
 export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
+  {
+    name: "container_job_version_publish",
+    title: "Publish a finite job version",
+    description:
+      "Publish one project job from its immutable saved source revision. Supply its build context, Dockerfile, argv and maximum accepted build charge in microcredits. Returns a queued build. Reuse the idempotency key only for this request.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    operationId: "publishContainerJobVersion",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "project_id",
+        "environment_id",
+        "idempotency_key",
+        "name",
+        "source_revision",
+        "context_path",
+        "dockerfile",
+        "entrypoint",
+        "max_runtime_seconds",
+        "max_build_credit_micros",
+      ],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Identifies one mutation and its canonical request payload.",
+          allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+        },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        source_revision: { type: "string", pattern: "^(?!0{40})[0-9a-f]{40}$" },
+        context_path: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description: "Relative path within the selected source revision.",
+          pattern:
+            "^(?:\\.|(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+)*)$",
+        },
+        dockerfile: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description: "Relative path within the selected source revision.",
+          pattern: "^(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+)*$",
+        },
+        entrypoint: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 256, pattern: "^[^\\u0000]+$" },
+          minItems: 1,
+          maxItems: 32,
+        },
+        max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+        max_build_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["version_id", "name", "state", "max_build_credit_micros"],
+      properties: {
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        state: { type: "string", enum: ["queued"] },
+        max_build_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+      },
+    },
+  },
+  {
+    name: "container_job_version_get",
+    title: "Read a finite job version",
+    description:
+      "Read this project's job version and build status. A ready version can be quoted for execution.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    operationId: "getContainerJobVersion",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "name", "version_id"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "version_id",
+        "name",
+        "source_revision",
+        "max_runtime_seconds",
+        "region",
+        "state",
+        "charged_micros",
+      ],
+      properties: {
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        name: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+        source_revision: { type: "string", pattern: "^(?!0{40})[0-9a-f]{40}$" },
+        max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+        region: { type: "string", enum: ["eu", "us"] },
+        state: { type: "string", enum: ["queued", "building", "ready", "failed"] },
+        charged_micros: {
+          anyOf: [
+            {
+              type: "string",
+              pattern: "^(0|[1-9][0-9]{0,15})$",
+              description: "Integer microcredits. One credit equals 1000000 microcredits.",
+            },
+            { type: "null" },
+          ],
+        },
+      },
+    },
+  },
+  {
+    name: "container_job_quote",
+    title: "Quote a finite job run",
+    description:
+      "Return the expiring maximum run charge in microcredits for a ready version, ordered private file IDs and optional parameters file. Quoting is free.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    operationId: "quoteContainerJobRun",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["project_id", "environment_id", "version_id", "input_refs", "max_runtime_seconds"],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        input_refs: {
+          type: "array",
+          items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+          maxItems: 16,
+        },
+        parameters_ref: {
+          anyOf: [{ type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }, { type: "null" }],
+        },
+        max_runtime_seconds: { type: "integer", minimum: 1, maximum: 60 },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["quote_id", "version_id", "rate_card_id", "max_credit_micros", "expires_at"],
+      properties: {
+        quote_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        rate_card_id: { type: "string" },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
+  {
+    name: "container_job_start",
+    title: "Start a finite job run",
+    description:
+      "Accept a previously quoted job, reserve up to the specified microcredits and queue its isolated container. A retry with the same idempotency key returns the original acceptance.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    operationId: "startContainerJobRun",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "project_id",
+        "environment_id",
+        "idempotency_key",
+        "quote_id",
+        "max_credit_micros",
+      ],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Identifies one mutation and its canonical request payload.",
+          allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+        },
+        quote_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["run_id", "state", "max_credit_micros", "status_url", "next_poll_after_seconds"],
+      properties: {
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: { type: "string", enum: ["queued"] },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        status_url: { type: "string" },
+        next_poll_after_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "container_job_get",
+    title: "Read a finite job run",
+    description:
+      "Read the job state, confirmed cost and ordered output file IDs. Poll at the returned interval. Output IDs become available on success.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    operationId: "getContainerJobRun",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "run_id"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "run_id",
+        "version_id",
+        "state",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "cancelled_at",
+        "max_credit_micros",
+        "charged_micros",
+        "outputs",
+        "next_poll_after_seconds",
+      ],
+      properties: {
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: {
+          type: "string",
+          enum: [
+            "queued",
+            "starting",
+            "running",
+            "cancelling",
+            "succeeded",
+            "cancelled",
+            "failed",
+            "timed_out",
+          ],
+        },
+        created_at: { type: "string", format: "date-time" },
+        started_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        finished_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        cancelled_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        charged_micros: {
+          anyOf: [
+            {
+              type: "string",
+              pattern: "^(0|[1-9][0-9]{0,15})$",
+              description: "Integer microcredits. One credit equals 1000000 microcredits.",
+            },
+            { type: "null" },
+          ],
+        },
+        outputs: {
+          type: "array",
+          items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+          maxItems: 16,
+        },
+        next_poll_after_seconds: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+      },
+    },
+  },
+  {
+    name: "container_job_cancel",
+    title: "Cancel a finite job run",
+    description:
+      "Request cancellation of exactly one run. A queued job incurs no run cost. A running job settles measured duration up to its cap. Poll for confirmation.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    operationId: "cancelContainerJobRun",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "run_id"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "run_id",
+        "version_id",
+        "state",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "cancelled_at",
+        "max_credit_micros",
+        "charged_micros",
+        "outputs",
+        "next_poll_after_seconds",
+      ],
+      properties: {
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        version_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: {
+          type: "string",
+          enum: [
+            "queued",
+            "starting",
+            "running",
+            "cancelling",
+            "succeeded",
+            "cancelled",
+            "failed",
+            "timed_out",
+          ],
+        },
+        created_at: { type: "string", format: "date-time" },
+        started_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        finished_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        cancelled_at: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+        max_credit_micros: {
+          type: "string",
+          pattern: "^(0|[1-9][0-9]{0,15})$",
+          description: "Integer microcredits. One credit equals 1000000 microcredits.",
+        },
+        charged_micros: {
+          anyOf: [
+            {
+              type: "string",
+              pattern: "^(0|[1-9][0-9]{0,15})$",
+              description: "Integer microcredits. One credit equals 1000000 microcredits.",
+            },
+            { type: "null" },
+          ],
+        },
+        outputs: {
+          type: "array",
+          items: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+          maxItems: 16,
+        },
+        next_poll_after_seconds: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+      },
+    },
+  },
+  {
+    name: "container_job_input_upload",
+    title: "Request a private job input upload",
+    description:
+      "Create a short-lived PUT grant for one bounded private input or parameters file. Upload the exact bytes with the declared Content-Type. The file ID is then available for a quote.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    operationId: "createContainerJobUpload",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["project_id", "environment_id", "kind", "size_bytes", "media_type"],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        kind: { type: "string", enum: ["input", "parameters"] },
+        size_bytes: { type: "integer", minimum: 0, maximum: 67108864 },
+        media_type: {
+          type: "string",
+          pattern: "^[a-z0-9][a-z0-9.+-]{0,63}/[a-z0-9][a-z0-9.+-]{0,63}$",
+          description:
+            "Lowercase MIME type. Parameters files require application/json and are limited to 65536 bytes.",
+        },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["file_id", "url", "method", "expires_at"],
+      properties: {
+        file_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        url: { type: "string", format: "uri" },
+        method: { type: "string", enum: ["PUT"] },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
+  {
+    name: "container_job_output_download",
+    title: "Request a private job result download",
+    description:
+      "Get a short-lived GET grant for one committed output of a successful run. Anyone holding this temporary URL can download that file until its expiry.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    operationId: "createContainerJobDownload",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        environment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Environment identifier.",
+        },
+        run_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        file_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+      },
+      required: ["project_id", "environment_id", "run_id", "file_id"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["url", "method", "expires_at"],
+      properties: {
+        url: { type: "string", format: "uri" },
+        method: { type: "string", enum: ["GET"] },
+        expires_at: { type: "string", format: "date-time" },
+      },
+    },
+  },
   {
     name: "integration_connection_providers",
     title: "Check connection provider availability",
@@ -22358,7 +27037,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "github_disconnect",
     title: "Disconnect the workspace GitHub connection",
     description:
-      "Owner only: disconnect this workspace's GitHub connection. It revokes every repository grant under it, so auto-deploy and linked sources stop at once. The GitHub App stays installed for other workspaces; github_connect starts a new connection. Destructive: requires confirmed: true. Read github_status afterwards.",
+      "Owner-only. Disconnect this workspace's GitHub connection. All repository grants under it are revoked and linked sources and automatic deployments stop immediately. The GitHub App stays installed for other workspaces. Requires confirmed: true.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -22602,7 +27281,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "feedback_submit",
     title: "Store a redacted customer-agent feedback report",
     description:
-      "Report a bug, suspected issue or feature request to ohmyho.st. Submit a redacted expected/actual description and minimal reproduction; never credentials, raw logs, environment dumps or personal records. Available at zero credits. Reuse the same key after uncertainty; only a returned receipt ID confirms submission, not triage or a fix. This is ohmyho.st support for a signed-in agent: give the user the receipt ID and follow up with feedback_status (https://docs.ohmyho.st/support).",
+      "Submit a bug report, suspected issue or feature request to ohmyho.st with redacted expected and actual behavior and minimal reproduction steps. Credentials, raw logs, environment dumps and personal records belong outside the report. The result contains a receipt ID for the submission. Reusing the original key identifies the same report. Available at zero credits.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -22969,7 +27648,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "billing_checkout_create",
     title: "Create or resume an owner's hosted Stripe Checkout",
     description:
-      "Owner-only: create or resume a hosted Checkout. Paid is USD 10/month; each top-up pack is USD 10 before tax; a purchase grants 100 credits per dollar up to USD 100 and 125 credits per dollar for the part above, so 10 packs grant 10000 and 20 packs grant 22500 top-up credits. Monthly Paid credits expire at billing-period end; top-ups never expire, also after a downgrade to Free. Return the URL to the human to review/pay; never auto-pay or treat browser return as confirmation. Preserve the same offer/packs/idempotency key after uncertainty. An existing active, overdue, unpaid or paused subscription must be managed through billing_portal_create, not replaced with another Paid purchase. Then read checkout status and organization credits. Works at zero credit. Top-ups and enabling auto-recharge require active Paid access.",
+      "Owner-only. Create or resume a hosted Checkout and return its payment URL. Paid is USD 10 per month. Each top-up pack costs USD 10 before tax. A purchase grants 100 credits per dollar through USD 100 and 125 per dollar above it. Monthly Paid credits expire at period end and top-up credits have no expiry. An existing active, overdue, unpaid or paused subscription cannot be replaced here. Top-ups require active Paid access. The same offer, pack count and idempotency key identify the original checkout. Available at zero credits.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -23063,7 +27742,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "billing_checkout_get",
     title: "Observe and reconcile an owner's original checkout",
     description:
-      "Owner-only: observe the original checkout and reconcile confirmed credits/refunds, without another purchase. payment_confirmed is historical; read organization_credits_get for spendable funds and organization_account_get's effective plan for Paid coverage; paid_until is the end of paid coverage: the paid Stripe period end plus its 14-day renewal grace. Follow required_action: complete_checkout means give its URL to the human; open_billing_portal means call billing_portal_create and give that fresh URL to the human to resolve payment. contact_support means contact https://ohmyho.st/contact about the original invoice; none means no human payment step now, not proof of current Paid coverage. Never start a second subscription to repair a failed renewal. Follow billing_issue when tax needs attention: use billing_portal_create for open_billing_portal, or https://ohmyho.st/contact for contact_support; retain the original invoice and never disable tax. Retry the same checkout after an outage. state=expired ends this attempt; use a new key only for an explicitly requested new purchase, never automatically after an error or timeout.",
+      "Owner-only. Read the original checkout and reconcile confirmed credits or refunds without starting another purchase. payment_confirmed records historical payment. paid_until is the end of paid coverage, including the 14-day Stripe renewal grace. required_action describes whether the checkout needs payment, billing details, support or no further payment action. billing_issue identifies tax issues on the original invoice. An expired state ends the attempt.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -23171,7 +27850,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "billing_recharge_get",
     title: "Read auto-recharge and the current payment handoff",
     description:
-      "Owner-only: read auto-recharge consent, spending limit and payment handoff. Reading never initiates a charge. Return private setup_url/invoice_url only to the human; never log them. Read again after Stripe card setup or payment. billing_issue identifies the original invoice: open_billing_portal means collect corrected billing details through billing_portal_create; contact_support means use https://ohmyho.st/contact. Never disable tax, discard the invoice or start another purchase to repair it.",
+      "Owner-only. Read auto-recharge consent, spending limit and payment status without initiating a charge. The result may contain private setup_url or invoice_url values. billing_issue identifies the affected original invoice and the billing action needed.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -23257,9 +27936,9 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
   },
   {
     name: "billing_recharge_configure",
-    title: "Enable or disable explicitly authorized auto-recharge",
+    title: "Enable or disable auto-recharge",
     description:
-      "Owner-only: enable or disable automatic off-session payments. Enabling requires active Paid access. NEVER enable without explicit human approval for USD 9 plus tax per 1000 top-up credits, which never expire, refill below 100 credits, and the chosen gross USD monthly limit. Set consent off_session_v1 only after that approval; null when disabling. Read current revision first. Preserve the original idempotency key and payload after uncertainty. A saved Stripe card may require setup_url. Disabling prevents new payment initiation; in-progress payments may finish. This does not create a subscription or Paid access.",
+      "Owner-only: enable or disable automatic off-session payments. Enabling requires active Paid access. Enabling records the Owner's consent to off-session charges of USD 9 plus tax per 1000 top-up credits, which never expire, when credits fall below 100, up to the chosen gross USD monthly limit. Send consent off_session_v1 when enabling; null when disabling. The revision guard is the current auto-recharge configuration revision. Preserve the original idempotency key and payload after uncertainty. A saved Stripe card may require setup_url. Disabling prevents new payment initiation; in-progress payments may finish. This does not create a subscription or Paid access.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -23378,7 +28057,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "organization_credits_get",
     title: "Read the owner's shared organization credit pool",
     description:
-      "Read the owner's shared organization credit balance (available_micros is monthly plus one-time credit minus reservations) and the seven-day grace_started_at/grace_expires_at that begins when the credit is used up. It states what is left, not what the credit was spent on; read organization_usage_get for the recent charges. Existing services/domains are not immediately shut down at zero credit; an explicit project stop budget is separate. One credit is 1000000 microcredits. Provider outages are not customer debt. Works at zero credit. Top-ups and enabling auto-recharge require active Paid access.",
+      "Read the Owner's shared organization credit balance and seven-day zero-credit grace period. available_micros is monthly plus one-time credits minus reservations. One credit equals 1,000,000 microcredits. Existing services and domains are not immediately shut down at zero credit. Project stop budgets are separate. Provider outages are not customer debt. Available at zero credits.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -23563,7 +28242,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_export_get",
     title: "Read encrypted database export status",
     description:
-      "Owner-only: read the original encrypted SQL ZIP export's progress and error, never its password or a download URL. While queued or running, follow next_poll_after_seconds and poll this same project_id and export_id; do not create another export to poll. Once succeeded, obtaining a private download link requires the authorized direct CLI/REST export workflow outside this remote catalog. Available at zero credits.",
+      "Owner-only. Read the original encrypted SQL ZIP export's progress and error, including next_poll_after_seconds while queued or running. The export password and a download URL are never returned. Available at zero credits.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -23616,7 +28295,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                   additionalProperties: false,
                   required: ["reason", "file"],
                   description:
-                    "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                    "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
                   properties: {
                     reason: {
                       type: "string",
@@ -23637,6 +28316,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                   enum: [
                     "operation_failed",
                     "operation_abandoned",
+                    "native_auth_launch_unavailable",
                     "authorization_changed",
                     "source_commit_conflict",
                     "source_snapshot_invalid",
@@ -23657,6 +28337,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                     "database_compute_plan_changed",
                     "database_compute_rejected",
                     "database_migration_failed",
+                    "database_migrate_failed",
+                    "database_migrate_unavailable",
                     "insufficient_organization_credits",
                     "project_budget_exceeded",
                     "paid_plan_required",
@@ -23817,7 +28499,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_budget_set",
     title: "Set or clear the owner's project budget",
     description:
-      "Set an owner's optional monthly project budget in microcredits (1000000 = one credit). continue is the default and uses the org pool after the threshold; stop blocks new billable work. null clears the budget and requires continue. Changing it never resets usage or adds credits. Replay the same key after uncertainty; read the budget again for current usage.",
+      "Set an owner's optional monthly project budget in microcredits (1000000 = one credit). continue is the default and uses the org pool after the threshold; stop takes the live app offline in Dev and Prod with HTTP 402 (Project execution paused) once measured usage plus reservations reach the budget, so explain that before setting it. null clears the budget and requires continue. Changing it never resets usage or adds credits. Replay the same key after uncertainty; read the budget again for current usage.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -23907,7 +28589,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "delete_execute",
     title: "Delete a project",
     description:
-      "Execute the exact whole-project deletion covered by the user's authorization and a fresh delete_plan. Pass its resource_etag unchanged as if_match, the returned confirmation_token and one idempotency_key. This irreversibly removes both Dev and Prod resources, databases/files/exports, managed code history and project-owned routes/mail/DNS; both addresses stop working. Reuse the original unchanged request and key after uncertainty. An accepted response is not completed deletion: poll operation_get for the returned operation until its actual outcome is known. A stale plan requires a fresh delete_plan and checking the same authorized scope, not a new approval when that scope is already authorized.",
+      "Execute a planned deletion for one selected project using its if_match revision and ten-minute confirmation_token, removing its Dev and Prod deployments, databases, files, schedules, SQL exports, managed code history and project-owned routes, mail and DNS. Both addresses stop working. An unchanged request with the same idempotency key identifies the original deletion. Returns an asynchronous operation.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -23958,6 +28640,18 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -23985,7 +28679,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -24001,6 +28695,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -24021,6 +28716,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -24161,6 +28858,70 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -24170,7 +28931,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_notes_set",
     title: "Replace bounded shared project notes without losing concurrent edits",
     description:
-      "Save shared project to-dos, at most 250 lines / 16384 UTF-8 bytes. Read project_context_get first; use notes.version as expected_version. Never save credentials, logs or signed URLs. On conflict read and merge before using a new key; retry an uncertain request unchanged. Empty Markdown clears notes.",
+      "Save shared project notes up to 250 lines or 16,384 UTF-8 bytes. expected_version is the current notes revision. An empty Markdown value clears the notes. Notes are shared and must exclude credentials, logs and signed URLs. An unchanged retry with the same idempotency key refers to the original write.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -24213,7 +28974,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_handle_check",
     title: "Check whether a project handle is free",
     description:
-      "Check whether a project address is free before offering it to the customer. A handle is one to five lowercase words of letters and digits joined by single hyphens, three to fifty-nine characters, and never a reserved word such as admin, api, dev or www; it becomes <handle>.check.omh.st for Prod and dev-<handle>.check.omh.st for Dev. The answer names why a handle cannot be used and returns free alternatives, so offer one of those instead of guessing again. Check the name here first, then move an existing project onto it with project_handle_set.",
+      "Check whether a project address is available. A handle is one to five lowercase words of letters and digits joined by single hyphens, three to fifty-nine characters, excluding reserved words such as admin, api, dev and www. It becomes <handle>.check.omh.st for Prod and dev-<handle>.check.omh.st for Dev. An unavailable handle returns a reason and available alternatives.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -24463,7 +29224,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "powered_by_flag_set",
     title: 'Show or hide the "Powered by ohmyho.st" flag',
     description:
-      "Owner only, ask the human first: show or hide a small \"Powered by ohmyho.st\" flag on the right edge of the production site. While it is on, this project's custom domain uses no domain credits on any plan and also works on a Free workspace, and each Paid period bought through Stripe adds 250 credits to the workspace, however many of its projects show the flag. Hiding it is refused while a Free workspace's domain depends on it. Replay the same key and value after uncertainty to get the first answer without switching again; every new switch needs a new key.",
+      "Owner-only. Show or hide a small \"Powered by ohmyho.st\" flag on the right edge of the production site. While it is on, this project's custom domain uses no domain credits on any plan and also works on a Free workspace, and each Paid period bought through Stripe adds 250 credits to the workspace, however many of its projects show the flag. Hiding it is refused while a Free workspace's domain depends on it. Replay the same key and value after uncertainty to get the first answer without switching again; every new switch needs a new key.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -24510,7 +29271,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "delete_plan",
     title: "Plan project deletion",
     description:
-      "Prepare a ten-minute persisted deletion plan for exactly the selected project_id. It issues a confirmation token but does not delete resources yet. Review the returned effects and risks: deletion removes both Dev and Prod, deployments, databases, files, schedules, SQL exports, managed code/history and project-owned routes/mail/DNS; both addresses stop working and data removal cannot be undone. Download needed data first. Use delete_execute only when the user's existing authorization covers that exact whole-project deletion. Pass the plan's resource_etag unchanged as if_match and its confirmation_token with one idempotency_key. Existing authorization for that exact scope is sufficient; do not add another approval step merely because this plan was created.",
+      "Persist a ten-minute deletion plan for the selected project_id. Returns a resource ETag, an action-bound confirmation token, and the scope and effects of deletion. Deletion permanently removes Dev and Prod deployments, databases, files, schedules, SQL exports, managed code history and project-owned routes, mail and DNS. Both addresses stop working. Planning itself removes no resources.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -24722,7 +29483,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "domain_cloudflare_authorize",
     title: "Start project-scoped Cloudflare DNS authorization",
     description:
-      "Check domain_cloudflare_status first and reuse a valid matching grant. Offer optional customer Cloudflare DNS authorization for the zone of this project's declared Paid hostname or mail sender. Open the short-lived authorization_url in the customer's Cloudflare account and keep it private. Replay the same project/zone/key after an uncertain request; read domain_cloudflare_status after the callback. cloudflare_authorization_closed means read status instead of replaying the callback; an expired or revoked grant needs a fresh authorization key. Authorization alone does not configure DNS or activate HTTPS. Non-Cloudflare customers can use the exact manual DNS records instead; no provider API token is accepted.",
+      "Check the current DNS authorization status and reuse a valid matching grant. Offer optional customer Cloudflare DNS authorization for the zone of this project's proven Paid hostname or declared mail sender. Issue it as a user with a verified ohmyho.st account email. Send authorization_url privately and tell the DNS admin this verification_code through a channel they trust. The link is valid for up to 24 hours. The admin checks the requester and code, then approves in the same browser, with no ohmyho.st account needed. Cloudflare grants scopes for the selected accounts and ohmyho.st limits its DNS work to the declared zone and hostnames. Replay the same project/zone/key after an uncertain request; read the authorization status after the callback. cloudflare_authorization_closed means read status instead of replaying the callback; an expired or revoked grant needs a fresh authorization key. Authorization alone does not configure DNS or activate HTTPS. Non-Cloudflare customers can use the exact manual DNS records instead; no provider API token is accepted.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -24758,7 +29519,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     outputSchema: {
       type: "object",
       description:
-        "Short-lived credential-free redirect information for one Cloudflare OAuth authorization.",
+        "Private browser link for one Cloudflare OAuth authorization. Project DNS uses an ohmyho.st confirmation link. Application identity and workspace sender DNS use direct Cloudflare links with the initiating portal session.",
       additionalProperties: false,
       required: ["authorization_id", "authorization_url", "expires_at"],
       properties: {
@@ -24768,9 +29529,16 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
           format: "uri",
           minLength: 20,
           maxLength: 4096,
-          pattern: "^https://dash\\.cloudflare\\.com/oauth2/auth\\?",
+          pattern:
+            "^https://(?:(?:dev\\.)?app\\.ohmyho\\.st/v1/cloudflare/oauth/authorize\\?request=f1\\.[0-7][0-9A-HJKMNP-TV-Z]{25}\\.[A-Za-z0-9_-]{43}$|dash\\.cloudflare\\.com/oauth2/auth\\?)",
         },
         expires_at: { type: "string", format: "date-time" },
+        verification_code: {
+          type: "string",
+          pattern: "^[0-9A-F]{6}$",
+          description:
+            "Present for project confirmation links. Tell the DNS admin this code through a channel they trust.",
+        },
       },
     },
   },
@@ -24778,7 +29546,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "domain_cloudflare_status",
     title: "Get project-scoped Cloudflare DNS authorization status",
     description:
-      "Read the project's customer DNS authorization state, zone, scopes and expiry without credentials. authorized is not DNS/TLS readiness. For a Paid hostname, use domain_paid_apply with the original hostname/key after consent, then domain_paid_status. If DNS/TLS is pending, tell the customer to ask their agent again after 60 minutes; do not repeat correct records or create another deployment.",
+      "Read the project's Cloudflare DNS authorization state, zone, scopes and expiry without exposing credentials. The authorized state describes the grant only.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -24836,7 +29604,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_handle_set",
     title: "Move a project to a chosen address",
     description:
-      "Move a project to an address the customer chose, after project_handle_check said it is free. The Dev and Prod gateways are re-published at the new address and it is stored only once both serve it; the previous address stops answering and anyone may claim it, so a link already shared stops working. Needs the project's current ETag from project_status and one idempotency key; reuse the same key after an uncertain answer. Refused while another operation is running for the project, and refused for an address that is taken, unusable, or the one the project already has. Returns an operation to follow with operation_get.",
+      "Move a project to an address the customer chose, after confirming it is available. The Dev and Prod gateways are re-published at the new address and it is stored only once both serve it; the previous address stops answering and is held for 30 days against other organizations (the same organization may take it back at once), so a link already shared stops working. Needs the project's current project status ETag and one idempotency key; reuse the same key after an uncertain answer. Refused while another operation is running for the project, and refused for an address that is taken, unusable, or the one the project already has. Returns an asynchronous operation.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -24885,6 +29653,18 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -24912,7 +29692,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -24928,6 +29708,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -24948,6 +29729,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -25088,6 +29871,70 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -25131,6 +29978,18 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -25158,7 +30017,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -25174,6 +30033,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -25194,6 +30054,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -25334,6 +30196,70 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -25343,7 +30269,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "domain_paid_plan",
     title: "Plan one Paid customer-owned hostname",
     description:
-      "Plan a customer-owned production hostname before or after the first Prod deployment. This reads the project and describes declaration and activation without changing DNS. domain_paid_apply can declare a hostname as awaiting_deployment for early Cloudflare consent. Without Paid, only a project that shows the powered-by flag (powered_by_flag_get) can connect its own hostname; for any other Free project domain_paid_apply answers paid_plan_required.",
+      "Read a plan for connecting a customer-owned production hostname before or after the first Prod deployment, without changing DNS. Connection eligibility requires Paid access or an enabled Powered by ohmyho.st flag on a Free project.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -25397,7 +30323,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "domain_paid_apply",
     title: "Apply one Paid customer-owned hostname",
     description:
-      "Declare or activate the explicitly requested customer hostname. Requires Paid access, or a Free workspace whose project shows the powered-by flag (powered_by_flag_set, only with the owner's consent). Without an active Prod deployment, returns awaiting_deployment and reserves the hostname without provider resources, DNS changes or domain charges; request Cloudflare consent now, then deploy to Prod. After Prod succeeds and domain_cloudflare_status is authorized, replay the original hostname/key to activate and reconcile its exact DNS records. Otherwise return the manual records to the human. Preserve the original hostname/key after uncertainty; no arbitrary DNS or provider credentials are accepted.",
+      "Declare or activate the explicitly requested customer hostname. Requires Paid access, or a Free workspace whose project shows the powered-by flag (only with the owner's consent), and `confirm: true`. Without an active Prod deployment, returns awaiting_deployment and reserves the hostname without provider resources, DNS changes or domain charges. Offer optional Cloudflare DNS authorization. DNS authorization and publishing the live site are separate customer decisions. Ask the customer before deploying to Prod. Once Prod is healthy, replay the original hostname/key to activate. Reconcile DNS through an authorized grant or give the customer the exact manual records. Preserve the original hostname/key after uncertainty; no arbitrary DNS or provider credentials are accepted.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -25499,7 +30425,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "domain_paid_status",
     title: "Read the Paid customer-owned hostname",
     description:
-      "Read DNS/TLS and effective Paid-domain access. suspended is not active: for paid_plan_required start Paid checkout or, on a Free workspace and with the owner's consent, show the powered-by flag on this project; for insufficient_organization_credits add credits; for project_budget_exceeded raise the stop budget or select continue. Do not delete or redeploy to resolve a billing outage. Existing status remains readable without Paid; TLS alone does not prove application readiness.",
+      "Read DNS, TLS and effective access for the Paid domain, including the reason for any suspension. Status stays readable without Paid access. TLS readiness describes the hostname's certificate rather than the application's health.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -25587,7 +30513,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "domain_paid_delete",
     title: "Delete one exact Paid customer-owned hostname",
     description:
-      "Delete only the explicitly named project's stored customer hostname/route and owned DNS records. Leaves Free domains, application data and unrelated customer MX records untouched. Available without Paid. Requires explicit confirmation; retry the same hostname/key after uncertainty.",
+      "Delete only the explicitly named project's stored customer hostname/route and owned DNS records. Leaves Free domains, application data and unrelated customer MX records untouched. Available without Paid. Requires `confirm: true`; retry the same hostname/key after uncertainty.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -25686,69 +30612,21 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     },
   },
   {
-    name: "database_compute_set",
-    title: "Select database memory and included storage",
+    name: "database_migrate",
+    title: "Apply the saved migration files to a database",
     description:
-      "Choose fixed database RAM: 256, 512, 1024, 2048 or 4096 MiB. Free permits only 256 MiB; larger sizes require Paid. Included total disk is 500, 1024, 2048, 4096 or 8192 MiB, including PostgreSQL/WAL, plus seven-day backups. Prices are 10, 20, 40, 80 or 160 credits per active hour respectively, prorated. Sleep follows 300 idle seconds; sleeping has no active-RAM charge. No separate database CPU, network or connection charges apply. First read database_compute_get, explain the size, price, possible interruption and shared Dev/Prod scope, then obtain the user's choice before confirm=true. Smaller volumes need a separate data move. Poll the original operation; never duplicate a pending request. Legacy profile input applies only during provider transition. Supply exactly one of memory_mib and profile.",
+      "Apply the migration files at commit_sha to the project's selected Dev or Prod database, provisioning it if needed. Dev requires active Paid access. Prod and Dev with shared data require publication permission. Shared Dev and Prod use the same database. The job skips applied files, rejects edits to applied files and changes the database without building, deploying or publishing. Missing migrations, noncanonical filenames and missing database configuration are rejected before queuing. Returns an operation that starts within about a minute. A failed file is identified in error.migration. A job ending in database_migrate_unavailable leaves no partially applied file. Requires confirm: true.",
     annotations: {
       readOnlyHint: false,
-      destructiveHint: true,
+      destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
     },
-    operationId: "changeDatabaseCompute",
+    operationId: "migrateDatabase",
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["project_id", "idempotency_key", "environment", "confirm"],
-      oneOf: [
-        {
-          type: "object",
-          additionalProperties: false,
-          required: ["project_id", "idempotency_key", "environment", "confirm", "memory_mib"],
-          properties: {
-            project_id: {
-              type: "string",
-              pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
-              description: "Project identifier.",
-            },
-            idempotency_key: {
-              type: "string",
-              minLength: 1,
-              maxLength: 128,
-              description: "Identifies one mutation and its canonical request payload.",
-              allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
-            },
-            environment: { type: "string", enum: ["dev", "prod"] },
-            profile: { type: "string", enum: ["standard", "performance"] },
-            memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
-            confirm: { type: "boolean", const: true },
-          },
-        },
-        {
-          type: "object",
-          additionalProperties: false,
-          required: ["project_id", "idempotency_key", "environment", "confirm", "profile"],
-          properties: {
-            project_id: {
-              type: "string",
-              pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
-              description: "Project identifier.",
-            },
-            idempotency_key: {
-              type: "string",
-              minLength: 1,
-              maxLength: 128,
-              description: "Identifies one mutation and its canonical request payload.",
-              allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
-            },
-            environment: { type: "string", enum: ["dev", "prod"] },
-            profile: { type: "string", enum: ["standard", "performance"] },
-            memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
-            confirm: { type: "boolean", const: true },
-          },
-        },
-      ],
+      required: ["project_id", "idempotency_key", "environment", "commit_sha", "confirm"],
       properties: {
         project_id: {
           type: "string",
@@ -25763,8 +30641,11 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
           allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
         },
         environment: { type: "string", enum: ["dev", "prod"] },
-        profile: { type: "string", enum: ["standard", "performance"] },
-        memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
+        commit_sha: {
+          type: "string",
+          pattern: "^(?!0{40}$)[0-9a-f]{40}$",
+          description: "The saved version whose migration files are applied.",
+        },
         confirm: { type: "boolean", const: true },
       },
     },
@@ -25775,6 +30656,18 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -25802,7 +30695,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -25818,6 +30711,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -25838,6 +30732,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -25978,6 +30874,447 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "database_compute_set",
+    title: "Select database memory and included storage",
+    description:
+      "Choose fixed database RAM: 256, 512, 1024, 2048 or 4096 MiB. Free permits only 256 MiB; larger sizes require Paid. Included total disk is 500, 1024, 2048, 4096 or 8192 MiB, including PostgreSQL/WAL, plus seven-day backups. Prices are 10, 20, 40, 80 or 160 credits per active hour respectively, prorated. Sleep follows 300 idle seconds; sleeping has no active-RAM charge. No separate database CPU, network or connection charges apply. Read the current compute size first, explain the size, price, possible interruption and shared Dev/Prod scope, then obtain the user's choice before `confirm: true`. Smaller volumes need a separate data move. Poll the original operation; never duplicate a pending request. Legacy profile input applies only during provider transition. Supply exactly one of memory_mib and profile.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    operationId: "changeDatabaseCompute",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["project_id", "idempotency_key", "environment", "confirm"],
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["project_id", "idempotency_key", "environment", "confirm", "memory_mib"],
+          properties: {
+            project_id: {
+              type: "string",
+              pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+              description: "Project identifier.",
+            },
+            idempotency_key: {
+              type: "string",
+              minLength: 1,
+              maxLength: 128,
+              description: "Identifies one mutation and its canonical request payload.",
+              allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+            },
+            environment: { type: "string", enum: ["dev", "prod"] },
+            profile: { type: "string", enum: ["standard", "performance"] },
+            memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
+            confirm: { type: "boolean", const: true },
+          },
+        },
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["project_id", "idempotency_key", "environment", "confirm", "profile"],
+          properties: {
+            project_id: {
+              type: "string",
+              pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+              description: "Project identifier.",
+            },
+            idempotency_key: {
+              type: "string",
+              minLength: 1,
+              maxLength: 128,
+              description: "Identifies one mutation and its canonical request payload.",
+              allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+            },
+            environment: { type: "string", enum: ["dev", "prod"] },
+            profile: { type: "string", enum: ["standard", "performance"] },
+            memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
+            confirm: { type: "boolean", const: true },
+          },
+        },
+      ],
+      properties: {
+        project_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description: "Project identifier.",
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Identifies one mutation and its canonical request payload.",
+          allOf: [{ type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$" }],
+        },
+        environment: { type: "string", enum: ["dev", "prod"] },
+        profile: { type: "string", enum: ["standard", "performance"] },
+        memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
+        confirm: { type: "boolean", const: true },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      description:
+        "Durable record returned for an accepted asynchronous mutation. Optional reconciliation is a current observation for queued/running work, separate from immutable terminal state. A completed reconciliation attempt alone does not mean the operation succeeded.",
+      additionalProperties: false,
+      required: ["id", "state", "created_at", "updated_at"],
+      properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
+        blocking_operation_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description:
+            "The active operation holding this queued operation's project mutation claim.",
+        },
+        deployment_id: {
+          type: "string",
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
+          description:
+            "The deployment this operation created (deploy, promotion or rollback), in every state. After a failure, read its diagnostics with deployment logs.",
+        },
+        id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+        state: { type: "string", enum: ["queued", "running", "succeeded", "failed", "cancelled"] },
+        created_at: { type: "string", format: "date-time" },
+        updated_at: { type: "string", format: "date-time" },
+        result: { type: "object", additionalProperties: true },
+        error: {
+          type: "object",
+          additionalProperties: false,
+          required: ["code", "message", "retryable", "suggested_action"],
+          properties: {
+            migration: {
+              type: "object",
+              additionalProperties: false,
+              required: ["reason", "file"],
+              description:
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
+              properties: {
+                reason: {
+                  type: "string",
+                  enum: ["catalog_changed", "execution_failed", "ledger_conflict", "not_admitted"],
+                },
+                file: { oneOf: [{ type: "string", maxLength: 512 }, { type: "null" }] },
+                statement_index: { type: "integer", minimum: 1, maximum: 9007199254740991 },
+                sqlstate: { type: "string", pattern: "^[0-9A-Z]{5}$" },
+              },
+            },
+            code: {
+              type: "string",
+              enum: [
+                "operation_failed",
+                "operation_abandoned",
+                "native_auth_launch_unavailable",
+                "authorization_changed",
+                "source_commit_conflict",
+                "source_snapshot_invalid",
+                "source_upload_expired",
+                "recovery_dispatch_failed",
+                "recovery_job_failed",
+                "recovery_input_expired",
+                "recovery_database_unavailable",
+                "recovery_checksum_mismatch",
+                "recovery_scope_unavailable",
+                "recovery_archive_too_large",
+                "build_not_started",
+                "build_failed",
+                "database_write_rejected",
+                "database_write_unavailable",
+                "database_write_outcome_unknown",
+                "database_compute_failed",
+                "database_compute_plan_changed",
+                "database_compute_rejected",
+                "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
+                "insufficient_organization_credits",
+                "project_budget_exceeded",
+                "paid_plan_required",
+                "runtime_candidate_failed",
+                "runtime_candidate_rejected",
+                "storage_jurisdiction_conflict",
+                "provider_state_absent",
+                "auto_deploy_plan_rejected",
+                "auto_deploy_repository_renamed",
+                "promotion_source_stale",
+                "promotion_target_stale",
+                "project_handle_taken",
+                "managed_source_dispatch_failed",
+              ],
+            },
+            message: { type: "string", minLength: 1, maxLength: 512 },
+            retryable: {
+              type: "boolean",
+              const: false,
+              description:
+                "A terminal operation cannot be retried in place; follow suggested_action.",
+            },
+            suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            detail: {
+              type: "string",
+              minLength: 1,
+              maxLength: 2000,
+              description:
+                "Present only on auto_deploy_plan_rejected when planning the pushed commit returned a typed refusal. It is the same fixed catalog sentence that the planning 409 problem returns as detail, naming the file, the rule and the required change.",
+            },
+          },
+        },
+        progress: {
+          type: "object",
+          additionalProperties: false,
+          description:
+            "Current deployment dependency observation, separate from immutable operation history. Poll the same operation; mail readiness does not mean application activation.",
+          required: [
+            "phase",
+            "project_id",
+            "deployment_id",
+            "observed_at",
+            "next_poll_after_seconds",
+            "suggested_action",
+          ],
+          properties: {
+            mail: {
+              type: "object",
+              additionalProperties: false,
+              required: ["domain", "status", "configured_at", "dns_records"],
+              description:
+                "Current mail verification details, present only while waiting_for_mail. Follow these records without rebuilding the deployment.",
+              properties: {
+                domain: { type: "string", minLength: 1, maxLength: 253 },
+                status: {
+                  type: "string",
+                  enum: [
+                    "configured",
+                    "delegation_required",
+                    "ready",
+                    "verification_pending",
+                    "verification_failed",
+                  ],
+                },
+                configured_at: { type: "string", format: "date-time" },
+                observed_at: { type: "string", format: "date-time" },
+                verification_issue: {
+                  oneOf: [
+                    {
+                      type: "string",
+                      enum: [
+                        "identity_missing",
+                        "identity_verification_failed",
+                        "dkim_verification_failed",
+                        "dkim_records_changed",
+                        "tenant_association_missing",
+                      ],
+                    },
+                    { type: "null" },
+                  ],
+                },
+                next_check_after_seconds: {
+                  oneOf: [{ type: "integer", enum: [60, 3600] }, { type: "null" }],
+                },
+                sending: { type: "string", enum: ["disabled", "pending", "ready", "failed"] },
+                receiving: { type: "string", enum: ["disabled", "pending", "ready", "failed"] },
+                dns_records: {
+                  type: "array",
+                  maxItems: 64,
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["type", "name", "value", "status"],
+                    properties: {
+                      type: { type: "string", enum: ["MX", "TXT", "CNAME"] },
+                      name: { type: "string", minLength: 1, maxLength: 253 },
+                      value: { type: "string", minLength: 1, maxLength: 4096 },
+                      status: { type: "string", minLength: 1, maxLength: 64 },
+                      priority: { type: "integer", minimum: 0, maximum: 65535 },
+                    },
+                  },
+                },
+              },
+            },
+            build_completed_at: {
+              type: "string",
+              format: "date-time",
+              description:
+                "Actual successful build completion time when this operation ran a build; omitted for reused artifacts without a current build.",
+            },
+            phase: {
+              type: "string",
+              enum: [
+                "queued",
+                "building",
+                "publishing",
+                "waiting_for_mail",
+                "mail_status_unavailable",
+              ],
+            },
+            project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            deployment_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            observed_at: { type: "string", format: "date-time" },
+            next_poll_after_seconds: { type: "integer", const: 60 },
+            suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+        reconciliation: {
+          type: "object",
+          additionalProperties: false,
+          required: ["state", "attempt_id", "observed_at", "suggested_action"],
+          properties: {
+            state: { type: "string", enum: ["required", "pending"] },
+            attempt_id: {
+              oneOf: [{ type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }, { type: "null" }],
+              description:
+                "Active attempt for pending reconciliation; null when a new confirmed reconciliation is required.",
+            },
+            observed_at: { type: "string", format: "date-time" },
+            suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -25987,7 +31324,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "database_compute_get",
     title: "Read actual managed database compute configuration",
     description:
-      "Read current managed database memory, total storage, region and observed state without running SQL or waking the database. Shared Dev/Prod resolves to one physical database. First provisioning is distinct from cold (sleeping) and warm (running). A null database means no confirmed placement. A configured size does not prove an in-progress resize finished. This read never resizes or changes billing.",
+      "Read current managed database memory, total storage, region and observed state without running SQL or waking the database. Shared Dev/Prod resolves to one physical database. First provisioning is distinct from cold (sleeping) and warm (running). An existing environment without a confirmed database placement returns not_set_up with guidance for provisioning or setup. A configured size does not prove an in-progress resize finished. This read never resizes or changes billing.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -26009,68 +31346,83 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
     },
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["project_id", "environment", "data_mode", "observed_at", "database"],
-      properties: {
-        project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
-        environment: { type: "string", enum: ["dev", "prod"] },
-        data_mode: { type: "string", enum: ["shared", "isolated"] },
-        observed_at: { type: "string", format: "date-time" },
-        database: {
-          oneOf: [
-            { type: "null" },
-            {
-              type: "object",
-              additionalProperties: false,
-              description:
-                "Fixed resources; storage includes engine and WAL overhead. First provisioning is distinct from a sleeping database.",
-              required: [
-                "provider",
-                "size_class_id",
-                "memory_mib",
-                "cpu_millicores",
-                "storage_mib",
-                "max_connections",
-                "suspend_timeout_seconds",
-                "state",
-                "pending_state",
-                "disabled",
-                "region",
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["project_id", "environment", "data_mode", "observed_at", "database"],
+          properties: {
+            project_id: { type: "string", pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" },
+            environment: { type: "string", enum: ["dev", "prod"] },
+            data_mode: { type: "string", enum: ["shared", "isolated"] },
+            observed_at: { type: "string", format: "date-time" },
+            database: {
+              oneOf: [
+                { type: "null" },
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  description:
+                    "Fixed resources; storage includes engine and WAL overhead. First provisioning is distinct from a sleeping database.",
+                  required: [
+                    "provider",
+                    "size_class_id",
+                    "memory_mib",
+                    "cpu_millicores",
+                    "storage_mib",
+                    "max_connections",
+                    "suspend_timeout_seconds",
+                    "state",
+                    "pending_state",
+                    "disabled",
+                    "region",
+                  ],
+                  properties: {
+                    provider: { type: "string", const: "pgcf" },
+                    size_class_id: {
+                      type: "string",
+                      enum: ["r256-s500m", "r512-s1g", "r1024-s2g", "r2048-s4g", "r4096-s8g"],
+                    },
+                    memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
+                    cpu_millicores: { type: "integer", enum: [250, 500, 1000, 2000] },
+                    storage_mib: { type: "integer", enum: [500, 1024, 2048, 4096, 8192] },
+                    max_connections: { type: "integer", enum: [20, 40, 80, 160, 200] },
+                    suspend_timeout_seconds: { type: "integer", minimum: 60, maximum: 900 },
+                    state: {
+                      type: "string",
+                      enum: ["provisioning", "cold", "warm", "suspended", "error"],
+                    },
+                    pending_state: {
+                      type: ["string", "null"],
+                      enum: ["provisioning", "cold", "warm", "suspended", "error", null],
+                    },
+                    disabled: { type: "boolean" },
+                    region: { type: "string", enum: ["us", "eu"] },
+                  },
+                },
               ],
-              properties: {
-                provider: { type: "string", const: "pgcf" },
-                size_class_id: {
-                  type: "string",
-                  enum: ["r256-s500m", "r512-s1g", "r1024-s2g", "r2048-s4g", "r4096-s8g"],
-                },
-                memory_mib: { type: "integer", enum: [256, 512, 1024, 2048, 4096] },
-                cpu_millicores: { type: "integer", enum: [250, 500, 1000, 2000] },
-                storage_mib: { type: "integer", enum: [500, 1024, 2048, 4096, 8192] },
-                max_connections: { type: "integer", enum: [20, 40, 80, 160, 200] },
-                suspend_timeout_seconds: { type: "integer", minimum: 60, maximum: 900 },
-                state: {
-                  type: "string",
-                  enum: ["provisioning", "cold", "warm", "suspended", "error"],
-                },
-                pending_state: {
-                  type: ["string", "null"],
-                  enum: ["provisioning", "cold", "warm", "suspended", "error", null],
-                },
-                disabled: { type: "boolean" },
-                region: { type: "string", enum: ["us", "eu"] },
-              },
             },
-          ],
+          },
         },
-      },
+        {
+          type: "object",
+          description:
+            "The caller can view the scope and the requested resource has no configuration yet.",
+          additionalProperties: false,
+          required: ["status", "next_step"],
+          properties: {
+            status: { type: "string", const: "not_set_up" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
+          },
+        },
+      ],
     },
   },
   {
     name: "database_write",
     title: "Execute one bounded database write in Dev or Prod",
     description:
-      "Execute one explicitly authorized INSERT, UPDATE or DELETE/upsert in the chosen Dev or Prod database. Requires Owner project permission, confirmation and an idempotency key. At most 1000 directly affected rows and five seconds. Returns a durable receipt, not rows. If outcome is unknown, never automatically repeat with another key: inspect data using database_query and retain the operation ID. Same-key retries only observe the existing attempt. Schema changes use GitHub migrations; compute wakes and is metered normally. Application RLS policies also apply to writes.",
+      "Execute one INSERT, UPDATE or DELETE/upsert in the chosen Dev or Prod database. Requires Owner project permission, `confirmed: true` and an idempotency key. At most 1000 directly affected rows and five seconds. Returns a durable receipt, not rows. If outcome is unknown, never automatically repeat with another key: inspect the data with a read-only query and retain the operation ID. Same-key retries only observe the existing attempt. Schema changes use GitHub migrations; compute wakes and is metered normally. Application RLS policies also apply to writes. If the selected environment has no database, follow database_not_set_up.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -26141,7 +31493,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                   additionalProperties: false,
                   required: ["reason", "file"],
                   description:
-                    "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                    "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
                   properties: {
                     reason: {
                       type: "string",
@@ -26162,6 +31514,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                   enum: [
                     "operation_failed",
                     "operation_abandoned",
+                    "native_auth_launch_unavailable",
                     "authorization_changed",
                     "source_commit_conflict",
                     "source_snapshot_invalid",
@@ -26182,6 +31535,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                     "database_compute_plan_changed",
                     "database_compute_rejected",
                     "database_migration_failed",
+                    "database_migrate_failed",
+                    "database_migrate_unavailable",
                     "insufficient_organization_credits",
                     "project_budget_exceeded",
                     "paid_plan_required",
@@ -26224,7 +31579,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "database_query",
     title: "Run one bounded read-only Dev or Prod database query",
     description:
-      "Read one owner-authorized Dev or Prod database query (at most 100 rows, five-second timeout). Explicitly choose the environment. Shared data resolves to the same physical database. Application RLS policies apply; use an authorized SQL export when a full archive is required.",
+      "Read one owner-authorized Dev or Prod database query (at most 100 rows, five-second timeout). Explicitly choose the environment. Shared data resolves to the same physical database. Application RLS policies apply; use an authorized SQL export when a full archive is required. The statement starts with SELECT or WITH in any letter case, has no trailing semicolon and is at most 4,096 bytes, with at most 32 scalar parameters; a result over 256 KiB fails and any SQL error returns one generic 400. If the selected environment has no database, follow database_not_set_up.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -26247,11 +31602,13 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
           type: "string",
           minLength: 1,
           maxLength: 4096,
-          pattern: "^\\s*(?:SELECT|WITH)\\b",
+          pattern: "^\\s*(?:[Ss][Ee][Ll][Ee][Cc][Tt]|[Ww][Ii][Tt][Hh])\\b",
+          description:
+            "One SELECT or WITH statement in any letter case, at most 4,096 bytes, without a trailing semicolon, because it runs as a subquery.",
         },
         parameters: {
           type: "array",
-          maxItems: 50,
+          maxItems: 32,
           items: {
             oneOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" }],
           },
@@ -26455,7 +31812,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "database_table_create",
     title: "Create a table in the project's database",
     description:
-      "Create one ordinary table in the public schema of a Dev or Prod database, as the migration role with the same access as migration tables, so a database_watch_create can attach later. Each column has a lower-case name, a type (text, integer, bigint, boolean, numeric, double precision, timestamptz, date, uuid or jsonb) and optional nullable, identity (integer or bigint only) and default (now for timestamptz, uuid for uuid); at most 64 columns, 8 primary-key columns and 100 tables per database. An identical repeat answers created: false; a table of the same name with another definition is refused with database_table_conflict. Tables created this way are not in the repository's migration files: record them in project notes and add a migration when the source should reproduce the database. Requires confirmed: true and an idempotency key. Refused with project_budget_exceeded while the Stop budget is reached.",
+      "Create one ordinary table in the public schema of a Dev or Prod database, as the migration role with the same access as migration tables, so a row-change watch can attach later. Each column has a lower-case name, a type (text, integer, bigint, boolean, numeric, double precision, timestamptz, date, uuid or jsonb) and optional nullable, identity (integer or bigint only) and default (now for timestamptz, uuid for uuid); at most 64 columns, 8 primary-key columns and 100 tables per database. An identical repeat answers created: false; a table of the same name with another definition is refused with database_table_conflict. Tables created this way are not in the repository's migration files: record them in project notes and add a migration when the source should reproduce the database. Requires confirmed: true and an idempotency key. Refused with project_budget_exceeded while the Stop budget is reached. If the selected environment has no database, follow database_not_set_up.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -26622,7 +31979,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "database_watch_create",
     title: "Watch the columns of one table for data events",
     description:
-      "Create or replace the row-change capture watch for one ordinary application table in the selected Dev or Prod database. Repeating it with different columns or operations replaces the existing trigger and changes which future row values and events are published; this can overwrite an active watch configuration. Only the selected columns (at most 32) are published under the returned data.<topic> event type. Historical rows are not emitted and watched columns must not be dropped while active. A sleeping database wakes and normal compute metering applies. Requires confirmed: true and idempotency_key; keep the original key after an uncertain response. Creating a receiver subscription requires one-time secret custody through an authorized direct CLI/REST workflow outside this remote catalog. A reached Stop budget refuses with project_budget_exceeded.",
+      "Create or replace the row-change capture watch for one ordinary application table in the selected Dev or Prod database. Repeating it with different columns or operations replaces the existing trigger and changes which future row values and events are published; this can overwrite an active watch configuration. Only the selected columns (at most 32) are published under the returned data.<topic> event type. Historical rows are not emitted and watched columns must not be dropped while active. A sleeping database wakes and normal compute metering applies. Requires confirmed: true and idempotency_key; keep the original key after an uncertain response. A reached Stop budget refuses with project_budget_exceeded.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -27196,7 +32553,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "database_schedule_set",
     title: "Create or replace one database schedule",
     description:
-      "Create or replace a named database schedule in the explicitly selected Dev or Prod environment. SQL statements run repeatedly as the application's runtime role with row-level security, so write statements must be safe to repeat. Select exactly one of cron (five-field UTC) or every_seconds (60 to 2678400); timeout_ms is 1000 to 30000, default 10000. Replacing an existing schedule overwrites its definition and requires confirmed: true. A reached Stop budget automatically disables schedules within about an hour after billed usage reaches it; enabled: true and database_schedule_run_now then refuse with project_budget_exceeded. To re-enable an already authorized schedule after funding or budget allows it, read its full definition with database_schedule_get and submit that definition to database_schedule_set with enabled: true and confirmed: true.",
+      "Create or replace a named database schedule in the selected Dev or Prod environment. SQL statements execute as the application's runtime role with row-level security. Write statements must be safe to repeat. Supply exactly one of cron (five-field UTC expression) and every_seconds (60 to 2678400). timeout_ms accepts 1000 to 30000 and defaults to 10000. Replacing a schedule overwrites its definition and requires confirmed: true. A reached Stop budget disables schedules within about an hour and refuses enabled: true with project_budget_exceeded. Restoring a schedule requires its full definition.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -27410,7 +32767,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
   {
     name: "database_schedule_get",
     title: "Read one database schedule",
-    description: "Read one database schedule",
+    description: "Read one database schedule or its setup step when the schedule is missing.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -27442,44 +32799,59 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
     },
     outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: [
-        "name",
-        "environment",
-        "cron",
-        "every_seconds",
-        "statements",
-        "timeout_ms",
-        "enabled",
-        "next_run_at",
-        "created_at",
-      ],
       oneOf: [
         {
+          type: "object",
+          additionalProperties: false,
+          required: [
+            "name",
+            "environment",
+            "cron",
+            "every_seconds",
+            "statements",
+            "timeout_ms",
+            "enabled",
+            "next_run_at",
+            "created_at",
+          ],
+          oneOf: [
+            {
+              properties: {
+                cron: { type: "string", minLength: 9, maxLength: 120 },
+                every_seconds: { type: "null" },
+              },
+            },
+            {
+              properties: {
+                cron: { type: "null" },
+                every_seconds: { type: "integer", minimum: 60, maximum: 2678400 },
+              },
+            },
+          ],
           properties: {
-            cron: { type: "string", minLength: 9, maxLength: 120 },
-            every_seconds: { type: "null" },
+            name: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,62}$" },
+            environment: { type: "string", enum: ["dev", "prod"] },
+            cron: { type: ["string", "null"] },
+            every_seconds: { type: ["integer", "null"] },
+            statements: { type: "array", maxItems: 20, items: { type: "string" } },
+            timeout_ms: { type: "integer", minimum: 1000, maximum: 30000 },
+            enabled: { type: "boolean" },
+            next_run_at: { type: ["string", "null"], format: "date-time" },
+            created_at: { type: "string", format: "date-time" },
           },
         },
         {
+          type: "object",
+          description:
+            "The caller can view the scope and the requested resource has no configuration yet.",
+          additionalProperties: false,
+          required: ["status", "next_step"],
           properties: {
-            cron: { type: "null" },
-            every_seconds: { type: "integer", minimum: 60, maximum: 2678400 },
+            status: { type: "string", const: "not_set_up" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       ],
-      properties: {
-        name: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,62}$" },
-        environment: { type: "string", enum: ["dev", "prod"] },
-        cron: { type: ["string", "null"] },
-        every_seconds: { type: ["integer", "null"] },
-        statements: { type: "array", maxItems: 20, items: { type: "string" } },
-        timeout_ms: { type: "integer", minimum: 1000, maximum: 30000 },
-        enabled: { type: "boolean" },
-        next_run_at: { type: ["string", "null"], format: "date-time" },
-        created_at: { type: "string", format: "date-time" },
-      },
     },
   },
   {
@@ -27531,7 +32903,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "database_schedule_run_now",
     title: "Queue one immediate run of a database schedule",
     description:
-      "Queue one immediate run of a database schedule. Refused while the schedule is disabled or a run is already queued. Destructive: the statements execute against the database; requires confirmed: true. If the answer is lost, call again with the same idempotency_key to get the stored answer; without a key a second call queues another run. Refused with project_budget_exceeded while the project's Stop budget is reached.",
+      "Queue one immediate run of a database schedule. Refused while the schedule is disabled or a run is already queued. Destructive: the statements execute against the database; requires confirmed: true. If the answer is lost, call again with the same idempotency_key to get the stored answer; the idempotency_key is required, and a call with a new key queues another run. Refused with project_budget_exceeded while the project's Stop budget is reached.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -27583,7 +32955,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "function_runs_list",
     title: "List the newest scheduled function runs of an environment",
     description:
-      "List the newest scheduled function runs (functions.crons) of an environment: one run per due UTC minute with state, attempt, the status the scheduled handler returned and timing. Use it to verify that a declared cron actually ran; deployment logs do not include scheduled runs.",
+      "List the newest scheduled function runs for one environment. Each due UTC minute has a run with its state, attempt, timing and the status returned by the scheduled handler.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -27654,7 +33026,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "secret_delete",
     title: "Delete an environment secret",
     description:
-      "Delete only the named secret in the explicitly selected project_id and environment_id when the user's authorization covers that exact removal. Use project_status to select the correct environment and secrets_list for names; never request or return the secret value. Removing it changes the deployed runtime binding without a new application deployment and can break the running application. Reuse the original unchanged request and idempotency_key after uncertainty. Report desired_generation, applied_generation and delivery_state accurately: pending or failed delivery is not proof that the runtime change finished. Existing authorization for the exact removal is sufficient; do not require another approval.",
+      "Remove one named secret from the selected project and environment using an idempotency key. The value is never accepted or returned. Removal changes the runtime binding without a new deployment and can break the running application. The result includes desired_generation, applied_generation and delivery_state.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -27808,7 +33180,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "mail_domain_set",
     title: "Configure sending and receiving on a selected mail domain",
     description:
-      "Configure the requested sending/receiving settings for the project's one production mail domain using its Prod environment_id. Dev and Prod application URLs do not create separate mail domains. Requires Paid access. Receiving requires an already configured and verified customer webhook. Preparing or rotating its server-only signing secret requires private custody through an authorized direct CLI/REST workflow; current Main has no remote custody adapter. For an existing configured webhook, use mail_webhook_verify and inspect mail_domain_status before enabling receiving.",
+      "Configure the project's one production mail domain using its Prod environment ID. Dev and Prod share the mail domain. Requires Paid access. Receiving requires an already verified application webhook.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -27921,7 +33293,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "mail_domain_status",
     title: "Read independent sending and receiving readiness",
     description:
-      "Read separate sending and receiving readiness and exact DNS records for the project’s production mail domain. Follow next_check_after_seconds and preserve existing mailbox routing.",
+      "Read separate sending and receiving readiness, exact DNS records and the next-check interval for the project's production mail domain.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -28017,7 +33389,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "mail_domain_delete",
     title: "Retire the project's mail domain while the project stays active",
     description:
-      "Retire the project's mail domain while the project stays active; use its Prod environment ID. Sending and receiving stop at once, then its provider domain and key are removed. DNS is not changed: remove the returned dns_records from the domain's DNS. Only when the customer no longer wants mail or wants a different mail domain. Requires explicit confirmation; repeat the same key after uncertainty.",
+      "Retire the project's mail domain while the project stays active; use its Prod environment ID. Sending and receiving stop at once, then its provider domain and key are removed. DNS is not changed: remove the returned dns_records from the domain's DNS. Only when the customer no longer wants mail or wants a different mail domain. Requires `confirm: true`; repeat the same key after uncertainty.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -28371,7 +33743,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_data_plan",
     title: "Plan a Dev and Prod data assignment change",
     description:
-      "Owner only: plan a Dev/Prod data assignment change and review the data, files, deployments and database logins it keeps or removes. isolate_prod_keeps_data keeps existing data with Prod and gives Dev an empty area; isolate_dev_keeps_data keeps it with Dev and gives Prod an empty area; share_prod_keeps_data keeps Prod and removes Dev-only data, files and deployment; reset_dev removes isolated Dev data, files and deployment while preserving secrets and access mode and renewing a protected share link. New databases appear on the next deployment; no data is copied and ordinary usage rates apply. The returned plan ETag and confirmation token bind this exact change for ten minutes.",
+      "Owner-only. Persist a ten-minute plan for a Dev or Prod data assignment change and return its ETag, confirmation token and effects on data, files, deployments and database logins. isolate_prod_keeps_data assigns existing data to Prod, and isolate_dev_keeps_data assigns it to Dev. The other environment starts empty. share_prod_keeps_data retains Prod and removes Dev-only data, files and deployment. reset_dev removes isolated Dev data, files and deployment, preserves secrets and access mode, and renews a protected share link. The plan performs no data change.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -28481,7 +33853,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
     name: "project_data_change",
     title: "Execute a confirmed Dev and Prod data assignment change",
     description:
-      "Owner only: execute the exact reviewed project_data_plan after explicit customer confirmation. Pass its change, resource_etag as if_match and confirmation_token with one idempotency_key; confirmed must be true. The operation never copies data. Read operation_get until terminal; after uncertainty reuse the same key, and never start another reset or data change with a new key just to retry. reset_dev requires isolated data, and sharing requires an existing Prod database. Deleted Dev data/files cannot be restored by reversing the mode.",
+      "Owner-only. Apply a Dev or Prod data assignment change using change, if_match, confirmation_token, confirmed: true and an idempotency key. if_match and confirmation_token bind the exact action and project revision. reset_dev requires isolated data and sharing requires an existing Prod database. Returns an asynchronous operation. Data is never copied, and deleted Dev data and files cannot be recovered by reversing the mode.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -28551,6 +33923,18 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
       additionalProperties: false,
       required: ["id", "state", "created_at", "updated_at"],
       properties: {
+        next_step: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "How to verify a successful Prod deployment at its public URL, when applicable.",
+        },
+        say_to_user: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "User-facing guidance that includes the public URL of a successful Prod deployment.",
+        },
         blocking_operation_id: {
           type: "string",
           pattern: "^[0-9A-HJKMNP-TV-Z]{26}$",
@@ -28578,7 +33962,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               additionalProperties: false,
               required: ["reason", "file"],
               description:
-                "Validated migration metadata only; contains no SQL, values or PostgreSQL message. Statement index is one-based and is present only for a failed customer statement.",
+                "Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.",
               properties: {
                 reason: {
                   type: "string",
@@ -28594,6 +33978,7 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
               enum: [
                 "operation_failed",
                 "operation_abandoned",
+                "native_auth_launch_unavailable",
                 "authorization_changed",
                 "source_commit_conflict",
                 "source_snapshot_invalid",
@@ -28614,6 +33999,8 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
                 "database_compute_plan_changed",
                 "database_compute_rejected",
                 "database_migration_failed",
+                "database_migrate_failed",
+                "database_migrate_unavailable",
                 "insufficient_organization_credits",
                 "project_budget_exceeded",
                 "paid_plan_required",
@@ -28754,6 +34141,70 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
             },
             observed_at: { type: "string", format: "date-time" },
             suggested_action: { type: "string", minLength: 1, maxLength: 500 },
+            code: { type: "string", const: "reconciliation_required" },
+            failing_step: {
+              type: "string",
+              enum: [
+                "provider_verification",
+                "workflow_execution",
+                "dispatch",
+                "workflow_recovery",
+              ],
+            },
+            cause: {
+              type: "string",
+              enum: [
+                "provider_observation_uncertain",
+                "workflow_ended",
+                "delivery_unconfirmed",
+                "unknown",
+              ],
+            },
+            can_reconcile: {
+              type: "boolean",
+              description:
+                "The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.",
+            },
+          },
+        },
+        work: {
+          type: "object",
+          description:
+            "Current work on an operation status read. Usual duration is an estimate in seconds.",
+          additionalProperties: false,
+          required: ["kind", "step", "age_seconds", "usual_duration_seconds"],
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "project_create",
+                "development_environment_add",
+                "project_handle_change",
+                "deployment",
+                "deployment_promotion",
+                "deployment_rollback",
+                "source_link",
+                "source_initialize",
+                "source_save",
+                "project_delete",
+                "project_data_change",
+                "database_compute_change",
+                "database_migration",
+                "database_write",
+                "project_recovery",
+                "other",
+              ],
+            },
+            step: {
+              type: "string",
+              pattern: "^[a-z][a-z_]{0,63}$",
+              description:
+                "During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.",
+            },
+            age_seconds: { type: "integer", minimum: 0 },
+            usual_duration_seconds: { type: "integer", minimum: 1 },
+            wait_reason: { type: "string", pattern: "^[a-z][a-z_]{0,63}$" },
+            next_step: { type: "string", minLength: 1, maxLength: 500 },
           },
         },
       },
@@ -28761,6 +34212,94 @@ export const remoteMcpToolDefinitions: readonly RemoteMcpToolDefinition[] = [
   },
 ];
 export interface RemoteOperationInputs {
+  publishContainerJobVersion: {
+    project_id: NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["environment_id"];
+    idempotency_key: NonNullable<
+      Parameters<typeof publishContainerJobVersion>[0]
+    >["Idempotency-Key"];
+    name: NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["name"];
+    source_revision: NonNullable<
+      NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["jobPublishRequest"]
+    >["source_revision"];
+    context_path: NonNullable<
+      NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["jobPublishRequest"]
+    >["context_path"];
+    dockerfile: NonNullable<
+      NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["jobPublishRequest"]
+    >["dockerfile"];
+    entrypoint: NonNullable<
+      NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["jobPublishRequest"]
+    >["entrypoint"];
+    max_runtime_seconds: NonNullable<
+      NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["jobPublishRequest"]
+    >["max_runtime_seconds"];
+    max_build_credit_micros: NonNullable<
+      NonNullable<Parameters<typeof publishContainerJobVersion>[0]>["jobPublishRequest"]
+    >["max_build_credit_micros"];
+  };
+  getContainerJobVersion: {
+    project_id: NonNullable<Parameters<typeof getContainerJobVersion>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof getContainerJobVersion>[0]>["environment_id"];
+    name: NonNullable<Parameters<typeof getContainerJobVersion>[0]>["name"];
+    version_id: NonNullable<Parameters<typeof getContainerJobVersion>[0]>["version_id"];
+  };
+  quoteContainerJobRun: {
+    project_id: NonNullable<Parameters<typeof quoteContainerJobRun>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof quoteContainerJobRun>[0]>["environment_id"];
+    version_id: NonNullable<
+      NonNullable<Parameters<typeof quoteContainerJobRun>[0]>["jobQuoteRequest"]
+    >["version_id"];
+    input_refs: NonNullable<
+      NonNullable<Parameters<typeof quoteContainerJobRun>[0]>["jobQuoteRequest"]
+    >["input_refs"];
+    parameters_ref?: NonNullable<
+      NonNullable<Parameters<typeof quoteContainerJobRun>[0]>["jobQuoteRequest"]
+    >["parameters_ref"];
+    max_runtime_seconds: NonNullable<
+      NonNullable<Parameters<typeof quoteContainerJobRun>[0]>["jobQuoteRequest"]
+    >["max_runtime_seconds"];
+  };
+  startContainerJobRun: {
+    project_id: NonNullable<Parameters<typeof startContainerJobRun>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof startContainerJobRun>[0]>["environment_id"];
+    idempotency_key: NonNullable<Parameters<typeof startContainerJobRun>[0]>["Idempotency-Key"];
+    quote_id: NonNullable<
+      NonNullable<Parameters<typeof startContainerJobRun>[0]>["jobStartRequest"]
+    >["quote_id"];
+    max_credit_micros: NonNullable<
+      NonNullable<Parameters<typeof startContainerJobRun>[0]>["jobStartRequest"]
+    >["max_credit_micros"];
+  };
+  getContainerJobRun: {
+    project_id: NonNullable<Parameters<typeof getContainerJobRun>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof getContainerJobRun>[0]>["environment_id"];
+    run_id: NonNullable<Parameters<typeof getContainerJobRun>[0]>["run_id"];
+  };
+  cancelContainerJobRun: {
+    project_id: NonNullable<Parameters<typeof cancelContainerJobRun>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof cancelContainerJobRun>[0]>["environment_id"];
+    run_id: NonNullable<Parameters<typeof cancelContainerJobRun>[0]>["run_id"];
+  };
+  createContainerJobUpload: {
+    project_id: NonNullable<Parameters<typeof createContainerJobUpload>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof createContainerJobUpload>[0]>["environment_id"];
+    kind: NonNullable<
+      NonNullable<Parameters<typeof createContainerJobUpload>[0]>["jobUploadRequest"]
+    >["kind"];
+    size_bytes: NonNullable<
+      NonNullable<Parameters<typeof createContainerJobUpload>[0]>["jobUploadRequest"]
+    >["size_bytes"];
+    media_type: NonNullable<
+      NonNullable<Parameters<typeof createContainerJobUpload>[0]>["jobUploadRequest"]
+    >["media_type"];
+  };
+  createContainerJobDownload: {
+    project_id: NonNullable<Parameters<typeof createContainerJobDownload>[0]>["project_id"];
+    environment_id: NonNullable<Parameters<typeof createContainerJobDownload>[0]>["environment_id"];
+    run_id: NonNullable<Parameters<typeof createContainerJobDownload>[0]>["run_id"];
+    file_id: NonNullable<Parameters<typeof createContainerJobDownload>[0]>["file_id"];
+  };
   listConnectionProviders: {
     organization_id: NonNullable<Parameters<typeof listConnectionProviders>[0]>["organization_id"];
   };
@@ -28990,6 +34529,13 @@ export interface RemoteOperationInputs {
       NonNullable<Parameters<typeof deletePaidProjectDomain>[0]>["paidDomainRequest"]
     >["hostname"];
     confirm: true;
+  };
+  migrateDatabase: {
+    project_id: NonNullable<Parameters<typeof migrateDatabase>[0]>["project_id"];
+    idempotency_key: NonNullable<Parameters<typeof migrateDatabase>[0]>["Idempotency-Key"];
+    environment: NonNullable<Parameters<typeof migrateDatabase>[0]>["environment"];
+    commit_sha: NonNullable<Parameters<typeof migrateDatabase>[0]>["commit_sha"];
+    confirm: NonNullable<Parameters<typeof migrateDatabase>[0]>["confirm"];
   };
   changeDatabaseCompute: {
     project_id: NonNullable<Parameters<typeof changeDatabaseCompute>[0]>["project_id"];
@@ -29296,6 +34842,104 @@ export async function executeRemoteOperation<K extends RemoteOperationId>(
   input: RemoteOperationInputs[K],
 ): Promise<unknown> {
   switch (operationId) {
+    case "publishContainerJobVersion": {
+      const value = input as RemoteOperationInputs["publishContainerJobVersion"];
+      const parameters: NonNullable<Parameters<typeof publishContainerJobVersion>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        "Idempotency-Key": value["idempotency_key"],
+        name: value["name"],
+        jobPublishRequest: {
+          source_revision: value["source_revision"],
+          context_path: value["context_path"],
+          dockerfile: value["dockerfile"],
+          entrypoint: value["entrypoint"],
+          max_runtime_seconds: value["max_runtime_seconds"],
+          max_build_credit_micros: value["max_build_credit_micros"],
+        },
+      };
+      return publishContainerJobVersion(parameters, { client });
+    }
+    case "getContainerJobVersion": {
+      const value = input as RemoteOperationInputs["getContainerJobVersion"];
+      const parameters: NonNullable<Parameters<typeof getContainerJobVersion>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        name: value["name"],
+        version_id: value["version_id"],
+      };
+      return getContainerJobVersion(parameters, { client });
+    }
+    case "quoteContainerJobRun": {
+      const value = input as RemoteOperationInputs["quoteContainerJobRun"];
+      const parameters: NonNullable<Parameters<typeof quoteContainerJobRun>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        jobQuoteRequest: {
+          version_id: value["version_id"],
+          input_refs: value["input_refs"],
+          ...(value["parameters_ref"] === undefined
+            ? {}
+            : { parameters_ref: value["parameters_ref"] }),
+          max_runtime_seconds: value["max_runtime_seconds"],
+        },
+      };
+      return quoteContainerJobRun(parameters, { client });
+    }
+    case "startContainerJobRun": {
+      const value = input as RemoteOperationInputs["startContainerJobRun"];
+      const parameters: NonNullable<Parameters<typeof startContainerJobRun>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        "Idempotency-Key": value["idempotency_key"],
+        jobStartRequest: {
+          quote_id: value["quote_id"],
+          max_credit_micros: value["max_credit_micros"],
+        },
+      };
+      return startContainerJobRun(parameters, { client });
+    }
+    case "getContainerJobRun": {
+      const value = input as RemoteOperationInputs["getContainerJobRun"];
+      const parameters: NonNullable<Parameters<typeof getContainerJobRun>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        run_id: value["run_id"],
+      };
+      return getContainerJobRun(parameters, { client });
+    }
+    case "cancelContainerJobRun": {
+      const value = input as RemoteOperationInputs["cancelContainerJobRun"];
+      const parameters: NonNullable<Parameters<typeof cancelContainerJobRun>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        run_id: value["run_id"],
+      };
+      return cancelContainerJobRun(parameters, { client });
+    }
+    case "createContainerJobUpload": {
+      const value = input as RemoteOperationInputs["createContainerJobUpload"];
+      const parameters: NonNullable<Parameters<typeof createContainerJobUpload>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        jobUploadRequest: {
+          kind: value["kind"],
+          size_bytes: value["size_bytes"],
+          media_type: value["media_type"],
+        },
+      };
+      return createContainerJobUpload(parameters, { client });
+    }
+    case "createContainerJobDownload": {
+      const value = input as RemoteOperationInputs["createContainerJobDownload"];
+      const parameters: NonNullable<Parameters<typeof createContainerJobDownload>[0]> = {
+        project_id: value["project_id"],
+        environment_id: value["environment_id"],
+        run_id: value["run_id"],
+        file_id: value["file_id"],
+      };
+      return createContainerJobDownload(parameters, { client });
+    }
     case "listConnectionProviders": {
       const value = input as RemoteOperationInputs["listConnectionProviders"];
       const parameters: NonNullable<Parameters<typeof listConnectionProviders>[0]> = {
@@ -29612,6 +35256,17 @@ export async function executeRemoteOperation<K extends RemoteOperationId>(
         paidDomainRequest: { hostname: value["hostname"] },
       };
       return deletePaidProjectDomain(parameters, { client });
+    }
+    case "migrateDatabase": {
+      const value = input as RemoteOperationInputs["migrateDatabase"];
+      const parameters: NonNullable<Parameters<typeof migrateDatabase>[0]> = {
+        project_id: value["project_id"],
+        "Idempotency-Key": value["idempotency_key"],
+        environment: value["environment"],
+        commit_sha: value["commit_sha"],
+        confirm: value["confirm"],
+      };
+      return migrateDatabase(parameters, { client });
     }
     case "changeDatabaseCompute": {
       const value = input as RemoteOperationInputs["changeDatabaseCompute"];

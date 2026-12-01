@@ -1,4 +1,8 @@
 import type { BoundMakeAction, MakeActionBinding } from "./make-action-execution.js";
+import {
+  parseConnectionResponse,
+  type MakeCredentialSelection,
+} from "@ohmyhost/contracts/connection-management";
 /** The selected WorkOS session workspace is context; only current memberships may expand it. */
 export async function integrationSessionMemberships(
   principal: AuthenticatedPrincipal,
@@ -43,6 +47,72 @@ interface ConnectionSelection {
   teamId: number;
   connectionId: number;
 }
+
+type MakeCredentialRequestState =
+  | "running"
+  | "denied"
+  | "uncertain"
+  | "conflict"
+  | "reconnect_required"
+  | "not_found";
+
+export type MakeCredentialRequestResult =
+  | {
+      state: "created";
+      request_id: string;
+      provider_status: string;
+      authorization_url?: string;
+      expires_at?: string | null;
+    }
+  | { state: MakeCredentialRequestState; request_id?: string };
+
+export interface MakeCredentialRequestBroker {
+  createMakeCredentialRequest(input: {
+    organizationId: string;
+    principalId: string;
+    grantId: string;
+    providerOrganizationId: number;
+    teamId: number;
+    selections: {
+      appName: string;
+      appVersion: number;
+      moduleIds?: string[];
+      endpointNames?: string[];
+    }[];
+    idempotencyKey: string;
+    mutationAuthority: unknown;
+  }): Promise<unknown>;
+  getMakeCredentialRequest(input: {
+    organizationId: string;
+    principalId: string;
+    grantId: string;
+    requestId: string;
+  }): Promise<unknown>;
+}
+
+function credentialRequestResult(raw: unknown, includeLink: boolean): MakeCredentialRequestResult {
+  if (!raw || typeof raw !== "object" || !("state" in raw))
+    throw new Error("integration_response_invalid");
+  const requestId = "requestId" in raw ? raw.requestId : undefined;
+  if (raw.state === "denied" || raw.state === "conflict" || raw.state === "not_found")
+    return { state: raw.state };
+  return parseConnectionResponse(
+    includeLink ? "connection-credential-request-create" : "connection-credential-request-status",
+    {
+      state: raw.state,
+      ...(requestId === undefined ? {} : { request_id: requestId }),
+      ...(raw.state === "created" && "providerStatus" in raw
+        ? { provider_status: raw.providerStatus }
+        : {}),
+      ...(raw.state === "created" && "expiresAt" in raw ? { expires_at: raw.expiresAt } : {}),
+      // The broker validates the link against the selected Make zone and request. Expose it only on create.
+      ...(includeLink && raw.state === "created" && "authorizationUrl" in raw
+        ? { authorization_url: raw.authorizationUrl }
+        : {}),
+    },
+  ) as MakeCredentialRequestResult;
+}
+
 export interface ConnectionImport {
   id: string;
   grant_id: string;
@@ -114,6 +184,20 @@ export interface IntegrationManagementPort {
       action: BoundMakeAction;
     },
   ): Promise<MakeActionBinding | null>;
+  createMakeCredentialRequest?(
+    input: IntegrationMutationRequest & {
+      grantId: string;
+      providerOrganizationId: number;
+      teamId: number;
+      selections: MakeCredentialSelection[];
+    },
+  ): Promise<MakeCredentialRequestResult>;
+  getMakeCredentialRequest?(input: {
+    organizationId: string;
+    principalId: string;
+    grantId: string;
+    requestId: string;
+  }): Promise<MakeCredentialRequestResult>;
   list?(input: {
     readonly organizationId: string;
     readonly principal: AuthenticatedPrincipal;
@@ -168,7 +252,7 @@ export function createIntegrationManagement(input: {
   readonly registration: string;
   readonly resolveOrganization: (workosOrganizationId: string) => Promise<string | null>;
   readonly store: IntegrationPortalStore;
-  readonly broker?: {
+  readonly broker?: Partial<MakeCredentialRequestBroker> & {
     listConnectionCatalog(input: unknown): Promise<unknown>;
     disconnectConnectionGrant(
       input: unknown,
@@ -176,9 +260,11 @@ export function createIntegrationManagement(input: {
   };
   readonly readiness: () => Promise<boolean>;
   readonly catalogReadiness?: () => Promise<boolean>;
+  /** Without a project the proof is the workspace proof; project writes pass their destination. */
   readonly delegation: (
     principal: AuthenticatedPrincipal,
     organizationId: string,
+    project?: { readonly projectId: string; readonly environmentId: string },
   ) => Promise<McpHandoffAuthority | null>;
 }): IntegrationManagementPort {
   if (input.secret.length < 32 || new URL(input.origin).origin !== input.origin)
@@ -240,6 +326,49 @@ export function createIntegrationManagement(input: {
         connections: named(value["connections"]),
       };
     },
+    async createMakeCredentialRequest(request) {
+      const broker = input.broker;
+      if (!broker?.createMakeCredentialRequest) throw new Error("connection_provider_unavailable");
+      const {
+        organizationId,
+        principal,
+        grantId,
+        providerOrganizationId,
+        teamId,
+        selections,
+        idempotencyKey,
+      } = request;
+      const delegation = principal.connectUser
+        ? await input.delegation(principal, organizationId)
+        : null;
+      if (principal.connectUser && !delegation) throw new Error("integration_origin_denied");
+      return credentialRequestResult(
+        await broker.createMakeCredentialRequest({
+          organizationId,
+          principalId: principal.actorId,
+          grantId,
+          providerOrganizationId,
+          teamId,
+          selections: selections.map(({ app_name, app_version, module_ids, endpoint_names }) => ({
+            appName: app_name,
+            appVersion: app_version,
+            ...(module_ids === undefined ? {} : { moduleIds: module_ids }),
+            ...(endpoint_names === undefined ? {} : { endpointNames: endpoint_names }),
+          })),
+          idempotencyKey,
+          mutationAuthority: mutationAuthority({
+            principal,
+            ...(delegation ? { delegation } : {}),
+          }),
+        }),
+        true,
+      );
+    },
+    async getMakeCredentialRequest(request) {
+      const broker = input.broker;
+      if (!broker?.getMakeCredentialRequest) throw new Error("connection_provider_unavailable");
+      return credentialRequestResult(await broker.getMakeCredentialRequest(request), false);
+    },
     async bindMakeAction(request) {
       if (!input.store.createMakeActionBinding || !input.broker)
         throw new Error("connection_provider_unavailable");
@@ -253,7 +382,7 @@ export function createIntegrationManagement(input: {
         idempotencyKey,
       } = request;
       const delegation = principal.connectUser
-        ? await input.delegation(principal, organizationId)
+        ? await input.delegation(principal, organizationId, { projectId, environmentId })
         : null;
       if (principal.connectUser && !delegation) throw new Error("integration_origin_denied");
       const authority = mutationAuthority({ principal, ...(delegation ? { delegation } : {}) });
@@ -299,8 +428,12 @@ ${identity}`,
         throw new Error("connection_provider_unavailable");
       const { organizationId, principal, grantId, providerOrganizationId, teamId, connectionId } =
         request;
+      // The save checks this proof against the destination project, so a workspace proof never fits.
       const delegation = principal.connectUser
-        ? await input.delegation(principal, organizationId)
+        ? await input.delegation(principal, organizationId, {
+            projectId: request.projectId,
+            environmentId: request.environmentId,
+          })
         : null;
       if (principal.connectUser && !delegation) throw new Error("integration_origin_denied");
       const authority = mutationAuthority({ principal, ...(delegation ? { delegation } : {}) });

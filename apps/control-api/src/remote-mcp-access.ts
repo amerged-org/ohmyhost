@@ -27,6 +27,7 @@ import type { VerifiedWorkosConnectPrincipal } from "./workos-authenticator.js";
 import { readBoundedText } from "./workos-session-status.js";
 import { PORTAL_COPY_ICON, renderStandalonePage } from "./standalone-page.js";
 import { mcpChatReturnUrl } from "./mcp-chat-return.js";
+import type { SecretFormRedemption, SecretFormRequest } from "./secret-input-requests.js";
 /** The largest provider configuration revision the control store holds; revisions start at 1. */
 export const NATIVE_AUTH_CONFIGURATION_REVISION_MAX = 2_147_483_646;
 
@@ -123,8 +124,8 @@ export function createMcpPortalAccess(dependencies: McpPortalAccessDependencies)
       throw new McpPortalAccessDenied();
     const opaque = encodeToken(crypto.getRandomValues(new Uint8Array(32)));
     const createdAt = now().toISOString();
-    // A plain secret link is the capability itself, so it lives for one hour; provider and GitHub links keep ten minutes.
-    const lifetime = secretTarget && !secretTarget.nativeProvider ? 3_600_000 : 600_000;
+    // A plain secret link is the capability itself, so it lives for 24 hours; provider and GitHub links keep ten minutes.
+    const lifetime = secretTarget && !secretTarget.nativeProvider ? 86_400_000 : 600_000;
     const expiresAt = new Date(Date.parse(createdAt) + lifetime).toISOString();
     const requestHash = await digest(opaque);
     await store.insertHandoff({
@@ -418,6 +419,14 @@ export interface McpPortalRequestDependencies {
   readonly access: McpPortalAccess;
   /** Dispatches the one PUT of a consumed plain secret link under its handoff authority only. */
   readonly dispatchHandoff: (request: Request, handoff: McpPortalHandoff) => Promise<Response>;
+  /** The redemption of a link created by a signed-in CLI or a user API token. */
+  readonly secretRequests?: SecretFormRedemption;
+  /** Dispatches the one PUT of a spent CLI or token link under that submission's authority only. */
+  readonly dispatchSecretRequest?: (
+    request: Request,
+    secretRequest: SecretFormRequest,
+    submissionId: string,
+  ) => Promise<Response>;
   /** Reads a plain secret link's project name without the user-authenticated SDK. */
   readonly projects?: {
     getCustomerProject(input: {
@@ -481,9 +490,46 @@ export async function handleMcpPortalRequest(
     const parsed = request.method === "POST" ? await readAnonymousForm(request) : url.searchParams;
     const opaque = parsed?.getAll("request").length === 1 ? (parsed.get("request") ?? "") : "";
     const handoff = await dependencies.access.readAnonymousSecret(opaque);
-    if (handoff === null && (await dependencies.access.staleAnonymousSecret(opaque)))
+    // A link of a signed-in CLI or token lives in a table of its own; it shares this page, its value checks and results.
+    const cliRequest =
+      handoff === null && dependencies.secretRequests
+        ? await dependencies.secretRequests.read(opaque)
+        : null;
+    if (
+      handoff === null &&
+      cliRequest === null &&
+      ((await dependencies.access.staleAnonymousSecret(opaque)) ||
+        (await dependencies.secretRequests?.stale(opaque)))
+    )
       return page("Ask your agent for a fresh link.", "Link unavailable.", 404);
-    if (handoff !== null) {
+    if (handoff !== null || cliRequest !== null) {
+      const link =
+        handoff !== null
+          ? (() => {
+              const target = handoff.secretTarget;
+              if (!target) throw new Error("Missing validated secret target");
+              return {
+                requestHash: handoff.requestHash,
+                organizationId: handoff.organizationId,
+                projectId: target.projectId,
+                environmentId: target.environmentId,
+                environment: target.environment as string,
+                name: target.name,
+                names: target.names,
+              };
+            })()
+          : (() => {
+              if (cliRequest === null) throw new Error("Missing validated secret request");
+              return {
+                requestHash: cliRequest.requestHash,
+                organizationId: cliRequest.organizationId,
+                projectId: cliRequest.projectId,
+                environmentId: cliRequest.environmentId,
+                environment: cliRequest.environmentName,
+                name: cliRequest.names[0] ?? "",
+                names: cliRequest.names as readonly string[] | undefined,
+              };
+            })();
       const anonymousPage = (
         title: string,
         message: string,
@@ -505,25 +551,22 @@ export async function handleMcpPortalRequest(
         );
       if (
         dependencies.limiter &&
-        !(await dependencies.limiter.limit({ key: `remote-mcp:link:${handoff.requestHash}` }))
-          .success
+        !(await dependencies.limiter.limit({ key: `remote-mcp:link:${link.requestHash}` })).success
       )
         return anonymousPage("Too many requests.", "Wait a minute and open this link again.", 429);
-      const target = handoff.secretTarget;
-      if (!target) throw new Error("Missing validated secret target");
-      const single = target.names === undefined;
-      const fields = (target.names ?? [target.name]).map((name, index) => ({
+      const single = link.names === undefined;
+      const fields = (link.names ?? [link.name]).map((name, index) => ({
         name,
         index,
-        key: target.names ? `value_${index}` : "value",
+        key: link.names ? `value_${index}` : "value",
       }));
       // One form serves the first page and a rejected value, so the same link can be retried.
       const secretEntryPage = async (status: number, title: string, message: string) => {
         const projectName =
           (
             await dependencies.projects?.getCustomerProject({
-              organizationId: handoff.organizationId,
-              projectId: target.projectId,
+              organizationId: link.organizationId,
+              projectId: link.projectId,
             })
           )?.name ?? null;
         if (projectName === null)
@@ -533,13 +576,13 @@ export async function handleMcpPortalRequest(
             404,
           );
         const context = single
-          ? `<p><strong>${escape(projectName)}</strong> · ${escape(target.environment)}</p>`
-          : `<p>Application: <strong>${escape(projectName)}</strong></p><p>Environment: <strong>${escape(target.environment)}</strong></p>`;
+          ? `<p><strong>${escape(projectName)}</strong> · ${escape(link.environment)}</p>`
+          : `<p>Application: <strong>${escape(projectName)}</strong></p><p>Environment: <strong>${escape(link.environment)}</strong></p>`;
         return anonymousPage(
           title,
           message,
           status,
-          `<form action="/mcp/secrets" method="post"><input type="hidden" name="request" value="${escape(opaque)}"><div class="mcp-permissions">${context}</div>${fields.map((field) => renderSecretField(field, single && status === 200, single)).join("")}${single ? "" : '<p class="mcp-note">Your agent receives only the configuration status.</p>'}<div class="mcp-actions"><button class="portal-button" type="submit">Save ${fields.length === 1 ? "secret" : "secrets"}</button></div></form><p class="mcp-footnote">This link can be used once and expires in one hour.</p>`,
+          `<form action="/mcp/secrets" method="post"><input type="hidden" name="request" value="${escape(opaque)}"><div class="mcp-permissions">${context}</div>${fields.map((field) => renderSecretField(field, single && status === 200, single)).join("")}${single ? "" : '<p class="mcp-note">Your agent receives only the configuration status.</p>'}<div class="mcp-actions"><button class="portal-button" type="submit">Save ${fields.length === 1 ? "secret" : "secrets"}</button></div></form><p class="mcp-footnote">This link can be used once and expires in 24 hours.</p>`,
           true,
         );
       };
@@ -570,9 +613,62 @@ export async function handleMcpPortalRequest(
           "Check the values.",
           `Use between 1 and ${SECRET_VALUE_MAXIMUM_BYTES} bytes.`,
         );
-      const consumed = await dependencies.access.approveAnonymousSecret(handoff);
-      if (!consumed?.authority)
-        return anonymousPage("Link unavailable.", "Ask your agent for a fresh link.", 409);
+      // The origin of a CLI or token link is observed at the provider before anything is spent. When the provider
+      // cannot be asked, nothing is consumed and the same link stays valid until it expires.
+      let submitted: {
+        readonly requestHash: string;
+        /** Names the idempotency keys of this submission's writes. */
+        readonly keySeed: string;
+        readonly dispatch: (apiRequest: Request) => Promise<Response>;
+        readonly submissionId: string | undefined;
+        readonly complete: (results: readonly McpSecretResult[]) => Promise<void>;
+        /** The single-name form of a connected chat records one outcome; a CLI or token link always names a list. */
+        readonly completeSingle?: (saved: boolean) => Promise<void>;
+      };
+      if (
+        cliRequest !== null &&
+        dependencies.secretRequests &&
+        dependencies.dispatchSecretRequest
+      ) {
+        const spent = await dependencies.secretRequests.consume(cliRequest);
+        if (spent.outcome === "unavailable")
+          return secretEntryPage(
+            503,
+            "Try again in a moment.",
+            "Your values were not saved and this link is still valid. Enter them again.",
+          );
+        if (spent.outcome === "refused")
+          return anonymousPage("Link unavailable.", "Ask your agent for a fresh link.", 409);
+        const { request: spentRequest, submissionId } = spent;
+        const secretRequests = dependencies.secretRequests;
+        const dispatchSecretRequest = dependencies.dispatchSecretRequest;
+        submitted = {
+          requestHash: spentRequest.requestHash,
+          keySeed: `${spentRequest.requestHash}:${submissionId}`,
+          dispatch: (apiRequest) => dispatchSecretRequest(apiRequest, spentRequest, submissionId),
+          submissionId,
+          complete: (results) => secretRequests.complete(spentRequest, submissionId, results),
+        };
+      } else {
+        if (handoff === null)
+          return anonymousPage("Link unavailable.", "Ask your agent for a fresh link.", 409);
+        const consumed = await dependencies.access.approveAnonymousSecret(handoff);
+        if (!consumed?.authority)
+          return anonymousPage("Link unavailable.", "Ask your agent for a fresh link.", 409);
+        submitted = {
+          requestHash: consumed.requestHash,
+          keySeed: consumed.requestHash,
+          dispatch: (apiRequest) => dependencies.dispatchHandoff(apiRequest, consumed),
+          submissionId: consumed.secretTarget?.submissionId,
+          complete: (results) =>
+            dependencies.access.completeSecret(consumed.requestHash, {
+              submissionId: consumed.secretTarget?.submissionId ?? "",
+              results: [...results],
+            }),
+          completeSingle: (saved) =>
+            dependencies.access.completeSecret(consumed.requestHash, saved),
+        };
+      }
       let writeStatus = 0;
       const client = createClient({
         baseUrl: origin,
@@ -581,13 +677,13 @@ export async function handleMcpPortalRequest(
           const apiRequest = new Request(input, init),
             visitor = request.headers.get("cf-connecting-ip");
           if (visitor) apiRequest.headers.set("cf-connecting-ip", visitor);
-          const response = await dependencies.dispatchHandoff(apiRequest, consumed);
+          const response = await submitted.dispatch(apiRequest);
           writeStatus = response.status;
           return response;
         },
       });
-      if (target.names) {
-        const submissionId = consumed.secretTarget?.submissionId;
+      if (link.names) {
+        const submissionId = submitted.submissionId;
         if (!submissionId)
           return anonymousPage("Link unavailable.", "Ask your agent for a fresh link.", 409);
         const results: McpSecretResult[] = [];
@@ -595,10 +691,10 @@ export async function handleMcpPortalRequest(
           writeStatus = 0;
           const result = await putEnvironmentSecret(
             {
-              project_id: target.projectId,
-              environment_id: target.environmentId,
+              project_id: link.projectId,
+              environment_id: link.environmentId,
               secret_name: name,
-              "Idempotency-Key": `mcp-secret:${consumed.requestHash}:${index}`,
+              "Idempotency-Key": `mcp-secret:${submitted.keySeed}:${index}`,
               putEnvironmentSecretRequest: { value },
             },
             { client, throwOnError: false },
@@ -607,7 +703,7 @@ export async function handleMcpPortalRequest(
             result ? "saved" : writeStatus >= 400 && writeStatus < 500 ? "failed" : "unconfirmed",
           );
         }
-        await dependencies.access.completeSecret(consumed.requestHash, { submissionId, results });
+        await submitted.complete(results);
         const saved = results.every((result) => result === "saved");
         const labels = { saved: "Saved", failed: "Not saved", unconfirmed: "Unconfirmed" };
         const rows = entries
@@ -628,17 +724,17 @@ export async function handleMcpPortalRequest(
       try {
         await putEnvironmentSecret(
           {
-            project_id: target.projectId,
-            environment_id: target.environmentId,
-            secret_name: target.name,
-            "Idempotency-Key": `mcp-secret:${consumed.requestHash}`,
+            project_id: link.projectId,
+            environment_id: link.environmentId,
+            secret_name: link.name,
+            "Idempotency-Key": `mcp-secret:${submitted.keySeed}`,
             putEnvironmentSecretRequest: { value: entries[0]?.value ?? "" },
           },
           { client },
         );
       } catch {
         try {
-          await dependencies.access.completeSecret(consumed.requestHash, false);
+          await submitted.completeSingle?.(false);
         } catch {
           /* The 503 page must render even when the completion record is unavailable. */
         }
@@ -650,7 +746,7 @@ export async function handleMcpPortalRequest(
       }
       // The stored write is recorded outside the failure path, so a failed record never marks a saved secret failed.
       try {
-        await dependencies.access.completeSecret(consumed.requestHash, true);
+        await submitted.completeSingle?.(true);
       } catch {
         /* The secret is saved; its status keeps the consumed link's failed outcome until the record lands. */
       }

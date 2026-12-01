@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import {
   ManagedSourceInitializationError,
+  OrganizationCreditError,
   type InitialProjectTransaction,
 } from "@ohmyhost/database";
 import {
@@ -28,6 +29,7 @@ import {
   type CreatedProjectResponse,
   type ProjectCreateResponse,
   type ProjectView,
+  type OperationView,
 } from "./contracts.js";
 import { recoveryOperationView, type D1RecoveryOperationRead } from "./d1-recovery-operation.js";
 
@@ -79,7 +81,11 @@ export interface D1ProjectRuntime {
     nextCursor: string | null;
   }>;
   readProjectRecoveryOperation?(input: unknown): Promise<D1RecoveryOperationRead>;
-  readProjectDatabaseOperation?(input: unknown): Promise<D1RecoveryOperationRead>;
+  readProjectDatabaseOperation?(input: unknown): Promise<
+    D1RecoveryOperationRead & {
+      readonly operationKind?: "database_write" | "database_compute_change";
+    }
+  >;
 }
 interface D1ProjectView {
   readonly projectId: string;
@@ -122,6 +128,7 @@ export function createD1ControlApiPersistence(input: {
     submitFeedback: input.extras?.submitFeedback ?? unportedD1ControlOperation,
     readFeedbackStatus: input.extras?.readFeedbackStatus ?? unportedD1ControlOperation,
     async getOperation(organizationId, operationId) {
+      let kind: OperationView["kind"] = "project_recovery";
       let result =
         runtime.readProjectRecoveryOperation === undefined
           ? { outcome: "unported" as const }
@@ -136,6 +143,10 @@ export function createD1ControlApiPersistence(input: {
           return input.extras?.getOperation === undefined
             ? null
             : input.extras.getOperation(organizationId, operationId);
+        kind =
+          database.outcome === "ready" && database.operationKind === "database_write"
+            ? "database_write"
+            : "database_compute_change";
         result = database;
       }
       if (result.outcome === "absent") return null;
@@ -148,7 +159,7 @@ export function createD1ControlApiPersistence(input: {
         result.operation.operationId !== operationId
       )
         throw new Error("Operation persistence result escaped its requested scope");
-      return recoveryOperationView(result.operation, result.blockingOperationId);
+      return { ...recoveryOperationView(result.operation, result.blockingOperationId), kind };
     },
     async readAuditEvents(request) {
       if (runtime.readAuditEvents === undefined) return unportedD1ControlOperation();
@@ -207,6 +218,12 @@ export function createD1ControlApiPersistence(input: {
           const result = await runtime.admitCustomerProject({
             platform,
             operationCreatedAt: seed.operation.createdAt,
+            ...(seed.includeDevelopmentEnvironment
+              ? {
+                  developmentEnvironment:
+                    request.includeDevelopmentEnvironment === true ? "required" : "plan_default",
+                }
+              : {}),
             request: {
               requestId: request.requestId,
               idempotencyKey: createIdempotencyKeyReference(request),
@@ -266,6 +283,7 @@ export function createD1ControlApiPersistence(input: {
           };
         } catch (error) {
           const code = error instanceof Error ? error.message : "";
+          if (code === "paid_plan_required") throw new OrganizationCreditError(code);
           if (code === "idempotency_key_reused") throw new IdempotencyKeyReusedError();
           if (code === "managed_source_scope") throw new ManagedSourceInitializationError("scope");
           if (code !== "project_handle_taken") throw error;
@@ -295,6 +313,8 @@ export function createD1ControlApiPersistence(input: {
       } catch (error) {
         if (error instanceof Error && error.message === "idempotency_key_reused")
           throw new IdempotencyKeyReusedError();
+        if (error instanceof Error && error.message === "paid_plan_required")
+          throw new OrganizationCreditError("paid_plan_required");
         throw error;
       }
     },

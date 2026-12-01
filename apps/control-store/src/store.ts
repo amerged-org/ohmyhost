@@ -1,9 +1,14 @@
+import * as jobTransfers from "./catalog/job-files/transfers.js";
+import * as jobAttemptFiles from "./catalog/job-files/attempt-files.js";
 import * as connectionActions from "./catalog/connections/actions.js";
+import * as credentialRequests from "./catalog/connections/credential-requests.js";
 import * as connectionImports from "./catalog/connections/imports.js";
 import * as connectionGrants from "./catalog/connections/grants.js";
 import * as connectionPortal from "./catalog/connections/portal.js";
 import * as connectionAttempts from "./catalog/connections/attempts.js";
+import * as secretInputRequests from "./catalog/secrets/secret-input-requests.js";
 import * as previewCustomer from "./catalog/previews/customer.js";
+import * as previewGuest from "./catalog/previews/guest.js";
 import * as previewCleanup from "./catalog/previews/cleanup.js";
 import * as previewGithub from "./catalog/previews/github.js";
 import * as previewRuntime from "./catalog/previews/runtime.js";
@@ -52,6 +57,7 @@ import * as managedSourceBlobs from "./catalog/product-api/managed-source-blobs.
 import * as managedSourceJournal from "./catalog/product-api/managed-source-journal.js";
 import * as managedSourceProcessor from "./catalog/product-api/managed-source-processor.js";
 import * as productApiReads from "./catalog/product-api/reads.js";
+import * as productApiLocalRuntime from "./catalog/product-api/local-runtime.js";
 import * as productApiPlanningReads from "./catalog/product-api/planning-reads.js";
 import * as productApiRollback from "./catalog/product-api/rollback-target.js";
 import * as productApiPlanning from "./catalog/product-api/planning-commands.js";
@@ -119,6 +125,7 @@ import {
   claimGeneralCloudflareAuthorization,
   consumeGeneralCloudflareAuthorization,
   putGeneralCloudflareGrant,
+  readGeneralCloudflareAuthorization,
   readGeneralCloudflareGrant,
   readGeneralCloudflareStatus,
 } from "./catalog/cloudflare/authorization.js";
@@ -216,9 +223,11 @@ import {
   releaseWorkspaceMailCapabilities,
 } from "./catalog/mail/capabilities.js";
 
+import { claimFirstPaidConversion } from "./catalog/billing/paid-conversions.js";
 import {
   readCurrentIdentityMappings,
   readAccountProfileFacts,
+  claimInitialSignupConversion,
   recordAccountSignupSource,
 } from "./catalog/identity/account-metadata.js";
 
@@ -291,6 +300,13 @@ import {
   readDueProductCompute,
   acknowledgeProductComputeOutbox,
 } from "./catalog/database/product-compute.js";
+import {
+  replayProductMigration,
+  acceptProductMigration,
+  claimProductMigration,
+  completeProductMigration,
+  readDueProductMigrations,
+} from "./catalog/database/product-migrations.js";
 import {
   readProductDiagnosticTarget,
   issueProductDatabaseAccess,
@@ -429,6 +445,7 @@ import {
   purgeCommandLog,
   purgeEvidenceBelowHorizon,
   purgeMcpHandoffs,
+  purgeSecretInputRequests,
   purgeMembershipBarriers,
   purgeOnboardingRequests,
   purgeRevocations,
@@ -509,6 +526,10 @@ import { resolveCoreDatabase } from "./core.js";
 import { SharedCoreRouter } from "./router.js";
 import { createRecoveryCommands } from "./catalog/recovery/commands.js";
 import { authorizeAiKey, admitAi, settleAi, releaseAi, sweepAi } from "./catalog/ai/index.js";
+import * as jobRetirement from "./catalog/container-jobs/retirement.js";
+import * as jobVersions from "./catalog/container-jobs/versions.js";
+import * as jobRuns from "./catalog/container-jobs/runs.js";
+import * as jobExecutor from "./catalog/container-jobs/executor.js";
 import {
   authorizeBrowserKey,
   admitBrowser,
@@ -644,12 +665,26 @@ export function createControlStore(bindings: ControlStoreBindings) {
   const storageCapabilities = createStorageGatewayCommands(fenced);
   const publicCredits = createPublicCreditCommands(fenced);
   return Object.freeze({
+    jobFiles: Object.freeze({
+      requestUpload: fenced(jobTransfers.requestUpload),
+      requestDownload: fenced(jobTransfers.requestDownload),
+      redeemGrant: fenced(jobTransfers.redeemGrant),
+      completeUpload: fenced(jobTransfers.completeUpload),
+      reserveOutput: fenced(jobAttemptFiles.reserveOutput),
+      completeOutput: fenced(jobAttemptFiles.completeOutput),
+      resolveAttemptFile: fenced(jobAttemptFiles.resolveAttemptFile),
+      expiredFiles: fenced(jobAttemptFiles.expiredFiles),
+      retireFile: fenced(jobAttemptFiles.retireFile),
+    }),
     connections: Object.freeze({
       createConnectionImport: fenced(connectionImports.createConnectionImport),
       createMakeActionBinding: fenced(connectionActions.createMakeActionBinding),
       readMakeActionBinding: fenced(connectionActions.readMakeActionBinding),
       admitMakeActionExecution: fenced(connectionActions.admitMakeActionExecution),
       finishMakeActionExecution: fenced(connectionActions.finishMakeActionExecution),
+      readMakeCredentialRequest: fenced(credentialRequests.readMakeCredentialRequest),
+      admitMakeCredentialRequest: fenced(credentialRequests.admitMakeCredentialRequest),
+      finishMakeCredentialRequest: fenced(credentialRequests.finishMakeCredentialRequest),
       claimConnectionRefresh: fenced(connectionGrants.claimConnectionRefresh),
       retainConnectionRefreshOrphan: fenced(connectionGrants.retainConnectionRefreshOrphan),
       readConnectionRefreshOrphan: fenced(connectionGrants.readConnectionRefreshOrphan),
@@ -732,17 +767,32 @@ export function createControlStore(bindings: ControlStoreBindings) {
       finishNativePreparation: fenced(previewNativePreparation.finishPreviewNativePreparation),
       prepare: fenced(previewCustomer.preparePreview),
       get: fenced(previewCustomer.getPreview),
+      readDatabaseState: fenced(previewCustomer.readPreviewDatabaseState),
       ensure: fenced(previewCustomer.ensurePreview),
       rotate: fenced(previewCustomer.rotatePreview),
       confirmRotation: fenced(previewCustomer.confirmPreviewRotation),
       destroy: fenced(previewCustomer.destroyPreview),
       confirmDestroy: fenced(previewCustomer.confirmPreviewDestroy),
+      createGuestDraft: fenced(previewGuest.createGuestDraft),
+      resolveGuestDraftByEdit: fenced(previewGuest.resolveGuestDraftByEdit),
+      readGuestDraftByClaim: fenced(previewGuest.readGuestDraftByClaim),
+      reserveGuestDraftClaim: fenced(previewGuest.reserveGuestDraftClaim),
+      completeGuestDraftClaim: fenced(previewGuest.completeGuestDraftClaim),
+      expireGuestDrafts: fenced(previewGuest.expireGuestDrafts),
+      listGuestDraftsDueForArchive: fenced(previewGuest.listGuestDraftsDueForArchive),
+      archiveGuestDraft: fenced(previewGuest.archiveGuestDraft),
+      expireArchivedGuestDrafts: fenced(previewGuest.expireArchivedGuestDrafts),
+      markGuestDraftDatabaseActive: fenced(previewGuest.markGuestDraftDatabaseActive),
+      retireGuestDraftDatabase: fenced(previewGuest.retireGuestDraftDatabase),
+      listPendingGuestDraftCleanups: fenced(previewGuest.listPendingGuestDraftCleanups),
+      markGuestDraftCleaned: fenced(previewGuest.markGuestDraftCleaned),
       resolveTokenHash: fenced(previewRuntime.resolvePreviewTokenHash),
       authorizeRuntime: fenced(previewRuntime.authorizePreviewRuntime),
       authorizeDatabase: fenced(previewRuntime.authorizePreviewDatabase),
       readSource: fenced(previewRuntime.readPreviewSource),
       recordState: fenced(previewRuntime.recordPreviewState),
       recordStopped: fenced(previewRuntime.recordPreviewStopped),
+      recordFailure: fenced(previewRuntime.recordPreviewFailure),
       recordAppliedSource: fenced(previewRuntime.recordPreviewAppliedSource),
       recordBackup: fenced(previewRuntime.recordPreviewBackup),
       listBackupCleanup: fenced(previewRuntime.listPreviewBackupCleanup),
@@ -864,6 +914,7 @@ export function createControlStore(bindings: ControlStoreBindings) {
     }),
     cloudflareDomain: Object.freeze({
       claimAuthorization: fenced(claimGeneralCloudflareAuthorization),
+      readAuthorization: fenced(readGeneralCloudflareAuthorization),
       consumeAuthorization: fenced(consumeGeneralCloudflareAuthorization),
       putGrant: fenced(putGeneralCloudflareGrant),
       readGrant: fenced(readGeneralCloudflareGrant),
@@ -895,6 +946,8 @@ export function createControlStore(bindings: ControlStoreBindings) {
       releaseGrantUse: fenced(releaseGeneralCloudflareGrantUse),
     }),
     accountMetadata: Object.freeze({
+      claimFirstPaidConversion: fenced(claimFirstPaidConversion),
+      claimInitialSignupConversion: fenced(claimInitialSignupConversion),
       readCurrentIdentityMappings: fenced(readCurrentIdentityMappings),
       readAccountProfileFacts: fenced(readAccountProfileFacts),
       recordAccountSignupSource: fenced(recordAccountSignupSource),
@@ -1050,6 +1103,11 @@ export function createControlStore(bindings: ControlStoreBindings) {
       readComputeContext: fenced(readProductComputeContext),
       readDueCompute: fenced(readDueProductCompute),
       acknowledgeComputeOutbox: fenced(acknowledgeProductComputeOutbox),
+      replayMigration: fenced(replayProductMigration),
+      acceptMigration: fenced(acceptProductMigration),
+      claimMigration: fenced(claimProductMigration),
+      completeMigration: fenced(completeProductMigration),
+      readDueMigrations: fenced(readDueProductMigrations),
     }),
     managedSource: Object.freeze({
       readApiManagedSourceProjectScope: fenced(managedSourceReads.readApiManagedSourceProjectScope),
@@ -1100,6 +1158,7 @@ export function createControlStore(bindings: ControlStoreBindings) {
     }),
     productApi: Object.freeze({
       readApiProductScope: fenced(productApiReads.readApiProductScope),
+      resolveLocalRuntimeScope: fenced(productApiLocalRuntime.resolveLocalRuntimeScope),
       readApiProductDeployment: fenced(productApiReads.readApiProductDeployment),
       readApiProductDeployments: fenced(productApiReads.readApiProductDeployments),
       readApiProductProject: fenced(productApiReads.readApiProductProject),
@@ -1298,6 +1357,31 @@ export function createControlStore(bindings: ControlStoreBindings) {
       claim: fenced(claimInfrastructureAlert),
       complete: fenced(completeInfrastructureAlert),
     }),
+    containerJobRetirement: Object.freeze({
+      settleFencedBuild: fenced(jobRetirement.settleFencedBuild),
+      pendingVersions: fenced(jobRetirement.pendingVersions),
+      claimVersion: fenced(jobRetirement.claimVersion),
+      recordIdentity: fenced(jobRetirement.recordIdentity),
+      completeVersion: fenced(jobRetirement.completeVersion),
+    }),
+    containerJobs: Object.freeze({
+      publishVersion: fenced(jobVersions.publishVersion),
+      getVersion: fenced(jobVersions.getVersion),
+      quoteRun: fenced(jobRuns.quoteRun),
+      startRun: fenced(jobRuns.startRun),
+      getRun: fenced(jobRuns.getRun),
+      cancelRun: fenced(jobRuns.cancelRun),
+    }),
+    containerJobsExecutor: Object.freeze({
+      claimBuild: fenced(jobVersions.claimBuild),
+      readBuildSource: fenced(jobVersions.readBuildSource),
+      finishBuild: fenced(jobVersions.finishBuild),
+      claimAttempt: fenced(jobExecutor.claimAttempt),
+      markRunning: fenced(jobExecutor.markRunning),
+      getAttempt: fenced(jobExecutor.getAttempt),
+      finishAttempt: fenced(jobExecutor.finishAttempt),
+      listDispatches: fenced(jobExecutor.listDispatches),
+    }),
     browserGateway: Object.freeze({
       authorizeKey: fenced(authorizeBrowserKey),
       admit: fenced(admitBrowser),
@@ -1342,6 +1426,14 @@ export function createControlStore(bindings: ControlStoreBindings) {
       readControlAuthority: fenced((context) => readControlAuthority(context, bindings)),
     }),
     secrets: platform.secrets,
+    /** The protected secret form of a signed-in CLI or user API token. */
+    secretInputRequests: Object.freeze({
+      createSecretInputRequest: fenced(secretInputRequests.createSecretInputRequest),
+      readSecretInputRequest: fenced(secretInputRequests.readSecretInputRequest),
+      consumeSecretInputRequest: fenced(secretInputRequests.consumeSecretInputRequest),
+      completeSecretInputRequest: fenced(secretInputRequests.completeSecretInputRequest),
+      readSecretInputRequestStatus: fenced(secretInputRequests.readSecretInputRequestStatus),
+    }),
     domains: platform.domains,
     /** Whether a project may attach a custom domain now, answered from the serving decision of the credit account. */
     billing: Object.freeze({
@@ -1568,6 +1660,7 @@ export function createControlStore(bindings: ControlStoreBindings) {
       purgeMembershipBarriers: fenced(purgeMembershipBarriers),
       purgeUserApiKeyRequests: fenced(purgeUserApiKeyRequests),
       purgeMcpHandoffs: fenced(purgeMcpHandoffs),
+      purgeSecretInputRequests: fenced(purgeSecretInputRequests),
       purgeCommandLog: fenced(purgeCommandLog),
       purgeUnroutedInbox: fenced(purgeUnroutedInbox),
       // the directory's expired handoff routes (global, not tenant-scoped); a scheduled sweeper pages it by chunk

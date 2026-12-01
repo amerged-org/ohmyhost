@@ -42,6 +42,8 @@ import {
   describePrivateWorker,
   isNativeRegionalWorkerStep,
   isPreviewRuntimeWorkerStep,
+  isJobPublisherStep,
+  validateJobPublisherConfiguration,
   isAbsentEntry,
   isPrivateWorkerStep,
   validatePreviewRuntimeStep,
@@ -240,6 +242,21 @@ export function validateTrainManifest(manifest) {
       )
         throw new Error("Preview Runtime identity is outside the closed profile");
       if (isPreviewRuntimeWorkerStep(step)) validatePreviewRuntimeStep(step, manifest.environment);
+      if (
+        step.workerName.startsWith("ohmyho-job-publisher-") ||
+        step.config.startsWith("apps/job-publisher/")
+      ) {
+        const suffix =
+          manifest.environment === "development" ? "poc-private-fullstack" : "production";
+        if (
+          !isJobPublisherStep(step) ||
+          step.workerName !== "ohmyho-job-publisher-" + suffix ||
+          step.config !== `apps/job-publisher/wrangler.${manifest.environment}.jsonc` ||
+          step.action !== undefined ||
+          !isAbsolute(step.containerImages ?? "")
+        )
+          throw new Error("Job Publisher identity is outside the closed profile");
+      }
       // Creation fields are all-or-none, never on ordinary updates, and bound to the profile map.
       const creation = ["action", "creationId", "profile"].filter((key) =>
         Object.hasOwn(step, key),
@@ -269,6 +286,31 @@ export function validateTrainManifest(manifest) {
     throw new Error("Worker release trains require an exact local rehearsal receipt");
   validatePrivateWorkerTrain(manifest, known);
   validatePreviewRuntimeTrain(manifest, known);
+  const publisher = manifest.steps.find(isJobPublisherStep);
+  if (publisher) {
+    const suffix = manifest.environment === "development" ? "poc-private-fullstack" : "production";
+    const control = "ohmyho-control-api-" + suffix;
+    const wfpManagement = "ohmyho-wfp-management-" + suffix;
+    const byName = new Map(manifest.steps.map((s) => [s.workerName, s]));
+    for (const [consumer, providers] of [
+      [
+        publisher.workerName,
+        [
+          "ohmyho-control-store-" + suffix,
+          "ohmyho-source-fetcher-" + suffix,
+          "ohmyho-storage-gateway-" + suffix,
+        ],
+      ],
+      [control, [publisher.workerName]],
+      [wfpManagement, [publisher.workerName]],
+    ]) {
+      const target = byName.get(consumer);
+      if (!target || providers.some((name) => !known.get(target.id).has(byName.get(name)?.id)))
+        throw new Error(
+          "Job Publisher requires Core, file/source providers, Control and WFP management in authority order",
+        );
+    }
+  }
   return manifest;
 }
 
@@ -314,8 +356,20 @@ export async function prepareReleaseTrain({
       const creating = isPrivateWorkerStep(step);
       if (creating) validatePrivateWorkerStep(step, manifest.environment);
       // Evidence-only preparation (a completed Development creation) never reads secret files.
-      if (step.secretsFile !== undefined && !evidenceOnly)
-        await validateReleaseSecretsFile({ path: step.secretsFile });
+      if (step.secretsFile !== undefined && !evidenceOnly) {
+        const secretFile = await validateReleaseSecretsFile({
+          path: step.secretsFile,
+          repositoryRoot,
+        });
+        if (
+          isJobPublisherStep(step) &&
+          !isDeepStrictEqual(secretFile.names, [
+            "CLOUDFLARE_JOB_PUBLISH_TOKEN",
+            "JOB_APP_TOKEN_SECRET",
+          ])
+        )
+          throw new Error("Job Publisher needs exactly its runtime credentials");
+      }
       const temporary = join(
         dirname(manifest.rehearsal ?? configPath),
         `.render-${step.id}-${randomUUID()}.json`,
@@ -374,6 +428,12 @@ export async function prepareReleaseTrain({
           environment: manifest.environment,
           profile: step.profile,
           configuration,
+        });
+      if (isJobPublisherStep(step))
+        validateJobPublisherConfiguration({
+          environment: manifest.environment,
+          configuration,
+          repositoryRoot,
         });
       if (isPreviewRuntimeWorkerStep(step))
         validatePreviewRuntimeConfiguration({
@@ -511,6 +571,8 @@ async function prepareDevelopmentReference({ manifest, repositoryRoot, run }) {
   const created = developmentManifest.steps.filter(isPrivateWorkerStep);
   const developmentPreview = developmentManifest.steps.filter(isPreviewRuntimeWorkerStep);
   const productionPreview = manifest.steps.some(isPreviewRuntimeWorkerStep);
+  const developmentPublisher = developmentManifest.steps.filter(isJobPublisherStep);
+  const productionPublisher = manifest.steps.some(isJobPublisherStep);
   const productionCreated = manifest.steps.filter(isPrivateWorkerStep);
   if (productionCreated.length > 0)
     validateCreationProfileCorrespondence(developmentManifest, manifest);
@@ -522,6 +584,8 @@ async function prepareDevelopmentReference({ manifest, repositoryRoot, run }) {
       productionCreated.length !== 1 ||
       productionCreated[0].profile !== "connection_broker" ||
       developmentPreview.length !== 0 ||
+      developmentPublisher.length !== 0 ||
+      productionPublisher ||
       productionPreview
     )
       throw new Error("Development creation reference is stale, foreign or reused");
@@ -541,7 +605,10 @@ async function prepareDevelopmentReference({ manifest, repositoryRoot, run }) {
   if (
     developmentManifest.environment !== "development" ||
     developmentManifest.accountId !== manifest.accountId ||
-    (created.length === 0 && developmentPreview.length === 0) ||
+    (created.length === 0 &&
+      developmentPreview.length === 0 &&
+      developmentPublisher.length === 0) ||
+    (productionPublisher && developmentPublisher.length !== 1) ||
     (productionPreview && developmentPreview.length !== 1) ||
     productionCreated.some(
       (step) => !created.some((development) => development.profile === step.profile),
@@ -717,6 +784,20 @@ function validateReceipt(receipt, step, sha) {
           )))
     )
       throw new Error("Worker release receipt is invalid");
+    if (
+      isJobPublisherStep(step) &&
+      (!Array.isArray(receipt.containers) ||
+        receipt.containers.length !== 2 ||
+        !isDeepStrictEqual(receipt.containers.map((c) => c.imageBinding).sort(), [
+          "builder",
+          "publisher",
+        ]) ||
+        new Set(receipt.containers.map((c) => c.applicationId)).size !== 2 ||
+        receipt.containers.some(
+          (c) => c.policy !== "durable_object" || c.workerVersionId !== receipt.versionId,
+        ))
+    )
+      throw new Error("Job Publisher requires both version-bound container receipts");
     if (
       isPreviewRuntimeWorkerStep(step) &&
       (!Array.isArray(receipt.containers) ||
@@ -958,7 +1039,8 @@ export async function executeReleaseTrain({
         live?.presence?.kind === "absent" &&
         (isControlCoreStep(step) ||
           isNativeRegionalWorkerStep(step) ||
-          isPreviewRuntimeWorkerStep(step))
+          isPreviewRuntimeWorkerStep(step) ||
+          isJobPublisherStep(step))
       )
         continue;
       if (
@@ -971,20 +1053,26 @@ export async function executeReleaseTrain({
     }
     // Without a creation the baseline must stay exactly equal; with one, only the creation entries
     // may move from their original absence to the declared private target, under durable progress.
-    const unchanged = (observation) =>
+    const unchanged = (baseline, observation) =>
       manifest.steps.some(
         (step) =>
           isPrivateWorkerStep(step) ||
           isControlCoreStep(step) ||
           isNativeRegionalWorkerStep(step) ||
-          isPreviewRuntimeWorkerStep(step),
+          isPreviewRuntimeWorkerStep(step) ||
+          isJobPublisherStep(step),
       )
-        ? closedTransition({ baseline: state.baseline, observation, manifest, steps: state.steps })
-        : isDeepStrictEqual(state.baseline, observation);
+        ? closedTransition({ baseline, observation, manifest, steps: state.steps })
+        : isDeepStrictEqual(baseline, observation);
+    const [baselineBefore, protectedBefore] = await protectedReleaseIngress({
+      ...context,
+      baseline: state.baseline,
+      observation: before,
+    });
     if (state.baseline === null) {
       requireInitialAbsence({ observation: before, manifest });
-      state.baseline = before;
-    } else if (!unchanged(before)) {
+      state.baseline = protectedBefore;
+    } else if (!unchanged(baselineBefore, protectedBefore)) {
       throw new Error("Release ingress or schedules changed before resume");
     }
     // Live policy values change by design, so they are observed again on every run and resume.
@@ -1059,15 +1147,19 @@ export async function executeReleaseTrain({
             fetch,
           });
         else {
-          const bootstrapPreview =
-            isPreviewRuntimeWorkerStep(step) &&
+          const bootstrapContainers =
+            (isPreviewRuntimeWorkerStep(step) || isJobPublisherStep(step)) &&
             isAbsentEntry(
               state.baseline.workers.find(({ workerName }) => workerName === step.workerName),
               manifest.accountId,
             ) &&
             (prior === undefined || prior.status === "running");
-          if (bootstrapPreview && step.secretsFile === undefined)
-            throw new Error("First Preview Runtime creation requires its exact secret input");
+          if (bootstrapContainers && step.secretsFile === undefined)
+            throw new Error(
+              isJobPublisherStep(step)
+                ? "First Job Publisher creation requires its exact secret input"
+                : "First Preview Runtime creation requires its exact secret input",
+            );
           receipt =
             step.kind === "worker"
               ? await release({
@@ -1080,7 +1172,7 @@ export async function executeReleaseTrain({
                   env,
                   secretsFile: step.secretsFile,
                   containerImages: step.containerImages,
-                  ...(bootstrapPreview ? { allowContainerBootstrap: true } : {}),
+                  ...(bootstrapContainers ? { allowContainerBootstrap: true } : {}),
                   rehearsal: prepared.workers?.[step.id]?.proof,
                   clientPrerequisite,
                   coreDatabaseId: coreDatabaseIdOf(manifest),
@@ -1104,13 +1196,18 @@ export async function executeReleaseTrain({
       state.steps[step.id] = { status: "completed", receipt };
       await persistState(statePath, state);
     }
-    const after = await observeIngress(context);
-    if (!unchanged(after)) throw new Error("Release ingress or schedules drifted");
+    const [baselineAfter, after] = await protectedReleaseIngress({
+      ...context,
+      baseline: state.baseline,
+      observation: await observeIngress(context),
+    });
+    if (!unchanged(baselineAfter, after)) throw new Error("Release ingress or schedules drifted");
     const cohort = requirePolicyCohort({
       manifest,
       observation: await observePolicy(context),
       phase: "after",
     });
+    state.baseline = baselineAfter;
     state.after = after;
     state.status = "completed";
     await persistState(statePath, state);
@@ -1135,6 +1232,61 @@ export async function executeReleaseTrain({
   }
 }
 
+/**
+ * Paid domains are managed by the product. Keep all platform ingress in the release
+ * comparison and use the same current ownership evidence for both sides.
+ */
+export async function protectedReleaseIngress({
+  manifest,
+  baseline,
+  observation,
+  run,
+  wrangler,
+  fetch,
+}) {
+  const gateway =
+    manifest.environment === "production"
+      ? "ohmyho-gateway-production"
+      : "ohmyho-gateway-poc-private-fullstack";
+  const databaseId = coreDatabaseIdOf(manifest);
+  if (databaseId === undefined || !manifest.steps.some((step) => step.workerName === gateway))
+    return [baseline, observation];
+  const isCustomerRoute = ({ script, pattern }) =>
+    script === gateway &&
+    /^(?:[a-z0-9-]+\.)+[a-z0-9-]+\/\*$/u.test(pattern) &&
+    !/(?:^|\.)(?:omh\.st|ohmyho\.st|poc\.installation\.example\.test|workers\.dev)\/\*$/u.test(
+      pattern,
+    );
+  if (![...(baseline?.routes ?? []), ...observation.routes].some(isCustomerRoute))
+    return [baseline, observation];
+  const request = await providerReader({ run, wrangler, fetch, label: "Paid domain ingress" });
+  const result = await request(`/accounts/${manifest.accountId}/d1/database/${databaseId}/query`, {
+    d1Read: {
+      sql: "SELECT hostname FROM paid_project_domains WHERE state = 'active' AND hostname_proven_at IS NOT NULL AND deleted_at IS NULL AND gateway_script_name = ?",
+      params: [gateway],
+    },
+  });
+  if (
+    !Array.isArray(result) ||
+    result.length !== 1 ||
+    result[0]?.success !== true ||
+    !Array.isArray(result[0].results) ||
+    result[0].results.some((row) => typeof row?.hostname !== "string")
+  )
+    throw new Error("Release Paid domain ingress evidence is invalid");
+  const patterns = new Set(result[0].results.map(({ hostname }) => `${hostname}/*`));
+  const protect = (snapshot) =>
+    snapshot === null
+      ? null
+      : {
+          ...snapshot,
+          routes: snapshot.routes.filter(
+            (route) => !isCustomerRoute(route) || !patterns.has(route.pattern),
+          ),
+        };
+  return [protect(baseline), protect(observation)];
+}
+
 export async function observeReleaseIngress({
   manifest,
   run = runReleaseCommand,
@@ -1152,7 +1304,8 @@ export async function observeReleaseIngress({
       (step) =>
         isControlCoreStep(step) ||
         isNativeRegionalWorkerStep(step) ||
-        isPreviewRuntimeWorkerStep(step),
+        isPreviewRuntimeWorkerStep(step) ||
+        isJobPublisherStep(step),
     ),
   ];
   // The environment's Control Worker is protected whenever a creation is present, deployed or not.
@@ -1317,7 +1470,8 @@ export async function verifyDevelopmentCreation({
     if (result.activated) activated.add(step.workerName);
   }
   const previews = manifest.steps.filter(isPreviewRuntimeWorkerStep);
-  for (const step of previews)
+  const jobPublishers = manifest.steps.filter(isJobPublisherStep);
+  for (const step of [...previews, ...jobPublishers])
     await verifyCompletedStep({
       manifest,
       step,
@@ -1331,6 +1485,23 @@ export async function verifyDevelopmentCreation({
     });
   const names = [...created, ...previews].map(({ workerName }) => workerName);
   const live = await observeReleaseIngress({ manifest, run, wrangler, fetch });
+  for (const step of jobPublishers) {
+    const own = live.domains.filter((d) => d.service === step.workerName);
+    const worker = live.workers.find((w) => w.workerName === step.workerName);
+    if (
+      own.length !== 2 ||
+      !isDeepStrictEqual(own.map((d) => d.hostname).sort(), [
+        "job-files.dev.ohmyho.st",
+        "jobs.dev.ohmyho.st",
+      ]) ||
+      own.some((d) => d.environment !== "production") ||
+      worker?.subdomain?.enabled !== false ||
+      worker.subdomain.previews_enabled !== false ||
+      !isDeepStrictEqual(worker.crons, ["* * * * *"]) ||
+      live.routes.some((route) => route.script === step.workerName)
+    )
+      throw new Error("Development Job Publisher ingress or schedule changed");
+  }
   for (const name of activated) {
     const domains = live.domains.filter(({ service }) => service === name);
     if (
@@ -1349,14 +1520,22 @@ export async function verifyDevelopmentCreation({
   )
     throw new Error("Development creation has public ingress");
   // Only the reviewed activated Broker domain may differ from the private creation baseline.
-  const baselineComparable = {
+  const brokerComparable = {
     ...live,
     domains: live.domains.filter(({ service }) => !activated.has(service)),
   };
+  const [baseline, observation] = await protectedReleaseIngress({
+    manifest,
+    baseline: state.baseline,
+    observation: brokerComparable,
+    run,
+    wrangler,
+    fetch,
+  });
   if (
     !closedTransition({
-      baseline: state.baseline,
-      observation: baselineComparable,
+      baseline,
+      observation,
       manifest,
       steps: state.steps,
     })

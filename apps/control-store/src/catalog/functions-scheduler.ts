@@ -7,6 +7,7 @@ import { runCommand, StoreOutcomeUnknownError } from "../run-command.js";
 import { storedTimestamp } from "../timestamps.js";
 import {
   addMilliseconds,
+  notFencedOrganization,
   publicTimestamp,
   routeOrganization,
   ulid,
@@ -80,11 +81,8 @@ function mutation(
     input,
     read: async () => null,
     decide: () => ({
-      statements: [
-        guard(db, "bucket_fenced", "EXISTS(SELECT 1 FROM bucket_fences)"),
-        ...statements,
-      ],
-      result: (results) => results.slice(1),
+      statements,
+      result: (results) => results,
     }),
     lookup: async () => {
       throw new StoreOutcomeUnknownError(`functionsScheduler.${name}: store_outcome_unknown`);
@@ -92,7 +90,7 @@ function mutation(
   });
 }
 
-/** Read the original global schedule inventory; no guessed current ownership or head filter. */
+/** Read the schedules whose organizations are currently eligible for shard mutations. */
 export async function readFunctionSchedules(
   context: CatalogContext,
   raw: unknown,
@@ -101,7 +99,7 @@ export async function readFunctionSchedules(
   const rows = (
     await context.directory
       .prepare(
-        "SELECT organization_id,project_id,environment_id,deployment_id,candidate_receipt_id,immutable_script_name,crons,egress_allowed_origins,updated_at FROM environment_function_schedules ORDER BY organization_id,environment_id",
+        `SELECT organization_id,project_id,environment_id,deployment_id,candidate_receipt_id,immutable_script_name,crons,egress_allowed_origins,updated_at FROM environment_function_schedules WHERE ${notFencedOrganization("environment_function_schedules.organization_id")} ORDER BY organization_id,environment_id`,
       )
       .all()
   ).results;
@@ -134,7 +132,7 @@ export async function insertFunctionRuns(context: CatalogContext, raw: unknown):
     input.runs.map((item) =>
       db
         .prepare(
-          "INSERT INTO function_runs(run_id,organization_id,project_id,environment_id,deployment_id,immutable_script_name,cron,scheduled_at,state,attempt,egress_allowed_origins,created_at,updated_at) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,'due',0,?9,?10,?10 WHERE NOT EXISTS(SELECT 1 FROM function_runs open WHERE open.organization_id=?2 AND open.environment_id=?4 AND open.cron=?7 AND open.state IN ('due','retry','running')) ON CONFLICT(organization_id,environment_id,cron,scheduled_at) DO NOTHING",
+          `INSERT INTO function_runs(run_id,organization_id,project_id,environment_id,deployment_id,immutable_script_name,cron,scheduled_at,state,attempt,egress_allowed_origins,created_at,updated_at) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,'due',0,?9,?10,?10 WHERE ${notFencedOrganization("?2")} AND NOT EXISTS(SELECT 1 FROM function_runs open WHERE open.organization_id=?2 AND open.environment_id=?4 AND open.cron=?7 AND open.state IN ('due','retry','running')) ON CONFLICT(organization_id,environment_id,cron,scheduled_at) DO NOTHING`,
         )
         .bind(
           item.runId,
@@ -185,7 +183,8 @@ const claimWindow = (limit: number) => Math.min(limit * 5, 100);
  * organization: the oldest run of every organization comes before the second run of any, so one tenant's backlog or
  * retries cannot hold back another tenant's crons. Every environment in the window passes the serving decision of the
  * shared gateway (`readRuntimeDecision`, one read batch per distinct environment: at most five times the limit, 50 at
- * the tick's limit of ten, 100 at most). Only the first `limit` allowed runs are leased, so a paused run never takes a
+ * the tick's limit of ten, 100 at most). A failed decision read leaves its scope eligible for a later tick.
+ * Only the first `limit` allowed runs are leased, so a paused run never takes a
  * slot of a live one. Every open run of every paused environment seen ends in this batch as `failed` with
  * `status_code` 402 (404 when not active), `finished_at` set, no lease and its attempt count unchanged, so no backlog
  * runs when credit or budget returns; its schedule stays and fires again at its next occurrence. Paused rows beyond
@@ -207,12 +206,12 @@ export async function claimScheduledFunctionRuns(
       const rows = (
         await reader
           .prepare(
-            `SELECT ${columns} FROM (SELECT ${columns},ROW_NUMBER() OVER (PARTITION BY organization_id ORDER BY scheduled_at,run_id) AS organization_rank FROM function_runs WHERE state IN ('due','retry','running') AND (state<>'running' OR lease_until<?1) AND attempt<3 AND (state='running' OR scheduled_at>=?3)) ORDER BY organization_rank,scheduled_at,run_id LIMIT ?2`,
+            `SELECT ${columns} FROM (SELECT ${columns},ROW_NUMBER() OVER (PARTITION BY organization_id ORDER BY scheduled_at,run_id) AS organization_rank FROM function_runs WHERE state IN ('due','retry','running') AND (state<>'running' OR lease_until<?1) AND attempt<3 AND (state='running' OR scheduled_at>=?3) AND ${notFencedOrganization("function_runs.organization_id")}) ORDER BY organization_rank,scheduled_at,run_id LIMIT ?2`,
           )
           .bind(input.now, claimWindow(input.limit), staleBefore)
           .all()
       ).results;
-      // At most one decision read per environment; a failed read fails the claim, so nothing dispatches.
+      // Share one decision read per environment, even when that read fails.
       const decisions = new Map<string, Promise<RuntimeDecision>>();
       const decisionOf = (row: RunRow) => {
         let decision = decisions.get(scopeOf(row));
@@ -229,7 +228,10 @@ export async function claimScheduledFunctionRuns(
         }
         return decision;
       };
-      return Promise.all(rows.map(async (row) => ({ row, decision: await decisionOf(row) })));
+      const settled = await Promise.allSettled(
+        rows.map(async (row) => ({ row, decision: await decisionOf(row) })),
+      );
+      return settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
     },
     decide: (scoped) => {
       // Parsing before any write preserves PostgreSQL's rollback when a stored origin cannot be decoded.
@@ -256,16 +258,15 @@ export async function claimScheduledFunctionRuns(
         ),
       );
       const statements = [
-        guard(db, "bucket_fenced", "EXISTS(SELECT 1 FROM bucket_fences)"),
         db
           .prepare(
-            "UPDATE function_runs SET state='failed',lease_until=NULL,finished_at=?1,status_code=NULL,updated_at=?1 WHERE state='running' AND lease_until<?1 AND attempt>=3",
+            `UPDATE function_runs SET state='failed',lease_until=NULL,finished_at=?1,status_code=NULL,updated_at=?1 WHERE state='running' AND lease_until<?1 AND attempt>=3 AND ${notFencedOrganization("function_runs.organization_id")}`,
           )
           .bind(input.now),
         // Missed occurrences end here, before any lease: they are recorded, never dispatched.
         db
           .prepare(
-            "UPDATE function_runs SET state='skipped',lease_until=NULL,finished_at=?1,status_code=NULL,updated_at=?1 WHERE state IN ('due','retry') AND scheduled_at<?2",
+            `UPDATE function_runs SET state='skipped',lease_until=NULL,finished_at=?1,status_code=NULL,updated_at=?1 WHERE state IN ('due','retry') AND scheduled_at<?2 AND ${notFencedOrganization("function_runs.organization_id")}`,
           )
           .bind(input.now, staleBefore),
       ];
@@ -274,7 +275,7 @@ export async function claimScheduledFunctionRuns(
           guard(
             db,
             "precondition_changed",
-            `NOT EXISTS(SELECT 1 FROM function_runs WHERE ${claimColumns.map((column, index) => `${column} IS ?${index + 1}`).join(" AND ")})`,
+            `NOT EXISTS(SELECT 1 FROM function_runs WHERE ${claimColumns.map((column, index) => `${column} IS ?${index + 1}`).join(" AND ")} AND ${notFencedOrganization("function_runs.organization_id")})`,
             claimColumns.map((column) => row[column]),
           ),
           db
@@ -291,7 +292,7 @@ export async function claimScheduledFunctionRuns(
             scopeOf(row),
             db
               .prepare(
-                "UPDATE function_runs SET state='failed',lease_until=NULL,finished_at=?1,status_code=?2,updated_at=?1 WHERE organization_id=?3 AND environment_id=?4 AND (state IN ('due','retry') OR (state='running' AND lease_until<?1))",
+                `UPDATE function_runs SET state='failed',lease_until=NULL,finished_at=?1,status_code=?2,updated_at=?1 WHERE organization_id=?3 AND environment_id=?4 AND (state IN ('due','retry') OR (state='running' AND lease_until<?1)) AND ${notFencedOrganization("function_runs.organization_id")}`,
               )
               .bind(
                 input.now,
@@ -325,7 +326,7 @@ export async function finishScheduledFunctionRun(
   const results = await mutation(db, "finishRun", input, [
     db
       .prepare(
-        "UPDATE function_runs SET state=?3,lease_until=NULL,status_code=?4,updated_at=?5,finished_at=CASE WHEN ?3 IN ('succeeded','failed') THEN ?5 ELSE NULL END WHERE run_id=?1 AND state='running' AND attempt=?2 RETURNING state",
+        `UPDATE function_runs SET state=?3,lease_until=NULL,status_code=?4,updated_at=?5,finished_at=CASE WHEN ?3 IN ('succeeded','failed') THEN ?5 ELSE NULL END WHERE run_id=?1 AND state='running' AND attempt=?2 AND ${notFencedOrganization("function_runs.organization_id")} RETURNING state`,
       )
       .bind(input.runId, input.attempt, state, input.statusCode, input.now),
   ]);
@@ -342,7 +343,7 @@ export async function purgeScheduledFunctionRuns(
   const results = await mutation(db, "purgeFinishedRuns", input, [
     db
       .prepare(
-        "DELETE FROM function_runs WHERE state IN ('succeeded','failed','skipped') AND finished_at<?1",
+        `DELETE FROM function_runs WHERE state IN ('succeeded','failed','skipped') AND finished_at<?1 AND ${notFencedOrganization("function_runs.organization_id")}`,
       )
       .bind(input.before),
   ]);

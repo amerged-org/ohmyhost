@@ -20,4 +20,9 @@ declare module "cloudflare:workers" {
     protected readonly ctx: DurableObjectState;
     constructor(ctx: DurableObjectState, env: Env);
   }
+  export class WorkerEntrypoint<Env = unknown> {
+    protected readonly env: Env;
+    protected readonly ctx: { waitUntil(promise: Promise<unknown>): void };
+    constructor(ctx: { waitUntil(promise: Promise<unknown>): void }, env: Env);
+  }
 }

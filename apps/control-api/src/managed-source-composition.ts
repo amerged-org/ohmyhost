@@ -81,7 +81,7 @@ export function createManagedSourcePrivatePorts(binding: ManagedSourcePrivateBin
           .managedGit("prepare", { repository, input })
           .catch((error: unknown) => {
             // The service refuses a snapshot it cannot prepare as an invalid input: a deterministic refusal, not a transient failure.
-            if (error instanceof Error && error.message === "managed_source_input_invalid")
+            if (isFailure(error, "managed_source_input_invalid"))
               throw new ManagedSourceGitInputRefusedError();
             throw error;
           });
@@ -120,15 +120,42 @@ export function createManagedSourcePrivatePorts(binding: ManagedSourcePrivateBin
           eTag: raw["eTag"],
         };
       },
-      async get(input) {
-        const raw = await binding.managedBlob("get", input);
-        if (
-          !(raw instanceof Uint8Array) ||
-          raw.byteLength !== input.byteLength ||
-          raw.byteLength > MANAGED_SOURCE_LIMITS.fileBytes
-        )
-          invalid();
-        return raw;
+      async getMany(input) {
+        if (input.blobs.length > MANAGED_SOURCE_LIMITS.files) invalid();
+        // An empty snapshot (the empty template) stages no file and needs no private call.
+        if (input.blobs.length === 0) return [];
+        let raw: unknown;
+        try {
+          raw = await binding.managedBlob("getMany", input);
+        } catch (error) {
+          // A staged object that permanently disagrees with its receipt is the same on every attempt.
+          if (isFailure(error, "managed_source_receipt_mismatch"))
+            throw new ManagedSourceGitInputRefusedError();
+          // A SourceFetcher released before the batch read refuses the method as an invalid input.
+          if (!isFailure(error, "managed_source_input_invalid")) throw error;
+          const { blobs, ...scope } = input;
+          raw = [];
+          for (const blob of blobs)
+            (raw as unknown[]).push(
+              await binding.managedBlob("get", { ...scope, ...blob }).catch((failure: unknown) => {
+                throw isFailure(failure, "managed_source_receipt_mismatch")
+                  ? new ManagedSourceGitInputRefusedError()
+                  : failure;
+              }),
+            );
+        }
+        if (!Array.isArray(raw) || raw.length !== input.blobs.length) invalid();
+        let total = 0;
+        return raw.map((bytes: unknown, index) => {
+          if (
+            !(bytes instanceof Uint8Array) ||
+            bytes.byteLength !== input.blobs[index]?.byteLength ||
+            bytes.byteLength > MANAGED_SOURCE_LIMITS.fileBytes ||
+            (total += bytes.byteLength) > MANAGED_SOURCE_LIMITS.treeBytes
+          )
+            return invalid();
+          return bytes;
+        });
       },
     },
   };
@@ -141,7 +168,6 @@ export function createManagedSourceCompositionFromStore(input: {
   readonly ids: UlidFactory;
   readonly binding: ManagedSourcePrivateBinding;
   readonly namespaces: Readonly<Record<HostingRegion, string>>;
-  readonly wake: () => Promise<void>;
 }) {
   if (
     input.namespaces.us === input.namespaces.eu ||
@@ -156,7 +182,6 @@ export function createManagedSourceCompositionFromStore(input: {
     clock: input.clock,
     ids: input.ids,
     namespaces: input.namespaces,
-    wake: input.wake,
   });
 }
 
@@ -168,6 +193,9 @@ export function parseManagedSourceProcessorInput(raw: unknown) {
     projectId: parseUlid(String(raw["projectId"])),
     operationId: parseUlid(String(raw["operationId"])),
   };
+}
+function isFailure(error: unknown, code: string): boolean {
+  return error instanceof Error && error.message === code;
 }
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

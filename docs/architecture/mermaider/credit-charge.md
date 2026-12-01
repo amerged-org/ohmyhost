@@ -13,7 +13,7 @@ flowchart TD
     n_836ff184e7b4["Insert the credit_log row first,<br/>under the unique key of the posting<br/>(usage:source:organization:window,<br/>with :pN for a part above 0), filed<br/>at the window start or at the Core's<br/>clock when replayed; detail.spent<br/>holds the monthly, one-time and<br/>overrun parts the spend takes, and<br/>the balance it leaves"]
     n_72231043bc18["postUsage for one posting of one<br/>organization, usage source and<br/>window: a whole window or one part<br/>of a split window; a native Auth<br/>line outside the PGCF memory meter<br/>is refused before any write"]
     n_244210e48437["Add each project's share to its use<br/>of the UTC month"]
-    n_a36a2ce18006["Lapsed month: expire the remainder,<br/>renew the Free or Paid allowance,<br/>and restart the month's overrun<br/>count (logged once)"]
+    n_a36a2ce18006["Lapsed month: expire the remainder,<br/>renew Free or granted/manual Paid<br/>and restart the overrun count.<br/>Stripe grace keeps the baseline<br/>until an invoice advances the month"]
     n_f64a33ff88c3["Spend monthly, then one-time<br/>balance; the rest is platform<br/>overrun, which the charge does not<br/>cap (at the monthly USD 50 ceiling a<br/>balance-less organization is denied<br/>serving); set or clear exhaustion"]
     n_27ce25259481 -->|"Next statement of the batch"| n_a36a2ce18006
     n_1dc5ae5b6817 -->|"Layout free or the same: one D1<br/>batch"| n_27ce25259481
@@ -30,8 +30,8 @@ flowchart TD
 
 ## Sources
 
-- [apps/control-store/src/catalog/credit/account.ts · ensureStatement:205](../../../apps/control-store/src/catalog/credit/account.ts#L205)
-- [apps/control-store/src/catalog/credit/account.ts · renewalStatements:230](../../../apps/control-store/src/catalog/credit/account.ts#L230)
+- [apps/control-store/src/catalog/credit/account.ts · ensureStatement:207](../../../apps/control-store/src/catalog/credit/account.ts#L207)
+- [apps/control-store/src/catalog/credit/account.ts · renewalStatements:233](../../../apps/control-store/src/catalog/credit/account.ts#L233)
 - [apps/control-store/src/catalog/credit/decision.ts · runtimeDecision:59](../../../apps/control-store/src/catalog/credit/decision.ts#L59)
 - [apps/control-store/src/catalog/credit/runtime.ts · createCreditCommands:186](../../../apps/control-store/src/catalog/credit/runtime.ts#L186)
 - [apps/control-store/src/catalog/credit/spend.ts · spendAssignments:24](../../../apps/control-store/src/catalog/credit/spend.ts#L24)

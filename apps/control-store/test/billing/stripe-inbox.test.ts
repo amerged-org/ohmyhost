@@ -257,7 +257,7 @@ it("recovers only the original final expired Stripe claims and keeps wrong token
     lease_expires_at: null,
     acknowledged_at: null,
     last_error_code: "STRIPE_PROCESSING_INTERRUPTED",
-    available_at: T,
+    available_at: "2026-10-29T01:00:00.000000Z",
     organization_id: null,
   });
   expect(
@@ -272,6 +272,34 @@ it("recovers only the original final expired Stripe claims and keeps wrong token
     }),
   ).rejects.toThrow();
 });
+it("backs off an interrupted claim so the next Stripe event can run", async () => {
+  const queue = { accountId: "acct_interrupted", mode: "test" as const };
+  const older = await record(queue.accountId, queue.mode, "2026-10-28T23:00:00.000Z");
+  const newer = await record(queue.accountId, queue.mode);
+  await control.core
+    .prepare(
+      "UPDATE webhook_inbox SET state='processing',attempt_count=3,claim_id=?,claimed_at=?,lease_expires_at=? WHERE inbox_event_id=?",
+    )
+    .bind(newUlid(), "2026-10-28T23:55:00.000000Z", "2026-10-28T23:57:00.000000Z", older.id)
+    .run();
+  expect(
+    await inbox.claimStripeInboxEvent(context(), { ...queue, claimId: newUlid(), now: NOW }),
+  ).toMatchObject({ inbox_event_id: newer.id });
+  expect(await receipt(older.id)).toMatchObject({
+    state: "retry_wait",
+    claim_id: null,
+    attempt_count: 3,
+    available_at: "2026-10-29T00:04:00.000000Z",
+  });
+  expect(
+    await inbox.claimStripeInboxEvent(context(), {
+      ...queue,
+      claimId: newUlid(),
+      now: "2026-10-29T00:04:00.000Z",
+    }),
+  ).toMatchObject({ inbox_event_id: older.id });
+});
+
 it("surfaces an ambiguous claim delivery without claiming a second row or inventing an organization", async () => {
   const a = (await record("acct_unknown")).id,
     b = (await record("acct_unknown")).id;

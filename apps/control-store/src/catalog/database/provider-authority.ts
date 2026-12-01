@@ -4,6 +4,7 @@ import {
   ACTIVE_TARGET_SQL,
   CURRENT_OPERATION_EPOCH,
   CLAIM_SQL,
+  MIGRATION_AUTHORITY_SQL,
   OBSERVABLE_CLAIM_SQL,
   DELETE_AUTHORITY_SQL,
   claimParams,
@@ -22,6 +23,7 @@ type Row = Record<string, unknown>;
  * - `claim`: the accepted provider mutation claim of this operation (current owner, lifecycle, queued or running).
  * - `delete`: `database.delete` under the frozen deletion inventory (claim id is the operation id).
  * - `cutover`: the owner's authorization of a live PGCF region cutover (`database.create` / `role.create:*`).
+ * - `migration`: the running database migration job of the environment, for the steps that place a database only.
  *
  * `database.resize` requires its own live native compute claim under the original owner/epoch/lifecycle.
  */
@@ -30,6 +32,7 @@ export type AuthorityGrant =
   | { readonly kind: "operation_observation" }
   | { readonly kind: "cutover" }
   | { readonly kind: "compute" }
+  | { readonly kind: "migration" }
   | { readonly kind: "delete"; readonly databaseId: string; readonly locator: string };
 
 /** Parameters ?1 organization, ?2 project, ?3 physical environment, ?4 operation. */
@@ -72,16 +75,19 @@ export async function readAuthority(
   claim: ClaimScope,
   step?: string,
 ): Promise<AuthoritySnapshot> {
-  const [claimed, cutover, target, compute] = await readSnapshot(db, [
+  const [claimed, cutover, target, compute, migration] = await readSnapshot(db, [
     [CLAIM_SQL, ...claimParams(claim)],
     [CUTOVER_AUTHORITY_SQL, ...cutoverParams(claim)],
     [ACTIVE_TARGET_SQL, claim.organizationId, claim.projectId, claim.physicalEnvironmentId],
     [COMPUTE_AUTHORITY_SQL, ...claimParams(claim)],
+    [MIGRATION_AUTHORITY_SQL, ...claimParams(claim)],
   ]);
   const activeTarget = target?.[0] ?? null;
   if (step === "database.resize" && (compute?.length ?? 0) === 1)
     return { grant: { kind: "compute" }, target: activeTarget };
   if ((claimed?.length ?? 0) === 1) return { grant: { kind: "claim" }, target: activeTarget };
+  if ((migration?.length ?? 0) === 1 && (step === undefined || isCutoverStep(step)))
+    return { grant: { kind: "migration" }, target: activeTarget };
   if (claim.claimId === claim.operationId && isCutoverStep(step) && (cutover?.length ?? 0) === 1)
     return { grant: { kind: "cutover" }, target: activeTarget };
   if (
@@ -115,6 +121,8 @@ export function authorityGuard(
       return stale(db, `NOT EXISTS (${DATABASE_OPERATION_OBSERVATION})`, claimParams(claim));
     case "compute":
       return stale(db, `NOT EXISTS (${COMPUTE_AUTHORITY_SQL})`, claimParams(claim));
+    case "migration":
+      return stale(db, `NOT EXISTS (${MIGRATION_AUTHORITY_SQL})`, claimParams(claim));
     case "cutover":
       return stale(db, `NOT EXISTS (${CUTOVER_AUTHORITY_SQL})`, cutoverParams(claim));
     case "delete":

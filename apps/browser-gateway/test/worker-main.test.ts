@@ -6,8 +6,17 @@ vi.mock("cloudflare:workers", () => ({
   DurableObject: class {
     readonly testStub = true;
   },
+  WorkerEntrypoint: class {
+    constructor(
+      protected readonly ctx: unknown,
+      protected readonly env: unknown,
+    ) {}
+  },
 }));
-import worker, { gatewayFromEnvironment } from "../src/worker-main.js";
+import worker, {
+  BrowserLocalBridgeEntrypoint,
+  gatewayFromEnvironment,
+} from "../src/worker-main.js";
 
 describe("Browser gateway Worker bindings", () => {
   it("fails closed without all private bindings and dispatches a configured sweep", async () => {
@@ -83,7 +92,10 @@ describe("Browser gateway Worker bindings", () => {
       async () => new Response(bytes, { headers: { "x-browser-ms-used": "7.5" } }),
     );
     const record = vi.fn<(input: unknown) => Promise<void>>(async () => undefined);
-    const getByName = vi.fn<(name: string) => { record: typeof record }>(() => ({ record }));
+    const clear = vi.fn(async () => undefined);
+    const getByName = vi.fn<(name: string) => { record: typeof record; clear: typeof clear }>(
+      () => ({ record, clear }),
+    );
     const projectLimit = vi.fn<(input: { key: string }) => Promise<{ success: boolean }>>(
       async () => ({ success: true }),
     );
@@ -138,7 +150,7 @@ describe("Browser gateway Worker bindings", () => {
         environmentId: scope.environmentId,
       };
       expect(runtime.admit).toHaveBeenNthCalledWith(index + 1, { scope, reservationId: id });
-      expect(getByName).toHaveBeenNthCalledWith(index + 1, id);
+      expect(getByName).toHaveBeenCalledWith(id);
       expect(record).toHaveBeenNthCalledWith(index + 1, {
         scope: billScope,
         reservationId: id,
@@ -150,16 +162,94 @@ describe("Browser gateway Worker bindings", () => {
         browserMs: "7.5",
       });
     }
+    expect(getByName).toHaveBeenCalledTimes(4);
+    expect(clear).toHaveBeenCalledTimes(2);
     expect(quickAction).toHaveBeenCalledTimes(2);
     expect(quickAction).toHaveBeenCalledWith(
       "pdf",
       expect.objectContaining({
         cacheTTL: 0,
         setJavaScriptEnabled: false,
-        allowRequestPattern: ["^data:"],
+        allowRequestPattern: [
+          "^data:image/(?:png|jpeg|gif|webp|avif);",
+          "^data:font/(?:woff|woff2);",
+        ],
       }),
     );
     expect(JSON.stringify(record.mock.calls)).not.toContain("private-document");
     for (const key of keys) expect(JSON.stringify(record.mock.calls)).not.toContain(key);
+  });
+
+  it("handles trusted local runtime bridge requests with admission and settlement", async () => {
+    const scope = {
+      organizationId: "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+      projectId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      environmentId: "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      keySha256: "0".repeat(64),
+      keyRevision: 1,
+      deploymentId: "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+      revisionId: "01ARZ3NDEKTSV4RRFFQ69G5FB0",
+      ownershipVersion: 1,
+      billingEpochId: "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+    };
+    const unconfigured = new BrowserLocalBridgeEntrypoint({ waitUntil() {} } as never, {} as never);
+    expect(
+      (
+        await unconfigured.fetchTrusted(
+          new Request("https://browser.ohmyho.st/v1/pdf", { method: "POST" }),
+          scope,
+        )
+      ).status,
+    ).toBe(503);
+
+    const document = await PDFDocument.create();
+    document.addPage();
+    const bytes = Uint8Array.from(await document.save()).buffer;
+    const tasks: Promise<unknown>[] = [];
+    const runtime = {
+      authorizeKey: vi.fn(),
+      admit: vi.fn<BrowserGatewayRuntime["admit"]>(async () => ({
+        admitted: true as const,
+        reservedMicros: 150_000,
+      })),
+      settle: vi.fn<BrowserGatewayRuntime["settle"]>(async () => ({
+        settled: true as const,
+        chargedMicros: 38,
+      })),
+      release: vi.fn(async () => ({ released: true })),
+      sweep: vi.fn(async () => ({ released: 0 })),
+    };
+    const env = {
+      BROWSER_RUNTIME: runtime,
+      BROWSER: {
+        quickAction: vi.fn(
+          async () => new Response(bytes, { headers: { "x-browser-ms-used": "4.0" } }),
+        ),
+      },
+      BROWSER_SETTLEMENT_JOURNAL: {
+        getByName: vi.fn(() => ({
+          record: vi.fn(async () => undefined),
+          clear: vi.fn(async () => undefined),
+        })),
+      },
+      AUTH_LIMITER: { limit: vi.fn(async () => ({ success: true })) },
+      PROJECT_LIMITER: { limit: vi.fn(async () => ({ success: true })) },
+    };
+    const entrypoint = new BrowserLocalBridgeEntrypoint(
+      { waitUntil: (t: Promise<unknown>) => tasks.push(t) } as never,
+      env as never,
+    );
+    const res = await entrypoint.fetchTrusted(
+      new Request("https://browser.ohmyho.st/v1/pdf", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ html: "<h1>local</h1>" }),
+      }),
+      scope,
+    );
+    expect(res.status).toBe(200);
+    await Promise.all(tasks);
+    expect(runtime.admit).toHaveBeenCalledOnce();
+    expect(runtime.settle).toHaveBeenCalledOnce();
   });
 });

@@ -179,7 +179,11 @@ it("authenticates, claims, completes, reads and erases through the real Core in 
     ),
   ).rejects.toBeInstanceOf(StorageGatewayBindingChangedError);
 
-  const first = upload(scope, "first.bin"),
+  const liveStart = Math.floor(Date.now() / 1_000) * 1_000 - 60_000,
+    liveRequested = new Date(liveStart).toISOString(),
+    liveExpires = new Date(liveStart + 300_000).toISOString(),
+    liveUploaded = new Date(liveStart + 30_000),
+    first = upload(scope, "first.bin", { requestedAt: liveRequested, expiresAt: liveExpires }),
     claimed = await persistence.claim(first);
   expect(claimed).toEqual({
     outcome: "claimed",
@@ -212,7 +216,7 @@ it("authenticates, claims, completes, reads and erases through the real Core in 
     objectKey: "first.bin",
     contentType: "application/octet-stream",
     expectedBytes: 3,
-    requestedAt: new Date(time),
+    requestedAt: new Date(liveRequested),
     expiresAt: new Date(first.expiresAt),
     completed: false,
     environmentId: scope.environmentId,
@@ -232,7 +236,7 @@ it("authenticates, claims, completes, reads and erases through the real Core in 
     contentType: "application/octet-stream",
     size: 3,
     etag: "a".repeat(32),
-    uploadedAt: new Date("2026-10-28T12:00:30.000Z"),
+    uploadedAt: liveUploaded,
   };
   expect(await persistence.complete(receipt)).toBe("created");
   expect(await persistence.complete(receipt)).toBe("existing");
@@ -669,17 +673,38 @@ it("serves upload, completion, download, deletion and both bulk routes of the Wo
   for (const objectKey of ["read.bin", "delete.bin", "bulk.bin"]) {
     const claimed = upload(scope, objectKey);
     await persistence.claim(claimed);
-    await persistence.complete({
-      organizationId: scope.organizationId,
-      projectId: scope.projectId,
-      environmentId: scope.environmentId,
-      transferId: claimed.transferId,
-      objectKey,
-      contentType: "application/octet-stream",
-      size: 3,
-      etag: "a".repeat(32),
-      uploadedAt: new Date("2026-10-28T12:00:30.000Z"),
-    });
+    const uploadedAt = new Date("2026-10-28T12:00:30.000Z");
+    await control.core
+      .prepare(
+        "INSERT INTO project_r2_objects(organization_id,project_id,environment_id,transfer_id,object_key,content_type,size,etag,uploaded_at,created_at,data_environment_id,physical_object_key)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11)",
+      )
+      .bind(
+        scope.organizationId,
+        scope.projectId,
+        scope.environmentId,
+        claimed.transferId,
+        objectKey,
+        "application/octet-stream",
+        3,
+        "a".repeat(32),
+        uploadedAt.toISOString().replace("Z", "000Z"),
+        scope.dataEnvironmentId,
+        `d/${scope.dataEnvironmentId}/${objectKey}`,
+      )
+      .run();
+    expect(
+      await persistence.complete({
+        organizationId: scope.organizationId,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+        transferId: claimed.transferId,
+        objectKey,
+        contentType: "application/octet-stream",
+        size: 3,
+        etag: "a".repeat(32),
+        uploadedAt,
+      }),
+    ).toBe("existing");
   }
   r2.createTransfer.mockImplementation(async (input: { operation: string; objectKey: string }) => ({
     operation: input.operation,

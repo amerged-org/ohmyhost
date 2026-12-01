@@ -182,6 +182,56 @@ test("Make OAuth uses the pinned registration and never retries a dispatched cod
   ).rejects.toThrow("revocation_outcome_unknown");
 });
 
+test("Make's live code and client rejection responses use safe diagnostic reasons", async () => {
+  const registration = makeRegistration("development");
+  const client = { clientId: "client", clientSecret: "private-client-secret" };
+  const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [message, reason] of [
+      ["Authorization code not found", "invalid_grant"],
+      ["Client secret is invalid.", "invalid_client"],
+    ]) {
+      await expect(
+        exchangeMakeCode(registration, client, "private-code", "v".repeat(43), async () =>
+          Response.json({ code: 503, message }, { status: 400 }),
+        ),
+      ).rejects.toThrow("provider_authorization_denied");
+      expect(diagnostic).toHaveBeenLastCalledWith(
+        JSON.stringify({ event: "connection_broker_failure", phase: "token_exchange", reason }),
+      );
+    }
+    await expect(
+      exchangeMakeCode(registration, client, "private-code", "v".repeat(43), async () =>
+        Response.json(
+          { code: 503, message: "Authorization code not found", access_token: "private-issued" },
+          { status: 400 },
+        ),
+      ),
+    ).rejects.toThrow("authorization_outcome_unknown");
+    for (const duplicate of [
+      String.raw`{"code":503,"c\u006fde":503,"message":"Authorization code not found"}`,
+      String.raw`{"error":"invalid_grant","err\u006fr":"invalid_grant"}`,
+    ]) {
+      await expect(
+        exchangeMakeCode(
+          registration,
+          client,
+          "private-code",
+          "v".repeat(43),
+          async () =>
+            new Response(duplicate, {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            }),
+        ),
+      ).rejects.toThrow("authorization_outcome_unknown");
+    }
+    expect(JSON.stringify(diagnostic.mock.calls)).not.toMatch(/private-/);
+  } finally {
+    diagnostic.mockRestore();
+  }
+});
+
 test("Make token scope reflects only recognized provider-returned authority", async () => {
   const registration = makeRegistration("development");
   const client = { clientId: "client", clientSecret: "secret" };

@@ -2,8 +2,9 @@ import { expect, it, vi } from "vitest";
 import { setImmediate } from "node:timers/promises";
 import { BACKUP_RETENTION_MS, PreviewBackups, type DirectoryBackupPort } from "../src/backup.js";
 import { PreviewSessionController, type PreviewSessionPorts } from "../src/session.js";
+import { invalidLinkPage, statusPage } from "../src/status-page.js";
 
-function fixture() {
+function fixture(authProvider = "none") {
   const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const version = {
     sourceConnectionId: id,
@@ -17,7 +18,7 @@ function fixture() {
     runtime: "static",
     runtimePolicy: { egressAllowedOrigins: [] },
     database: { enabled: false },
-    auth: { provider: "none" },
+    auth: { provider: authProvider },
     mail: { enabled: false },
     storage: { enabled: false },
   };
@@ -48,12 +49,16 @@ function fixture() {
     state: "cold",
     targetSource: version,
     appliedSource: null as typeof version | null,
+    appliedDatabase: null as unknown,
     backup: null as null | { handle: string; source: typeof version; expiresAt: string },
     lastActivityAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3_600_000).toISOString(),
+    failure: null,
     paidUntil: null,
     retirement: "none",
   };
   const entries = new Map<string, unknown>(),
+    failures: unknown[] = [],
     calls: string[] = [],
     deleted: string[] = [],
     closes: unknown[] = [],
@@ -122,8 +127,13 @@ function fixture() {
         };
       return { preview: record, intervalId: input.intervalId, seconds: 60, quotedMicros: 1 };
     },
-    async recordAppliedSource(input: { source: typeof version }) {
-      record = { ...record, appliedSource: input.source, rowVersion: record.rowVersion + 1 };
+    async recordAppliedSource(input: { source: typeof version; database: unknown }) {
+      record = {
+        ...record,
+        appliedSource: input.source,
+        appliedDatabase: input.database,
+        rowVersion: record.rowVersion + 1,
+      };
       return record;
     },
     async recordBackup(input: { backup: typeof record.backup }) {
@@ -140,6 +150,10 @@ function fixture() {
         state: record.appliedSource ? "sleeping" : "cold",
         rowVersion: record.rowVersion + 1,
       };
+      return record;
+    },
+    async recordFailure(input: unknown) {
+      failures.push(input);
       return record;
     },
     async closeUsage(input: unknown) {
@@ -206,6 +220,7 @@ function fixture() {
           command: "fixed",
         },
         inspection: { frameworkPlan: plan, buildPlanSha256: "same-plan" },
+        database: { enabled: true, migrations: ["20261123093000_create_inquiries.sql"] },
       };
     },
   };
@@ -226,6 +241,7 @@ function fixture() {
   return {
     controller,
     calls,
+    failures,
     deleted,
     closes,
     backups,
@@ -278,6 +294,10 @@ it("reserves before starting, sleeps on idle, and restores dependencies without 
   expect(f.calls.indexOf("reserve-start")).toBeLessThan(f.calls.indexOf("start"));
   expect(f.calls.indexOf("install")).toBeLessThan(f.calls.indexOf("backup"));
   expect(f.calls.indexOf("backup")).toBeLessThan(f.calls.indexOf("serve"));
+  // The applied source's database declaration reaches Core with the applied version.
+  expect(f.record()).toMatchObject({
+    appliedDatabase: { enabled: true, migrations: ["20261123093000_create_inquiries.sql"] },
+  });
   f.tick(600_001);
   await f.controller.alarm();
   expect((await f.controller.status()).state).toBe("sleeping");
@@ -306,6 +326,232 @@ it("releases an unstarted reservation without inventing CPU usage", async () => 
   expect(f.calls).not.toContain("start");
   expect(f.closes[0]).toMatchObject({ activeMilliseconds: 0, containerStartAttempted: false });
   expect((await f.controller.status()).failure).toBe("native_preparing");
+  expect(f.failures).toEqual([
+    expect.objectContaining({ code: "native_preparing", detail: null, sourceSequence: 1 }),
+  ]);
+});
+
+it("records a typed source refusal for Core and stops the VM at the preview's deadline", async () => {
+  const fence = {
+    previewId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    runtimeGeneration: 1,
+    tokenGeneration: 1,
+  };
+  const refused = fixture();
+  vi.spyOn(refused.source, "previewDiff").mockRejectedValueOnce(
+    Object.assign(new Error("Source PostgreSQL migration filenames are noncanonical"), {
+      code: "source_migration_filename_noncanonical",
+      paths: ["postgres/migrations/b.sql", "postgres/migrations/0001_inquiries.sql"],
+    }),
+  );
+  await expect(refused.controller.wake(fence, "https://preview.example")).rejects.toThrow(
+    "noncanonical",
+  );
+  expect(refused.failures).toEqual([
+    {
+      previewId: fence.previewId,
+      runtimeGeneration: 2,
+      tokenGeneration: 1,
+      code: "source_migration_filename_noncanonical",
+      detail: { paths: ["postgres/migrations/0001_inquiries.sql", "postgres/migrations/b.sql"] },
+      sourceSequence: 1,
+    },
+  ]);
+  expect(await refused.controller.status()).toMatchObject({
+    failureCode: "source_migration_filename_noncanonical",
+  });
+
+  // A refused source names its rule and file; an expired or unknown link gets one page.
+  const rule = fixture();
+  vi.spyOn(rule.source, "previewDiff").mockRejectedValueOnce(
+    Object.assign(new Error("Source framework conversion is incomplete"), {
+      code: "source_framework_conversion_required",
+      diagnostic: { code: "source_syntax_error", path: "src/app.tsx" },
+    }),
+  );
+  await expect(rule.controller.wake(fence, "https://preview.example")).rejects.toThrow(
+    "conversion",
+  );
+  expect(rule.failures).toEqual([
+    expect.objectContaining({
+      code: "source_refused",
+      detail: { rule: "source_syntax_error", path: "src/app.tsx" },
+    }),
+  ]);
+  // A failed lockfile update is recorded as an install failure that names the update, never guest text.
+  const lockfile = fixture();
+  vi.spyOn(lockfile.driver, "install").mockRejectedValueOnce(
+    new Error("preview_install_lockfile_update_failed"),
+  );
+  await expect(lockfile.controller.wake(fence, "https://preview.example")).rejects.toThrow(
+    "preview_install_lockfile_update_failed",
+  );
+  expect(lockfile.failures).toEqual([
+    expect.objectContaining({
+      code: "startup_install_failed",
+      detail: { rule: "lockfile_update_failed" },
+    }),
+  ]);
+  const stalledInstall = fixture();
+  const enteredInstall = Promise.withResolvers<undefined>();
+  const finishDestroy = Promise.withResolvers<undefined>();
+  const destroy = stalledInstall.driver.destroy;
+  vi.spyOn(stalledInstall.driver, "destroy").mockImplementationOnce(async () => {
+    await destroy();
+    await finishDestroy.promise;
+  });
+  vi.spyOn(stalledInstall.driver, "install").mockImplementationOnce(async () => {
+    enteredInstall.resolve(undefined);
+    await new Promise<void>(() => {});
+  });
+  vi.useFakeTimers();
+  try {
+    const waking = expect(
+      stalledInstall.controller.wake(fence, "https://preview.example"),
+    ).rejects.toThrow("preview_install_timeout");
+    await enteredInstall.promise;
+    stalledInstall.tick(270_000);
+    await vi.advanceTimersByTimeAsync(270_000);
+    await waking;
+    expect(stalledInstall.failures).toEqual([
+      expect.objectContaining({ code: "startup_install_failed", detail: { rule: "timeout" } }),
+    ]);
+    expect(stalledInstall.calls).toContain("destroy");
+  } finally {
+    finishDestroy.resolve(undefined);
+    vi.useRealTimers();
+  }
+  const failedCleanup = fixture();
+  failedCleanup.failStop();
+  vi.spyOn(failedCleanup.driver, "install").mockRejectedValueOnce(
+    new Error("preview_install_timeout"),
+  );
+  await expect(failedCleanup.controller.wake(fence, "https://preview.example")).rejects.toThrow(
+    "preview_install_timeout",
+  );
+  await failedCleanup.flush();
+  expect(failedCleanup.calls).toContain("destroy");
+  expect(failedCleanup.failures).toEqual([
+    expect.objectContaining({ code: "startup_install_failed", detail: { rule: "timeout" } }),
+  ]);
+  expect(failedCleanup.closes).toHaveLength(0);
+  const gone = invalidLinkPage();
+  expect(gone.status).toBe(404);
+  expect(gone.headers.get("x-ohmyhost-preview-status")).toBe("invalid_link");
+  expect(await gone.text()).toContain("not valid or has expired");
+
+  const running = fixture();
+  await running.controller.wake(fence, "https://preview.example");
+  // An actor that ran before the deadline existed learns it on the next wake of its running preview.
+  running.entries.delete("product-expiry-v1");
+  await running.controller.wake({ ...fence, runtimeGeneration: 2 }, "https://preview.example");
+  expect(running.entries.get("product-expiry-v1")).toBe(3_601_000);
+  // A refused save is recorded while the previous version keeps running.
+  running.setTarget();
+  vi.spyOn(running.source, "previewDiff").mockRejectedValueOnce(
+    Object.assign(new Error("noncanonical"), {
+      code: "source_migration_filename_noncanonical",
+      paths: ["postgres/migrations/0001_inquiries.sql"],
+    }),
+  );
+  const { synchronization } = await running.controller.sourceChanged(2);
+  await synchronization.catch(() => undefined);
+  expect(running.failures).toEqual([
+    expect.objectContaining({
+      code: "source_migration_filename_noncanonical",
+      sourceSequence: 2,
+    }),
+  ]);
+  running.tick(3_299_000);
+  await running.controller.touch();
+  // Active 5 minutes ago, so only the deadline (3,601,000) can stop it.
+  running.tick(301_000);
+  await running.controller.alarm();
+  expect((await running.controller.status()).state).toBe("sleeping");
+  expect(running.calls).toContain("destroy");
+});
+
+it("reports a Native Auth launch denial from preparation without attributing source or guest errors to admission", async () => {
+  const fence = {
+    previewId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    runtimeGeneration: 1,
+    tokenGeneration: 1,
+  };
+  const denial = new Error("native_auth_launch_unavailable");
+  const disabled = fixture("omh-native");
+  vi.spyOn(disabled.driver, "ensurePrepared").mockRejectedValueOnce(denial);
+  await expect(disabled.controller.wake(fence, "https://preview.example")).rejects.toThrow(denial);
+  expect(await disabled.controller.status()).toMatchObject({
+    failure: "native_auth_launch_unavailable",
+    failedAt: "native_auth",
+  });
+  expect(disabled.calls).not.toContain("start");
+  expect(disabled.closes[0]).toMatchObject({
+    activeMilliseconds: 0,
+    containerStartAttempted: false,
+  });
+  expect(await statusPage("starting").text()).toContain(
+    "Native Auth is unavailable for this project.",
+  );
+
+  const free = fixture("omh-native");
+  const requiresPaid = new Error("paid_plan_required");
+  vi.spyOn(free.driver, "ensurePrepared").mockRejectedValueOnce(requiresPaid);
+  await expect(free.controller.wake(fence, "https://preview.example")).rejects.toThrow(
+    requiresPaid,
+  );
+  expect(await free.controller.status()).toMatchObject({
+    failure: "paid_plan_required",
+    failedAt: "native_auth",
+  });
+  expect(free.calls).not.toContain("start");
+  expect(await statusPage("paid_plan_required").text()).toContain(
+    '<p id="status">Native Auth requires a Paid workspace.',
+  );
+  for (const [phase, refusal] of [
+    ["native_auth_launch_unavailable", denial],
+    ["paid_plan_required", requiresPaid],
+  ] as const) {
+    const hot = fixture("omh-native");
+    await hot.controller.wake(fence, "https://preview.example");
+    hot.setTarget();
+    vi.spyOn(hot.driver, "ensurePrepared").mockRejectedValueOnce(refusal);
+    const { synchronization } = await hot.controller.sourceChanged(2);
+    await expect(synchronization).rejects.toThrow(refusal);
+    expect(await hot.controller.status()).toMatchObject({
+      state: "sleeping",
+      phase: "failed",
+      failure: refusal.message,
+      failedAt: "native_auth",
+      applied: { sequence: 1 },
+    });
+    const stoppedPage = await statusPage(phase).text();
+    expect(stoppedPage).toContain(
+      phase === "native_auth_launch_unavailable"
+        ? '<p id="status">Native Auth is unavailable for this project.'
+        : '<p id="status">Native Auth requires a Paid workspace.',
+    );
+    expect(stoppedPage).toContain('<button id="wake">');
+    expect(hot.driver.running()).toBe(false);
+    expect(hot.record().appliedSource?.sequence).toBe(1);
+    expect(hot.closes).toHaveLength(1);
+    await hot.controller.wake(fence, "https://preview.example");
+    expect(await hot.controller.status()).toMatchObject({
+      state: "ready",
+      failure: null,
+      applied: { sequence: 2 },
+    });
+  }
+
+  const source = fixture("omh-native");
+  vi.spyOn(source.source, "previewDiff").mockRejectedValueOnce(denial);
+  await expect(source.controller.wake(fence, "https://preview.example")).rejects.toThrow(denial);
+  expect(await source.controller.status()).toMatchObject({ failure: "source", failedAt: "source" });
+
+  const guest = fixture("omh-native");
+  vi.spyOn(guest.writer, "apply").mockRejectedValueOnce(denial);
+  await expect(guest.controller.wake(fence, "https://preview.example")).rejects.toThrow(denial);
+  expect(await guest.controller.status()).toMatchObject({ failure: "source", failedAt: "apply" });
 });
 
 it("fences and cleans exact backup handles after retirement, including interrupted handoff", async () => {

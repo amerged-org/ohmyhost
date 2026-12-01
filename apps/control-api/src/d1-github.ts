@@ -725,7 +725,16 @@ export function createD1GithubOrganizationConnection(
     status,
     /** Owner disconnect: the connection and every GitHub repository grant it covers stop being usable at once. */
     async disconnect(request: { organizationId: string; principal: AuthenticatedPrincipal }) {
-      const { principalId } = linkingPrincipal(request.principal);
+      const { connectUser, authorizationPrincipal } = request.principal;
+      const principalId =
+        connectUser === undefined
+          ? linkingPrincipal(request.principal).principalId
+          : authorizationPrincipal.subjectId;
+      if (
+        connectUser !== undefined &&
+        (authorizationPrincipal.kind !== "user" || principalId !== `user:${connectUser.userId}`)
+      )
+        throw new GithubAuthorizationRejectedError("session_inactive");
       await authorized(request.organizationId, principalId);
       const row = await runtime.readGithubConnection({ organizationId: request.organizationId });
       if (row === null) return { status: "not_connected" as const, connection: null };

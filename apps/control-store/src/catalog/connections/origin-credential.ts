@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { AuthorizationAction } from "@ohmyhost/platform";
 import type { D1Database } from "../../d1-types.js";
 import { guard } from "../../guards.js";
 import { authorizationRestrictionInput } from "../identity/authorization-restriction.js";
@@ -24,10 +25,20 @@ export const originatingCredential = z.discriminatedUnion("kind", [
   }),
 ]);
 export type OriginatingCredential = z.output<typeof originatingCredential>;
-/** Check captured identity, authorization ceiling and local terminal revocations in the effect's D1 batch. */
+/**
+ * Check captured identity, authorization ceiling and local terminal revocations in the effect's D1 batch. The action is
+ * the one the credential was accepted for (the connection start by default) and `projectId` the project it is bound to.
+ */
 export function originatingCredentialGuards(
   db: D1Database,
-  scope: { organizationId: string; principalId: string; credentialId?: string },
+  scope: {
+    organizationId: string;
+    principalId: string;
+    credentialId?: string;
+    action?: AuthorizationAction;
+    /** Set only when the action targets one project; the connection start never sets it. */
+    boundProjectId?: string;
+  },
   raw: unknown,
 ) {
   const c = originatingCredential.parse(raw),
@@ -37,7 +48,8 @@ export function originatingCredentialGuards(
     (scope.credentialId !== undefined && scope.credentialId !== credentialId) ||
     !restrictionAllows(c.authorizationRestriction, {
       organizationId: scope.organizationId,
-      action: "integrations:manage",
+      action: scope.action ?? "integrations:manage",
+      ...(scope.boundProjectId === undefined ? {} : { projectId: scope.boundProjectId }),
     });
   const checks = [guard(db, "consent_changed", denied ? "1" : "0")];
   // API keys are workspace-bound. A human session's selected organization is

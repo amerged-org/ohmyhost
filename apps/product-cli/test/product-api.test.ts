@@ -275,8 +275,12 @@ describe("generated SDK product API", () => {
       const request = new Request(input, init);
       expect(request.method).toBe("POST");
       expect(request.headers.get("authorization")).toBe("Bearer access-c");
-      expect(new URL(request.url).pathname).toBe(`/v1/projects/${projectId}/database/compute`);
-      expect(request.headers.get("idempotency-key")).toBe(`size-${String(bodies.length + 1)}`);
+      expect(new URL(request.url).pathname).toBe(
+        `/v1/projects/${projectId}/database/${bodies.length < 2 ? "compute" : "migrations"}`,
+      );
+      expect(request.headers.get("idempotency-key")).toBe(
+        bodies.length < 2 ? `size-${String(bodies.length + 1)}` : "migrate-1",
+      );
       bodies.push(await request.json());
       return Response.json(OPERATION_BODY, { status: 202 });
     });
@@ -294,9 +298,16 @@ describe("generated SDK product API", () => {
       profile: "performance",
       idempotencyKey: "size-2",
     });
+    await api.migrateDatabase({
+      projectId,
+      environment: "prod",
+      commitSha: "a".repeat(40),
+      idempotencyKey: "migrate-1",
+    });
     expect(bodies).toEqual([
       { environment: "prod", memory_mib: 1024, confirm: true },
       { environment: "dev", profile: "performance", confirm: true },
+      { environment: "prod", commit_sha: "a".repeat(40), confirm: true },
     ]);
   });
 
@@ -761,7 +772,7 @@ describe("generated SDK product API", () => {
     };
     const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       const request = new Request(input, init);
-      const text = request.method === "PUT" ? await request.text() : "";
+      const text = ["PUT", "POST"].includes(request.method) ? await request.text() : "";
       calls.push({
         method: request.method,
         path: new URL(request.url).pathname,
@@ -797,6 +808,16 @@ describe("generated SDK product API", () => {
       name: secret.name,
       idempotencyKey: "secret-delete-a",
     });
+    await api.createSecretInputRequest({
+      projectId: "project-a",
+      environmentId: "environment-a",
+      names: ["API_KEY"],
+    });
+    await api.getSecretInputRequest({
+      projectId: "project-a",
+      environmentId: "environment-a",
+      requestId: "a".repeat(64),
+    });
 
     expect(calls).toEqual([
       {
@@ -813,6 +834,15 @@ describe("generated SDK product API", () => {
         method: "DELETE",
         path: "/v1/projects/project-a/environments/environment-a/secrets/API_KEY",
         idempotencyKey: "secret-delete-a",
+      },
+      {
+        method: "POST",
+        path: "/v1/projects/project-a/environments/environment-a/secret-input-requests",
+        body: { names: ["API_KEY"] },
+      },
+      {
+        method: "GET",
+        path: `/v1/projects/project-a/environments/environment-a/secret-input-requests/${"a".repeat(64)}`,
       },
     ]);
   });

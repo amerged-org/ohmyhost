@@ -314,6 +314,11 @@ describe("private storage client", () => {
     ).rejects.toMatchObject({ code: "gateway_response_invalid" });
 
     for (const [status, retryable] of [
+      [301, false],
+      [302, false],
+      [303, false],
+      [307, false],
+      [308, false],
       [403, false],
       [429, true],
       [503, true],
@@ -321,7 +326,10 @@ describe("private storage client", () => {
       const fetch = vi.fn(async (request: Request) =>
         request.url.endsWith("/v1/uploads")
           ? Response.json({ state: "ready", transfer_id: TRANSFER, capability: capability("PUT") })
-          : new Response("provider detail", { status }),
+          : new Response("provider detail", {
+              status,
+              headers: status < 400 ? { location: "https://redirect.example.test/private" } : {},
+            }),
       );
       const error = await client(fetch)
         .upload({
@@ -337,7 +345,12 @@ describe("private storage client", () => {
         retryable,
         message: `storage_upload_rejected: the signed upload answered ${String(status)}. For 5xx or 429, repeat upload() with the same idempotencyKey and objectKey.`,
       });
-      expect(String(error)).not.toContain("provider detail");
+      expect(String(error)).not.toMatch(/provider detail|redirect\.example\.test/u);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const [gateway, signed] = fetch.mock.calls.map(([request]) => request);
+      expect(gateway?.redirect).toBe("manual");
+      expect(signed?.redirect).toBe("manual");
+      expect(signed?.headers.has("authorization")).toBe(false);
     }
   });
 

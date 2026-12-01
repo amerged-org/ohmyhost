@@ -7,7 +7,51 @@ import { observeDeliveredExperiment, createExperimentStore } from "../src/experi
 import { expect, it, vi } from "vitest";
 import { verifyOperatorAccess } from "../src/operator-auth.js";
 import { handleGrowthOperatorRequest } from "../src/operator-routes.js";
-it("denies tenant admins and renders honest cohort state", async () => {
+
+it("cools down per issuer after a key fetch, including failed refreshes", async () => {
+  const now = Date.now();
+  const time = vi.spyOn(Date, "now").mockReturnValue(now);
+  const fetchKeys = vi.fn(async () => Response.json({ keys: [] }));
+  vi.stubGlobal("fetch", fetchKeys);
+  const issuer = "https://rotating-team.cloudflareaccess.com";
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const verify = (kid: string, fetcher?: typeof fetch) =>
+    verifyOperatorAccess(
+      new Request("https://ops.example/growth", {
+        headers: {
+          "cf-access-jwt-assertion": `${part({ alg: "RS256", kid })}.${part({ iss: issuer, aud: "ops", sub: "operator", exp: Math.floor(now / 1000) + 240 })}.AA`,
+        },
+      }),
+      {
+        issuer,
+        audience: "ops",
+        environment: "development",
+        permissions: {},
+        ...(fetcher === undefined ? {} : { fetcher }),
+      },
+    );
+  try {
+    expect(await Promise.all([verify("key-a"), verify("key-b")])).toEqual([null, null]);
+    expect(fetchKeys).toHaveBeenCalledTimes(1);
+    time.mockReturnValue(now + 60_000);
+    fetchKeys.mockRejectedValueOnce(new Error("JWKS temporarily unavailable"));
+    expect(await verify("key-c")).toBeNull();
+    expect(await verify("key-d")).toBeNull();
+    expect(fetchKeys).toHaveBeenCalledTimes(2);
+    time.mockReturnValue(now + 120_000);
+    expect(await verify("key-e")).toBeNull();
+    expect(fetchKeys).toHaveBeenCalledTimes(3);
+    const otherFetcher = vi.fn(async () => Response.json({ keys: [] }));
+    expect(await verify("key-a", otherFetcher)).toBeNull();
+    expect(await verify("key-b", otherFetcher)).toBeNull();
+    expect(otherFetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    time.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("verifies concurrent operator requests with a single cold JWKS refresh", async () => {
   const pair = await crypto.subtle.generateKey(
     {
       name: "RSASSA-PKCS1-v1_5",
@@ -40,22 +84,37 @@ it("denies tenant admins and renders honest cohort state", async () => {
     .replace(/=/g, "")
     .replace(/\+/g, "-")
     .replace(/\//g, "_")}`;
+  const refresh = Promise.withResolvers<Response>();
+  const fetcher = vi.fn(() => refresh.promise);
   const config = {
     issuer: "https://team.cloudflareaccess.com",
     audience: "ops-dev",
     environment: "development" as const,
     permissions: { operator: ["growth.read_aggregate"] },
-    fetcher: async () => Response.json({ keys: [{ ...jwk, kid: "key", alg: "RS256" }] }),
+    fetcher,
   };
   const accessRequest = new Request("https://ops.example/growth", {
     headers: { "cf-access-jwt-assertion": token },
   });
-  expect((await verifyOperatorAccess(accessRequest, config))?.subject).toBe("operator");
+  const invalidSignature = Buffer.from(signature);
+  invalidSignature.writeUInt8(invalidSignature.readUInt8(0) ^ 1, 0);
+  const concurrent = [
+    verifyOperatorAccess(accessRequest, config),
+    verifyOperatorAccess(accessRequest, config),
+  ];
+  refresh.resolve(Response.json({ keys: [{ ...jwk, kid: "key", alg: "RS256" }] }));
+  expect.soft(await Promise.all(concurrent)).toEqual([
+    { subject: "operator", permissions: ["growth.read_aggregate"] },
+    { subject: "operator", permissions: ["growth.read_aggregate"] },
+  ]);
+  expect(fetcher).toHaveBeenCalledOnce();
   expect(await verifyOperatorAccess(accessRequest, { ...config, audience: "ops-prod" })).toBeNull();
   expect(
     await verifyOperatorAccess(
       new Request("https://ops.example/growth", {
-        headers: { "cf-access-jwt-assertion": `${token.slice(0, -2)}aa` },
+        headers: {
+          "cf-access-jwt-assertion": `${signed}.${invalidSignature.toString("base64url")}`,
+        },
       }),
       config,
     ),
@@ -121,6 +180,9 @@ it("denies tenant admins and renders honest cohort state", async () => {
   expect(
     await verifyOperatorAccess(emailRequest, { ...config, fetcher: async () => brokenKeys }),
   ).toBeNull();
+});
+
+it("denies tenant admins and renders honest cohort state", async () => {
   const deps = {
     environment: "development" as const,
     authorize: async () => null,

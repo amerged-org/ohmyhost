@@ -159,6 +159,15 @@ it("stores owner policy with revision fences, replay and pause revocation", asyn
     sender: false,
     origin: true,
     storage: false,
+    prerequisites: {
+      plan: "missing",
+      project_approval: "done",
+      sender_domain: "missing",
+      app_identity: "missing",
+    },
+  });
+  expect(await deniedStore.identity.readNativeAuthReadiness(scope)).toMatchObject({
+    prerequisites: { project_approval: "missing" },
   });
   await expect(
     store.identity.updateNativeAuthConfig({ ...first, appName: "Different" }),

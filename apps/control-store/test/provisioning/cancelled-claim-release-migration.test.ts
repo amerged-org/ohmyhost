@@ -287,6 +287,10 @@ const cleanupEvidence = (s: Push) =>
     s.c.candidateReceiptId,
   ).first();
 
+let open: Push;
+let closed: Push;
+let kept: Push[];
+let running: Push;
 beforeAll(async () => {
   miniflare = new Miniflare({
     modules: true,
@@ -296,16 +300,11 @@ beforeAll(async () => {
   db = (await miniflare.getD1Database("CONTROL_CORE")) as unknown as D1Database;
   await apply((name) => name < RELEASE);
   await activateTestCore(db);
-});
-afterAll(async () => miniflare.dispose());
 
-it("releases only the claims of superseded pushes whose run, deployment and provider outcome are closed, changes nothing twice, and guards the same", async () => {
-  const historicalColumns = await candidateColumns();
-  expect(historicalColumns).not.toContain("binding_set_digest");
   // (a) cancelled by the code before the release: the claim, the open run and the running deployment were left behind
-  const open = await stranded();
+  open = await stranded();
   // (a) the same push with its run and deployment already closed
-  const closed = await stranded(async (s) => {
+  closed = await stranded(async (s) => {
     await sql(
       "UPDATE product_workflow_runs SET state='completed',terminal_evidence='{\"errorCode\":\"OTHER\"}',completed_at=updated_at WHERE operation_id=?",
       operationOf(s),
@@ -379,8 +378,14 @@ it("releases only the claims of superseded pushes whose run, deployment and prov
     await sql("UPDATE deployments SET status='failed' WHERE operation_id=?", operationOf(s)).run();
   });
   // an operation that still runs
-  const running = await seedSupersededPush(control(), { claim: true });
-  const kept = [reconciling, unproven, reserved, unknown, placement, bucket, dispatched, pointed];
+  running = await seedSupersededPush(control(), { claim: true });
+  kept = [reconciling, unproven, reserved, unknown, placement, bucket, dispatched, pointed];
+}, 60_000);
+afterAll(async () => miniflare?.dispose(), 60_000);
+
+it("releases only the claims of superseded pushes whose run, deployment and provider outcome are closed, changes nothing twice, and guards the same", async () => {
+  const historicalColumns = await candidateColumns();
+  expect(historicalColumns).not.toContain("binding_set_digest");
   const keptBefore = await Promise.all(kept.map(facts));
   const initial = [open, closed, ...kept, running];
   const completeCleanup = { requests: 1, receipts: 1, expected: 2, settled: 2, cleanup_claims: 0 };

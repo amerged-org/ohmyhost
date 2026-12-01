@@ -63,6 +63,28 @@ it("reads only verified current identity metadata through the private binding an
     "/organizations/org_first",
   ]);
   calls.length = 0;
+  const verified = { ...current, workos_organization_ids: [], verified_email_only: true };
+  for (const [emailVerified, expectedEmail] of [
+    [false, null],
+    [undefined, null],
+    [true, "signed-in@example.test"],
+  ] as const) {
+    failure = () =>
+      Response.json({
+        id: "user_current",
+        email: "signed-in@example.test",
+        email_verified: emailVerified,
+      });
+    const result = await runtime.handler.fetch(request(verified));
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({
+      user_id: "user_current",
+      email: expectedEmail,
+      organizations: [],
+    });
+  }
+  failure = undefined;
+  calls.length = 0;
   const machine = await runtime.handler.fetch(
     request({ user_id: null, workos_organization_ids: ["org_machine"] }),
   );

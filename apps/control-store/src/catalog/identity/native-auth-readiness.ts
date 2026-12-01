@@ -14,6 +14,7 @@ import {
   resolveNativeAuthAuthority,
   resolveNativeAuthAdminAuthority,
 } from "./native-auth-authority.js";
+import { nativeAuthLaunchAllowed } from "./native-auth-launch-policy.js";
 import { readNativeAuthConfig } from "./native-auth-config.js";
 
 const scope = z.strictObject({ organizationId: ulid, projectId: ulid, environmentId: ulid });
@@ -103,9 +104,23 @@ export async function readNativeAuthReadiness(context: CatalogContext, raw: unkn
     if (!(error instanceof MailScopeError) && !(error instanceof MailReputationSuspended))
       throw error;
   }
+  const identity = await db
+    .prepare(
+      "SELECT 1 FROM project_application_domain_identities WHERE organization_id=?1 AND project_id=?2 AND state='verified' AND expires_at>?3",
+    )
+    .bind(i.organizationId, i.projectId, now)
+    .first();
   if (!(await authorizeNativeAuthOwner(context, i))) return null;
   return {
     paid: billing.paidAllowed && billing.allowed,
+    prerequisites: {
+      plan: billing.paidAllowed ? "done" : "missing",
+      project_approval: nativeAuthLaunchAllowed(context, i.organizationId, i.projectId)
+        ? "done"
+        : "missing",
+      sender_domain: sender ? "done" : "missing",
+      app_identity: identity === null ? "missing" : "done",
+    },
     sender,
     origin: config?.canonicalOrigin != null,
     storage,

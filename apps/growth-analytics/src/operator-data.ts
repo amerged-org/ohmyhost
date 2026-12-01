@@ -137,7 +137,7 @@ export function createOperatorData(db: GrowthD1, now: () => Date = () => new Dat
       const matches = (type: "account" | "organization", id: string | null) =>
         segment === "all" || (!!id && (tags.get(`${type}:${id}`) ?? "unknown") === segment);
       const allAccounts = await readAccountProjection(db, now());
-      const accounts = allAccounts.filter((a) => matches("account", a.account_id));
+      const accounts = allAccounts.slice(0, MAX).filter((a) => matches("account", a.account_id));
       const windows = [1, 7].map((days) => ({ days, ...accountWindow(accounts, now(), days) }));
       const membership = sources.find((s) => s.source === "memberships");
       const watermark = membership?.watermark ?? null;

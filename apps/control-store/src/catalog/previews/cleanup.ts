@@ -10,6 +10,7 @@ const CANDIDATES = `SELECT v.preview_id,v.row_version,v.runtime_generation,v.tok
  v.backup_handle IS NOT NULL has_backup,v.backup_handle,v.backup_expires_at,v.retirement_request_id,p.region,
  CASE WHEN v.retirement='destroying' AND v.retirement_request_id LIKE 'system:%' THEN substr(v.retirement_request_id,8)
  WHEN p.project_id IS NULL OR p.owner_state<>'active' OR p.lifecycle_state<>'active' OR p.active_billing_epoch_id<>v.billing_epoch_id OR p.ownership_version<>v.ownership_version OR p.lifecycle_version<>v.lifecycle_version OR e.environment_id IS NULL OR o.state<>'active' OR epoch.billing_epoch_id IS NULL THEN 'scope'
+ WHEN v.retirement='suspended' AND v.expires_at<=?1 THEN 'lifetime'
  WHEN v.retirement='suspended' AND v.environment_name='dev' AND c.paid_until>?1 THEN CASE WHEN a.assignment_version IS NULL OR a.assignment_version<>v.assignment_version OR a.data_environment_id<>v.data_environment_id THEN 'assignment' ELSE 'resume' END
  WHEN v.retirement='suspended' THEN NULL
  WHEN v.environment_name='dev' AND (c.paid_until IS NULL OR c.paid_until<=?1) THEN 'entitlement'
@@ -18,6 +19,7 @@ const CANDIDATES = `SELECT v.preview_id,v.row_version,v.runtime_generation,v.tok
  WHEN v.retirement='destroying' THEN 'destroy'
  WHEN v.retirement<>'none' THEN NULL
  WHEN EXISTS(SELECT 1 FROM project_preview_backup_cleanup pending WHERE pending.preview_id=v.preview_id) THEN 'backup_cleanup'
+ WHEN v.expires_at<=?1 THEN 'lifetime'
  WHEN v.state IN ('starting','ready') AND v.target_connection_id IS NOT NULL AND NOT ${LIVE_SOURCE} THEN 'source'
  WHEN v.backup_handle IS NOT NULL AND v.backup_expires_at<=?1 THEN 'expired'
  ELSE NULL END reason
@@ -50,6 +52,7 @@ function view(row: PreviewRow) {
       | "backup_cleanup"
       | "rotation"
       | "destroy"
+      | "lifetime"
       | "resume",
   };
 }
@@ -86,7 +89,8 @@ export async function claimPreviewScopeCleanup(context: CatalogContext, raw: unk
     row = await one(context, i.previewId, now);
   if (!row) fail("cleanup_not_due");
   const reason = String(row["reason"]);
-  if (!["scope", "entitlement", "assignment", "source"].includes(reason)) fail("cleanup_not_due");
+  if (!["scope", "entitlement", "assignment", "source", "lifetime"].includes(reason))
+    fail("cleanup_not_due");
   if (
     row["retirement"] === "destroying" &&
     String(row["retirement_request_id"]).startsWith("system:")
@@ -157,7 +161,7 @@ export async function finishPreviewScopeCleanup(context: CatalogContext, raw: un
   const reason = String(row["retirement_request_id"] ?? "").replace(/^system:/u, "");
   if (
     row["retirement"] !== "destroying" ||
-    !["scope", "entitlement", "assignment", "source"].includes(reason) ||
+    !["scope", "entitlement", "assignment", "source", "lifetime"].includes(reason) ||
     Number(row["runtime_generation"]) !== i.runtimeGeneration ||
     Number(row["token_generation"]) !== i.tokenGeneration ||
     row["backup_handle"] !== i.deletedBackupHandle
@@ -174,6 +178,7 @@ export async function finishPreviewScopeCleanup(context: CatalogContext, raw: un
     .first<PreviewRow>();
   const terminal =
     reason === "scope" ||
+    reason === "lifetime" ||
     !current ||
     current["owner_state"] !== "active" ||
     current["lifecycle_state"] !== "active" ||
@@ -191,7 +196,7 @@ export async function finishPreviewScopeCleanup(context: CatalogContext, raw: un
       ? `retirement='suspended',retirement_request_id='system:entitlement'`
       : `retirement='none',retirement_request_id=NULL,data_environment_id=?5,assignment_version=?6`;
   const statement = db.prepare(
-    `UPDATE project_previews SET ${update},state='cold',auth_generation=auth_generation+1,row_version=row_version+1,applied_connection_id=NULL,applied_generation=NULL,applied_sequence=NULL,applied_commit=NULL,backup_handle=NULL,backup_expires_at=NULL,backup_connection_id=NULL,backup_generation=NULL,backup_sequence=NULL,backup_commit=NULL,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3`,
+    `UPDATE project_previews SET ${update},state='cold',auth_generation=auth_generation+1,row_version=row_version+1,applied_connection_id=NULL,applied_generation=NULL,applied_sequence=NULL,applied_commit=NULL,applied_database=NULL,backup_handle=NULL,backup_expires_at=NULL,backup_connection_id=NULL,backup_generation=NULL,backup_sequence=NULL,backup_commit=NULL,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3`,
   );
   const updateValues =
     terminal || suspended
@@ -253,7 +258,8 @@ export async function finishPreviewScopeCleanup(context: CatalogContext, raw: un
       .prepare(
         "INSERT INTO project_preview_cleanup_receipts(preview_id,runtime_generation,kind,completed_at) VALUES(?1,?2,?3,?4)",
       )
-      .bind(i.previewId, i.runtimeGeneration, reason, now),
+      // The receipt's closed kind has no lifetime; a lapsed preview ends exactly like a lost scope.
+      .bind(i.previewId, i.runtimeGeneration, reason === "lifetime" ? "scope" : reason, now),
   ]);
 }
 /** After Paid returns, reactivate only the same untouched identity and exact current assignment. */

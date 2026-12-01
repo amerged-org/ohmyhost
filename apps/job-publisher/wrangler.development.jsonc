@@ -1,0 +1,146 @@
+{
+  "name": "ohmyho-job-publisher-poc-private-fullstack",
+  "main": "src/worker-main.ts",
+  "compatibility_date": "2026-11-24",
+  "compatibility_flags": ["nodejs_compat", "enable_ctx_exports"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+  },
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["@ohmyhost/job-executor/worker.jobtemplate", "*-worker.jobtemplate"],
+      "fallthrough": true,
+    },
+  ],
+  "vars": {
+    "CLOUDFLARE_ACCOUNT_ID": "00000000000000000000000000000001",
+    "JOB_STAGE": "development",
+    "JOB_GATEWAY_ORIGIN": "https://jobs.dev.ohmyho.st",
+    "JOB_TRANSFER_ORIGIN": "https://job-files.dev.ohmyho.st",
+  },
+  "ratelimits": [
+    {
+      "name": "JOB_AUTH_LIMITER",
+      "namespace_id": "2224",
+      "simple": { "limit": 3000, "period": 60 },
+    },
+    {
+      "name": "JOB_PROJECT_LIMITER",
+      "namespace_id": "2222",
+      "simple": { "limit": 600, "period": 60 },
+    },
+  ],
+  "services": [
+    {
+      "binding": "JOB_APP_RUNTIME",
+      "service": "ohmyho-control-store-poc-private-fullstack",
+      "entrypoint": "JobAppRuntime",
+    },
+    {
+      "binding": "JOB_AUTHORITY",
+      "service": "ohmyho-control-store-poc-private-fullstack",
+      "entrypoint": "ContainerJobsExecutorRuntime",
+    },
+    {
+      "binding": "FILE_CORE",
+      "service": "ohmyho-control-store-poc-private-fullstack",
+      "entrypoint": "JobFileStoreRuntime",
+    },
+    {
+      "binding": "JOB_PROJECT_STORAGE",
+      "service": "ohmyho-storage-gateway-poc-private-fullstack",
+      "entrypoint": "JobProjectFileReader",
+    },
+    {
+      "binding": "JOB_SOURCE",
+      "service": "ohmyho-source-fetcher-poc-private-fullstack",
+      "entrypoint": "JobSourceArchiveRuntime",
+    },
+    {
+      "binding": "JOB_RETIREMENT",
+      "service": "ohmyho-control-store-poc-private-fullstack",
+      "entrypoint": "ContainerJobRetirementRuntime",
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "JOB_FILES_EU",
+      "bucket_name": "ohmyho-job-files-development-eu",
+      "jurisdiction": "eu",
+    },
+    {
+      "binding": "JOB_FILES_US",
+      "bucket_name": "ohmyho-job-files-development-us",
+      "jurisdiction": "us",
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "JOB_BUILDS",
+        "class_name": "JobBuild",
+      },
+      {
+        "name": "JOB_IMAGE_PUBLISHERS",
+        "class_name": "JobImagePublisher",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["JobBuild", "JobImagePublisher"],
+    },
+  ],
+  "workflows": [
+    {
+      "binding": "JOB_PUBLICATIONS",
+      "name": "omh-job-versions-development",
+      "class_name": "JobPublication",
+    },
+  ],
+  "account_id": "00000000000000000000000000000001",
+  "routes": [
+    {
+      "pattern": "job-files.dev.ohmyho.st",
+      "custom_domain": true,
+    },
+    {
+      "pattern": "jobs.dev.ohmyho.st",
+      "custom_domain": true,
+    },
+  ],
+  "triggers": {
+    "crons": ["* * * * *"],
+  },
+  "containers": [
+    {
+      "name": "ohmyho-job-publisher-poc-private-fullstack-builder",
+      "class_name": "JobBuild",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "builder": {
+          "dockerfile": "./container/Dockerfile",
+          "build_context": "../..",
+        },
+      },
+    },
+    {
+      "name": "ohmyho-job-publisher-poc-private-fullstack-publisher",
+      "class_name": "JobImagePublisher",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "publisher": {
+          "dockerfile": "./publisher/Dockerfile",
+          "build_context": "../..",
+        },
+      },
+    },
+  ],
+  "secrets": {
+    "required": ["CLOUDFLARE_JOB_PUBLISH_TOKEN", "JOB_APP_TOKEN_SECRET"],
+  },
+}

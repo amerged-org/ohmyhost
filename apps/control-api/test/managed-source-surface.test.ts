@@ -262,11 +262,13 @@ function fixture(
       objects.set(key, request.bytes);
       return { bucket: "ohmyho-builds-development", key, versionId: "1".repeat(32), eTag: "etag" };
     },
-    async get(blob: ManagedSourceBlob) {
-      const value = objects.get(blob.key);
-      if (!value) throw new Error("Missing source object");
-      return value;
-    },
+    getMany: vi.fn(async (request: { readonly blobs: readonly ManagedSourceBlob[] }) =>
+      request.blobs.map((blob) => {
+        const value = objects.get(blob.key);
+        if (!value) throw new Error("Missing source object");
+        return value;
+      }),
+    ),
   };
   const git: ManagedSourceGitPort = {
     ensureRepository: vi.fn(async () => {}),
@@ -342,7 +344,6 @@ function fixture(
       }
     }),
   };
-  const wake = vi.fn(async () => {});
   const port = createManagedSourceSurface({
     store,
     blobs,
@@ -350,7 +351,6 @@ function fixture(
     clock: { now: () => time },
     ids: { next: () => parseUlid(String(nextId++).padStart(26, "0")) },
     namespaces: { us: "managed-us", eu: "managed-eu" },
-    wake,
   });
   const mutation = (key: string) => ({
     ...context,
@@ -361,7 +361,7 @@ function fixture(
     port,
     store,
     git,
-    wake,
+    blobs,
     objects,
     journals,
     mutation,
@@ -467,6 +467,10 @@ describe("managed source application surface", () => {
     const operationId = String(initialized.body["id"]);
     expect(f.git.ensureRepository).not.toHaveBeenCalled();
     expect(await f.port.execute(context, operationId)).toBe("committed");
+    const allFiles = await f.port.readAllFiles(context);
+    expect(
+      allFiles.some((file) => file.path === "package.json" && file.content_base64.length > 0),
+    ).toBe(true);
     expect(await f.port.execute(context, operationId)).toBe("committed");
     const first = required(f.head());
     const source = await f.port.getSource(context);
@@ -540,6 +544,8 @@ describe("managed source application surface", () => {
     const changed = required(f.head());
     expect(f.journals.get(changedId)?.state).toBe("sealed");
     f.objects.clear();
+    expect((await f.port.changes(f.mutation("changes"), change)).body["id"]).toBe(changedId);
+    expect(f.journals.get(changedId)?.state).toBe("sealed");
     expect(await f.port.execute(context, changedId)).toBe("committed");
     expect(f.git.push).toHaveBeenCalledTimes(2);
     expect((await f.port.changes(f.mutation("changes"), change)).body["id"]).toBe(changedId);
@@ -574,8 +580,16 @@ describe("managed source application surface", () => {
     await expect(
       f.port.files({ ...context, organizationId: parseUlid("00000000000000000000000009") }, {}),
     ).rejects.toMatchObject({ status: 404 });
-    expect(f.wake).toHaveBeenCalledTimes(3);
     expect(VITE_REACT_DEPENDENCY_FILES["pnpm-lock.yaml"]).toContain("lockfileVersion: '9.0'");
+    // The starter carries the customer runtime under its import name, in the manifest and in the frozen lockfile,
+    // so an app can import the database, mail and storage clients without changing its dependencies.
+    const alias = "npm:@amerged/ohmyhost-runtime@0.1.82";
+    expect(JSON.parse(VITE_REACT_DEPENDENCY_FILES["package.json"]).dependencies).toMatchObject({
+      "@ohmyhost/customer-runtime": alias,
+    });
+    expect(VITE_REACT_DEPENDENCY_FILES["pnpm-lock.yaml"]).toContain(
+      `specifier: ${alias}\n        version: '@amerged/ohmyhost-runtime@0.1.82(`,
+    );
     const ancestor = fixture();
     const ancestorOp = await ancestor.port.initialize(ancestor.mutation("ancestor-init"), {
       template: "empty",
@@ -617,6 +631,19 @@ describe("managed source application surface", () => {
     expect(await orphan.port.execute(context, String(orphanOp.body["id"]))).toBe("failed");
     expect(orphan.getBinding()).toBeNull();
     expect(orphan.git.push).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers a save with its queued operation without waiting for the publisher, and reads the sealed snapshot in one batch", async () => {
+    // Production: the save ran the publisher inside the request, the publisher ran out of time, and the save answered 503.
+    const f = fixture();
+    const accepted = await f.port.initialize(f.mutation("wake-fails"), {
+      template: "vite-react",
+      expected_source_generation: 0,
+    });
+    expect(accepted.status).toBe(202);
+    expect(accepted.body["state"]).toBe("queued");
+    expect(await f.port.execute(context, String(accepted.body["id"]))).toBe("committed");
+    expect(f.blobs.getMany).toHaveBeenCalledTimes(1);
   });
 
   it("reads the commit a restore or change starts from before it opens a publication", async () => {
@@ -953,6 +980,58 @@ describe("managed source application surface", () => {
     conflict.setHead("f".repeat(40));
     expect(await conflict.port.execute(context, String(conflictOp.body["id"]))).toBe("failed");
     expect(conflict.git.push).not.toHaveBeenCalled();
+  });
+
+  it("handles concurrent executors without falsely failing a committed or prepared publication", async () => {
+    // 1. Executor B starts while commitSha is null; before B checks git.head, Executor A prepares and pushes.
+    const f = fixture();
+    const op = await f.port.initialize(f.mutation("race-init"), {
+      template: "empty",
+      expected_source_generation: 0,
+    });
+    const opId = String(op.body["id"]);
+    const candidateSha = "a".repeat(40);
+    const candidateTree = "b".repeat(40);
+    vi.mocked(f.git.ensureRepository).mockImplementationOnce(async () => {
+      const current = required(f.journals.get(opId));
+      f.journals.set(opId, { ...current, commitSha: candidateSha, treeSha: candidateTree });
+      f.setHead(candidateSha);
+    });
+    expect(await f.port.execute(context, opId)).toBe("committed");
+    expect(f.journals.get(opId)).toMatchObject({ state: "committed", errorCode: null });
+
+    // 2. Concurrent git.push conflict after the peer already pushed the same commit completes cleanly.
+    const f2 = fixture();
+    const op2 = await f2.port.initialize(f2.mutation("race-push"), {
+      template: "empty",
+      expected_source_generation: 0,
+    });
+    const op2Id = String(op2.body["id"]);
+    vi.mocked(f2.git.push).mockImplementationOnce(async (_repo, prepared) => {
+      f2.setHead(prepared.commitSha);
+      throw new Error("managed_source_conflict");
+    });
+    expect(await f2.port.execute(context, op2Id)).toBe("committed");
+    expect(f2.journals.get(op2Id)).toMatchObject({ state: "committed", errorCode: null });
+
+    // 3. Concurrent store.prepared state conflict after peer already committed returns committed.
+    const f3 = fixture();
+    const op3 = await f3.port.initialize(f3.mutation("race-state"), {
+      template: "empty",
+      expected_source_generation: 0,
+    });
+    const op3Id = String(op3.body["id"]);
+    vi.mocked(f3.git.prepare).mockImplementationOnce(async () => {
+      const current = required(f3.journals.get(op3Id));
+      f3.journals.set(op3Id, {
+        ...current,
+        state: "committed",
+        commitSha: candidateSha,
+        treeSha: candidateTree,
+      });
+      throw new database.ManagedSourceConflictError("state");
+    });
+    expect(await f3.port.execute(context, op3Id)).toBe("committed");
   });
 
   it("registers strict REST inputs behind the existing scoped authorization handler", async () => {

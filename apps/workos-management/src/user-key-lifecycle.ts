@@ -1,6 +1,7 @@
 import { parseUlid } from "@ohmyhost/platform";
 import { parseWorkosSessionStatusRequest } from "@ohmyhost/workos-auth-contracts";
 import {
+  normalizeRequestedUserApiKeyPermissions,
   parseUserApiKey,
   parseUserApiKeyCreation,
   parseUserApiKeyPage,
@@ -46,7 +47,7 @@ export function createWorkosUserKeyLifecycle(input: {
   ids: { next(): string };
 }) {
   const provider = createWorkosUserApiKeyManagement(input);
-  const scope = (raw: unknown, fields: readonly string[]) => {
+  const scope = (raw: unknown, fields: readonly string[], optional: readonly string[] = []) => {
     try {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid");
       const value = raw as Record<string, unknown>;
@@ -58,7 +59,13 @@ export function createWorkosUserKeyLifecycle(input: {
         "tokenExpiresAt",
         ...fields,
       ];
-      if (Object.keys(value).sort().join() !== required.sort().join()) throw new Error("invalid");
+      const allowed = new Set([...required, ...optional]);
+      const keys = Object.keys(value);
+      if (
+        !required.every((key) => Object.hasOwn(value, key)) ||
+        keys.some((key) => !allowed.has(key))
+      )
+        throw new Error("invalid");
       if (typeof value["organizationId"] !== "string") throw new Error("invalid");
       parseUlid(value["organizationId"]);
       parseWorkosSessionStatusRequest({
@@ -113,13 +120,20 @@ export function createWorkosUserKeyLifecycle(input: {
     });
   return {
     async create(raw: unknown): Promise<UserApiKeyCreation> {
-      const parsed = scope(raw, ["name", "idempotencyKey"]),
+      const parsed = scope(raw, ["name", "idempotencyKey"], ["permissions"]),
         current = parsed.scope;
+      let permissions: readonly string[] | undefined;
+      try {
+        permissions = normalizeRequestedUserApiKeyPermissions(parsed.value["permissions"]);
+      } catch {
+        throw new UserKeyLifecycleError("invalid_request");
+      }
       await authorize(current);
       const claim = await input.identity.claimUserApiKeyCreation({
         ...identityScope(current),
         name: parsed.value["name"] as string,
         idempotencyKey: parsed.value["idempotencyKey"] as string,
+        ...(permissions === undefined ? {} : { permissions }),
         requestId: input.ids.next(),
         auditEventId: input.ids.next(),
         now: input.clock.now().toISOString(),

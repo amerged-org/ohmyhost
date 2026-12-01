@@ -21,6 +21,10 @@ export interface ValidatedGatewayConnection {
   readonly timeoutMilliseconds: number;
 }
 
+const BRIDGE_GATEWAY_PATH =
+  /^\/v1\/projects\/[0-7][0-9A-HJKMNP-TV-Z]{25}\/environments\/(?:default|dev|prod)\/runtime\/(?:storage|mail)\/?$/u;
+const CAPABILITY_OR_API_TOKEN = /^[A-Za-z0-9._-]{16,256}$/u;
+
 export function validateGatewayConnection(value: GatewayConnection): ValidatedGatewayConnection {
   assertServerRuntime();
   let endpoint: URL | null = null;
@@ -29,12 +33,14 @@ export function validateGatewayConnection(value: GatewayConnection): ValidatedGa
   } catch {
     // Reported below with the option that failed.
   }
+  const validPath =
+    endpoint !== null && (endpoint.pathname === "/" || BRIDGE_GATEWAY_PATH.test(endpoint.pathname));
   if (
     endpoint === null ||
     endpoint.protocol !== "https:" ||
     endpoint.username !== "" ||
     endpoint.password !== "" ||
-    endpoint.pathname !== "/" ||
+    !validPath ||
     endpoint.search !== "" ||
     endpoint.hash !== ""
   ) {
@@ -42,7 +48,11 @@ export function validateGatewayConnection(value: GatewayConnection): ValidatedGa
       "endpoint is missing or not an https origin; OHMYHOST_MAIL_GATEWAY_URL and OHMYHOST_STORAGE_GATEWAY_URL exist only when ohmyhost.yaml enables that capability",
     );
   }
-  if (typeof value.key !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(value.key)) {
+  const isBridge = endpoint.pathname !== "/";
+  const validKey =
+    typeof value.key === "string" &&
+    (isBridge ? CAPABILITY_OR_API_TOKEN.test(value.key) : /^[A-Za-z0-9_-]{43}$/u.test(value.key));
+  if (!validKey) {
     configurationInvalid(
       "key is missing or not a runtime capability key; pass OHMYHOST_MAIL_KEY or OHMYHOST_STORAGE_KEY from the Worker env",
     );
@@ -60,12 +70,21 @@ export function validateGatewayConnection(value: GatewayConnection): ValidatedGa
   ) {
     configurationInvalid("timeoutMilliseconds must be an integer from 100 to 30000");
   }
+  const normalizedEndpoint = isBridge
+    ? `${endpoint.origin}${endpoint.pathname.replace(/\/+$/u, "")}`
+    : endpoint.href;
   return Object.freeze({
-    endpoint: endpoint.href,
+    endpoint: normalizedEndpoint,
     key: value.key,
     fetch: value.fetch,
     timeoutMilliseconds,
   });
+}
+
+export function resolveGatewayUrl(endpoint: string, path: string): URL {
+  const normalizedBase = endpoint.endsWith("/") ? endpoint.slice(0, -1) : endpoint;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return new URL(`${normalizedBase}${normalizedPath}`);
 }
 
 export async function postGatewayJson(
@@ -81,7 +100,7 @@ export async function postGatewayJson(
   }
   const response = await fetchWithTimeout(
     connection.fetch,
-    new Request(new URL(path, connection.endpoint), {
+    new Request(resolveGatewayUrl(connection.endpoint, path), {
       method: "POST",
       headers: {
         authorization: `Bearer ${connection.key}`,
@@ -104,7 +123,7 @@ export async function fetchWithTimeout(
   const signal = AbortSignal.any([request.signal, controller.signal]);
   const timeout = setTimeout(() => controller.abort(), timeoutMilliseconds);
   try {
-    return await fetch(new Request(request, { signal }));
+    return await fetch(new Request(request, { signal, redirect: "manual" }));
   } catch (error) {
     if (error instanceof CustomerRuntimeGatewayError) throw error;
     if (signal.aborted) {
@@ -196,7 +215,7 @@ export function throwGatewayRelayError(status: number, body: unknown): void {
         code,
         status,
         false,
-        "enable the required mail or storage capability in ohmyhost.yaml and redeploy",
+        "enable the required mail or storage capability in ohmyhost.yaml and deploy (or redeploy) this environment",
       );
     }
     if (code === "gateway_route_denied") {

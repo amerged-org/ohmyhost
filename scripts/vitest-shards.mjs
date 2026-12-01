@@ -271,10 +271,22 @@ export function assertGlobalCoverage(summary) {
   return functions;
 }
 
-// Only the inventory stage collects without executing, so only it may import test
-// modules in parallel; run and merge keep one worker for the measured serial gates.
-export function workerLimit(stage, available = availableParallelism()) {
-  return stage === "inventory" ? Math.max(1, Math.min(4, available)) : 1;
+// Inventory only collects without executing, so it uses higher parallelism on multi-core runners.
+// Execution defaults to one worker per shard (safe on 2-vCPU GitHub-hosted runners) and allows
+// explicit multi-worker concurrency via OHMYHO_CI_VITEST_WORKERS on high-core self-hosted runners.
+export function workerLimit(stage, available = availableParallelism(), env = process.env) {
+  if (stage === "inventory") {
+    const cap = available >= 8 ? 12 : 4;
+    return Math.max(1, Math.min(cap, available));
+  }
+  if (stage === "run" && env !== null && typeof env === "object") {
+    const requested = env.OHMYHO_CI_VITEST_WORKERS;
+    if (requested !== undefined && requested !== "") {
+      assert(/^[1-9]\d*$/u.test(requested), "Invalid OHMYHO_CI_VITEST_WORKERS");
+      return Math.max(1, Math.min(Number(requested), available));
+    }
+  }
+  return 1;
 }
 
 async function createContext(root, output, stage, config = path.join(root, "vitest.config.mts")) {

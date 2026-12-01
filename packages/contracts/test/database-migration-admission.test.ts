@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   DatabaseMigrationAdmissionError,
   admitExpandOnlyMigrations,
+  describeMigrationReplacements,
+  isMigrationReplacementNote,
   parseDatabaseMigrationStatements,
 } from "../src/database-migration-admission.js";
+import { readMigrationCreations } from "../src/database-migration-replacements.js";
 
 const encoder = new TextEncoder();
 
@@ -59,6 +62,48 @@ CREATE INDEX product_name_trgm ON public.products USING gin (name extensions.gin
     }
   });
 
+  it("reads creation evidence from applied files and describes a recreated trigger and the plan notes", () => {
+    expect(
+      readMigrationCreations(`
+        create function Touch(IN id integer, OUT done boolean, label varchar(20), amount numeric(10,2), tag public.items.tag%TYPE) returns void language sql as $$ select 1 $$;
+        create function private.other(a text) returns void language sql as $$ select 1 $$;
+        create function other.skipped(a text) returns void language sql as $$ select 1 $$;
+        create function public.broken returns void;
+        CREATE TRIGGER Audit_T BEFORE INSERT ON public.items FOR EACH ROW EXECUTE FUNCTION public.touch();
+        create trigger skipped before insert on other.items for each row execute function public.touch();
+        create trigger noon;
+      `),
+    ).toEqual([
+      {
+        kind: "function",
+        schema: "public",
+        name: "touch",
+        args: ["integer", "varchar", "numeric", { table: "public.items", column: "tag" }],
+      },
+      { kind: "function", schema: "private", name: "other", args: ["text"] },
+      { kind: "trigger", schema: "public", table: "items", name: "audit_t" },
+    ]);
+    expect(readMigrationCreations("select 'unterminated")).toEqual([]);
+    expect(
+      describeMigrationReplacements([
+        migration(
+          "20261124090000_recreate.sql",
+          "DROP TRIGGER IF EXISTS t ON public.items;\nCREATE TRIGGER t BEFORE INSERT ON public.items FOR EACH ROW EXECUTE FUNCTION public.f();",
+        ),
+      ]),
+    ).toEqual([
+      "Migration candidate replaces trigger t on public.items (must be created by an earlier migration).",
+    ]);
+    expect(
+      [
+        "Migration candidate replaces function x",
+        "Migration file a.sql is refused by current admission (destructive).",
+        "Review the saved migration files for any further replacement targets.",
+        "Some other risk",
+      ].map(isMigrationReplacementNote),
+    ).toEqual([true, true, true, false]);
+  });
+
   it("admits native application policies and preserves SQL and exact policy targets", () => {
     const statements = [
       `/* outer /* nested ; */ comment */ create policy "own; rows" on public."Account" as permissive for select to public using (owner_id = ohmyhost.user_id() and (ohmyhost.claims()->>'role') = 'member; -- literal');`,
@@ -78,6 +123,21 @@ CREATE INDEX product_name_trgm ON public.products USING gin (name extensions.gin
     const parsed = parseDatabaseMigrationStatements(sql);
 
     expect(parsed.map((statement) => statement.sql)).toEqual(statements);
+    const replaces = migration(
+      "20261008090001_replacements.sql",
+      `
+      -- Follow-up to the old auth.uid() implementation
+      CREATE OR REPLACE FUNCTION public.first(value integer) RETURNS integer LANGUAGE sql AS $$ SELECT value $$;
+      CREATE OR REPLACE FUNCTION public.first(value text) RETURNS text LANGUAGE sql AS $$ SELECT value $$;
+    `,
+    );
+    const refused = migration("20261008090002_refused.sql", "DELETE FROM public.accounts;");
+    expect(describeMigrationReplacements([replaces, refused])).toEqual([
+      "Migration candidate replaces function public.first(value integer) (must be created by an earlier migration).",
+      "Migration candidate replaces function public.first(value text) (must be created by an earlier migration).",
+      "Migration file 20261008090002_refused.sql is refused by current admission (destructive): statement 'DELETE' is not admitted; migrations are expand-only DDL without data writes or manual transactions.",
+    ]);
+
     expect(parsed.map((statement) => statement.rlsTarget)).toEqual([
       { schema: "public", table: "Account", policy: "own; rows", action: "create" },
       { schema: "private", table: "accounts", policy: "insert_own", action: "create" },

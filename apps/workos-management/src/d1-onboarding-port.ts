@@ -14,19 +14,30 @@ interface PreparedWire {
     readonly request_digest: string;
     readonly name: string;
     readonly signup_source: string;
+    readonly organization_attempted: boolean;
+    readonly membership_attempted: boolean;
     readonly workos_organization_id: string | null;
     readonly organization_id: string | null;
   };
 }
+interface OnboardingClaim {
+  readonly requestId: string;
+  readonly userId: string;
+  readonly alreadyAttempted?: true;
+}
 interface OnboardingBinding {
+  isPendingWorkosOnboardingMembership(input: {
+    userId: string;
+    workosOrganizationId: string;
+  }): Promise<boolean>;
   prepareWorkosOnboarding(input: OnboardingPrepareInput): Promise<PreparedWire>;
-  claimWorkosOnboardingOrganization(input: { requestId: string; userId: string }): Promise<boolean>;
+  claimWorkosOnboardingOrganization(input: OnboardingClaim): Promise<boolean>;
   recordWorkosOnboardingOrganization(input: {
     requestId: string;
     userId: string;
     workosOrganizationId: string;
   }): Promise<void>;
-  claimWorkosOnboardingMembership(input: { requestId: string; userId: string }): Promise<boolean>;
+  claimWorkosOnboardingMembership(input: OnboardingClaim): Promise<boolean>;
   completeWorkosOnboarding(input: OnboardingCompleteInput): Promise<{ id: string; name: string }>;
 }
 const CODES = [
@@ -53,6 +64,8 @@ export function createD1OnboardingPersistence(runtime: unknown): OrganizationOnb
     }
   };
   return {
+    isPendingMembership: (userId, workosOrganizationId) =>
+      call(() => binding.isPendingWorkosOnboardingMembership({ userId, workosOrganizationId })),
     isSessionEligible: (input) => identity.isSessionEligible(input),
     prepare: (input) =>
       call(async () => {
@@ -64,14 +77,26 @@ export function createD1OnboardingPersistence(runtime: unknown): OrganizationOnb
           row: { ...prepared.row, request_sha256: Buffer.from(prepared.row.request_digest, "hex") },
         };
       }),
-    claimOrganization: (requestId, userId) =>
-      call(() => binding.claimWorkosOnboardingOrganization({ requestId, userId })),
+    claimOrganization: (requestId, userId, alreadyAttempted) =>
+      call(() =>
+        binding.claimWorkosOnboardingOrganization({
+          requestId,
+          userId,
+          ...(alreadyAttempted ? { alreadyAttempted: true } : {}),
+        }),
+      ),
     recordOrganization: (requestId, userId, workosOrganizationId) =>
       call(() =>
         binding.recordWorkosOnboardingOrganization({ requestId, userId, workosOrganizationId }),
       ),
-    claimMembership: (requestId, userId) =>
-      call(() => binding.claimWorkosOnboardingMembership({ requestId, userId })),
+    claimMembership: (requestId, userId, alreadyAttempted) =>
+      call(() =>
+        binding.claimWorkosOnboardingMembership({
+          requestId,
+          userId,
+          ...(alreadyAttempted ? { alreadyAttempted: true } : {}),
+        }),
+      ),
     complete: (input) => call(() => binding.completeWorkosOnboarding(input)),
   };
 }

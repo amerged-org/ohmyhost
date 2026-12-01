@@ -22,6 +22,12 @@ const finish = z.strictObject({
     .nullable(),
 });
 
+const inboxScope =
+  "provider='stripe' AND json_extract(payload,'$.accountId')=?1 AND json_extract(payload,'$.mode')=?2";
+const interruptedClaim = (at: string) => `state='processing' AND lease_expires_at<=${at}`;
+const attemptBackoff = (at: string) =>
+  `strftime('%Y-%m-%dT%H:%M:%S',substr(${at},1,19),'+'||MIN(60,1<<MIN(6,attempt_count-1))||' minutes')||substr(${at},20)`;
+
 /** Original GLOBAL Stripe claim. A routing organization is neither required nor payer authorization. */
 export async function claimStripeInboxEvent(
   context: CatalogContext,
@@ -29,14 +35,24 @@ export async function claimStripeInboxEvent(
 ): Promise<{ inbox_event_id: string; payload: unknown } | null> {
   const input = claim.parse(raw);
   await context.router.assertLayout();
+  // Allow other events to run while a claim that lost its worker waits to retry.
+  await context.directory
+    .prepare(
+      `UPDATE webhook_inbox SET state='retry_wait',
+        available_at=${attemptBackoff("?3")},last_error_code='STRIPE_PROCESSING_INTERRUPTED',
+        claim_id=NULL,claimed_at=NULL,lease_expires_at=NULL
+      WHERE ${inboxScope} AND ${interruptedClaim("?3")} AND attempt_count<max_attempts`,
+    )
+    .bind(input.accountId, input.mode, input.now)
+    .run();
   // One delivery only: an ambiguous result is NOT turned into a cached claim success or blindly retried.
   const row = await context.directory
     .prepare(
       `WITH candidate AS (
-    SELECT inbox_event_id FROM webhook_inbox WHERE provider='stripe' AND json_extract(payload,'$.accountId')=?1 AND json_extract(payload,'$.mode')=?2
+    SELECT inbox_event_id FROM webhook_inbox WHERE ${inboxScope}
     AND acknowledged_at IS NULL AND (attempt_count<max_attempts OR state='reconciliation_required') AND available_at<=?4
     AND julianday(?4)-julianday(received_at)<30
-    AND(state IN('pending','retry_wait','reconciliation_required') OR(state='processing' AND lease_expires_at<=?4))
+    AND state IN('pending','retry_wait','reconciliation_required')
     ORDER BY available_at,received_at,inbox_event_id LIMIT 1)
     UPDATE webhook_inbox SET state='processing',claim_id=?3,claimed_at=?4,
       lease_expires_at=strftime('%Y-%m-%dT%H:%M:%S',substr(?4,1,19),'+2 minutes')||substr(?4,20),
@@ -84,7 +100,7 @@ export async function finishStripeInboxEvent(
     acknowledged_at=CASE WHEN ?4 IS NULL THEN ?3 ELSE NULL END,
     available_at=CASE WHEN ${OUTAGE}
       THEN strftime('%Y-%m-%dT%H:%M:%S',substr(?3,1,19),'+'||MIN(60,1<<MIN(6,MAX(0,CAST((julianday(?3)-julianday(received_at))*1440 AS INTEGER))/10))||' minutes')||substr(?3,20)
-      ELSE strftime('%Y-%m-%dT%H:%M:%S',substr(?3,1,19),'+'||MIN(60,1<<MIN(6,attempt_count-1))||' minutes')||substr(?3,20) END,
+      ELSE ${attemptBackoff("?3")} END,
     last_error_code=?4,claim_id=NULL,claimed_at=NULL,lease_expires_at=NULL
     WHERE provider='stripe' AND inbox_event_id=?1 AND claim_id=?2 AND state='processing' AND lease_expires_at>?3
     RETURNING state,park_count`,
@@ -106,9 +122,9 @@ export async function recoverExpiredStripeInboxClaims(
   await context.router.assertLayout();
   const rows = await context.directory
     .prepare(
-      `UPDATE webhook_inbox SET state='reconciliation_required',last_error_code='STRIPE_PROCESSING_INTERRUPTED',claim_id=NULL,claimed_at=NULL,lease_expires_at=NULL,park_count=park_count+1
-    WHERE provider='stripe' AND json_extract(payload,'$.accountId')=?1 AND json_extract(payload,'$.mode')=?2
-    AND state='processing' AND attempt_count=max_attempts AND lease_expires_at<=?3
+      `UPDATE webhook_inbox SET state='reconciliation_required',last_error_code='STRIPE_PROCESSING_INTERRUPTED',
+    available_at=${attemptBackoff("?3")},claim_id=NULL,claimed_at=NULL,lease_expires_at=NULL,park_count=park_count+1
+    WHERE ${inboxScope} AND ${interruptedClaim("?3")} AND attempt_count=max_attempts
     RETURNING inbox_event_id,park_count`,
     )
     .bind(input.accountId, input.mode, input.now)

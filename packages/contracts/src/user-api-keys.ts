@@ -19,6 +19,68 @@ export interface UserApiKeyPage {
   next_cursor: string | null;
 }
 export const USER_API_KEY_ID = /^api_key_[A-Za-z0-9_]{1,120}$/u;
+/**
+ * The closed product-permission set grantable to a user API token (`AUTHORIZATION_ACTIONS` without
+ * `api-keys:manage`). Callers may omit `permissions` for this full default set or request any
+ * non-empty unique subset to narrow a token (for example `["runtime:use"]` for local development).
+ */
+export const USER_API_KEY_PERMISSIONS: readonly string[] = Object.freeze([
+  "feedback:create",
+  "credits:read",
+  "billing:manage",
+  "projects:create",
+  "projects:read",
+  "projects:write",
+  "projects:dev-access",
+  "projects:rollback-plan",
+  "projects:rollback",
+  "projects:promote-plan",
+  "projects:promote",
+  "projects:delete-plan",
+  "projects:delete",
+  "sources:link",
+  "sources:read",
+  "deployments:plan",
+  "deployments:create",
+  "deployments:read",
+  "operations:read",
+  "operations:reconcile",
+  "logs:read",
+  "integrations:read",
+  "integrations:manage",
+  "auth:read",
+  "auth:manage",
+  "secrets:read",
+  "secrets:write",
+  "secrets:delete",
+  "audit:read",
+  "mail-domains:read",
+  "mail-domains:use",
+  "mail-domains:admin",
+  "runtime:use",
+]);
+const USER_API_KEY_PERMISSION_SET = new Set(USER_API_KEY_PERMISSIONS);
+
+export function normalizeRequestedUserApiKeyPermissions(
+  value: unknown,
+): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > USER_API_KEY_PERMISSIONS.length
+  ) {
+    throw new TypeError("Invalid user key permissions");
+  }
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || !USER_API_KEY_PERMISSION_SET.has(item) || seen.has(item)) {
+      throw new TypeError("Invalid user key permissions");
+    }
+    seen.add(item);
+  }
+  return Object.freeze(USER_API_KEY_PERMISSIONS.filter((permission) => seen.has(permission)));
+}
 const ulid = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/u;
 
 function object(value: unknown, fields: string): Record<string, unknown> {

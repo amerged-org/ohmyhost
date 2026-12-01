@@ -12,6 +12,8 @@ const MAXIMUM_FILE_BYTES = 2 * 1024 * 1024;
 const MAXIMUM_FILES = 2_000;
 const MAXIMUM_TREES = MAXIMUM_FILES * 4;
 const MAXIMUM_TRANSPORT_BYTES = 16 * 1024 * 1024;
+/** Provider reads in flight at once: Cloudflare lets six connections wait for response headers at a time. */
+export const PROVIDER_READ_CONCURRENCY = 6;
 
 export class ManagedGitError extends Error {
   public constructor(
@@ -21,6 +23,8 @@ export class ManagedGitError extends Error {
       | "managed_source_conflict"
       | "managed_source_limit_exceeded"
       | "managed_source_provider_invalid"
+      /** A staged object permanently disagrees with its immutable receipt: a retry reads the same. */
+      | "managed_source_receipt_mismatch"
       | "managed_source_unavailable"
       | "managed_source_result_uncertain",
   ) {
@@ -62,11 +66,15 @@ export interface ManagedGitCommit {
   readonly authoredAt: number;
 }
 
-export interface ManagedGitFile {
+/** A path in a commit's tree. Trees carry no sizes, so listing never loads a file. */
+export interface ManagedGitTreeFile {
   readonly path: string;
   readonly hash: string;
-  readonly byteLength: number;
   readonly mode: "100644" | "100755";
+}
+
+export interface ManagedGitFile extends ManagedGitTreeFile {
+  readonly byteLength: number;
 }
 
 export interface ManagedGitCommitMetadata {
@@ -90,6 +98,8 @@ export interface ManagedGitCommitRequest {
   readonly branch: string;
   readonly expectedHead: string | null;
   readonly changes: readonly ManagedGitChange[];
+  /** The changes are the whole tree: every path they do not name is deleted, so no listing is needed. */
+  readonly replace?: boolean;
   readonly metadata: ManagedGitCommitMetadata;
 }
 
@@ -129,7 +139,8 @@ export interface ManagedGitAdapter {
     limit?: number;
     offset?: number;
   }): Promise<readonly ManagedGitCommit[]>;
-  listFiles(input: { name: string; commitSha: string }): Promise<readonly ManagedGitFile[]>;
+  /** Reads trees only: no file content is loaded or verified. */
+  listFiles(input: { name: string; commitSha: string }): Promise<readonly ManagedGitTreeFile[]>;
   readSnapshot(input: { name: string; commitSha: string }): Promise<
     readonly {
       readonly path: string;
@@ -358,63 +369,144 @@ function boundedHttp(transport: HttpClient, signal: AbortSignal, mutation: boole
   };
 }
 
-async function snapshot(repo: ManagedArtifactsRepository, commitSha: string): Promise<Snapshot> {
+/**
+ * Runs `work` over `items` with bounded concurrency. After a failure no new work starts, and the
+ * call returns only when every started lane has settled, so no read outlives its caller's lease.
+ */
+export async function mapBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let stopped = false;
+  async function lane(): Promise<void> {
+    while (!stopped) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await work(items[index] as T);
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
+    }
+  }
+  const settled = await Promise.allSettled(
+    Array.from({ length: Math.min(limit, items.length) }, lane),
+  );
+  for (const outcome of settled) if (outcome.status === "rejected") throw outcome.reason;
+  return results;
+}
+
+/** Walks the commit's trees level by level; a path listing needs no blob, so none is read. */
+async function readTreeFiles(
+  repo: ManagedArtifactsRepository,
+  commitSha: string,
+): Promise<ManagedGitTreeFile[]> {
   const raw = await repo.readCommit(hash(commitSha));
   if (raw === null) fail("managed_source_not_found");
   const resolved = commit(raw);
   if (resolved.hash !== commitSha) fail("managed_source_provider_invalid");
-  const files: ManagedGitFile[] = [];
-  const bodies = new Map<string, Uint8Array>();
-  const queue = [{ hash: resolved.treeHash, prefix: "" }];
-  let totalBytes = 0;
+  const files: ManagedGitTreeFile[] = [];
+  let level = [{ hash: resolved.treeHash, prefix: "" }];
   let trees = 0;
-  while (queue.length !== 0) {
-    const next = queue.shift();
-    if (next === undefined) fail("managed_source_provider_invalid");
-    if (++trees > MAXIMUM_TREES) fail("managed_source_limit_exceeded");
-    const entries = await repo.readTree(next.hash);
-    if (!Array.isArray(entries) || entries.length > MAXIMUM_FILES)
-      fail("managed_source_provider_invalid");
-    const names = new Set<string>();
-    for (const entry of entries) {
-      if (
-        !record(entry) ||
-        typeof entry["name"] !== "string" ||
-        entry["name"].includes("/") ||
-        typeof entry["hash"] !== "string" ||
-        !SHA.test(entry["hash"]) ||
-        typeof entry["mode"] !== "string"
-      )
+  while (level.length !== 0) {
+    trees += level.length;
+    if (trees > MAXIMUM_TREES) fail("managed_source_limit_exceeded");
+    const listings = await mapBounded(level, PROVIDER_READ_CONCURRENCY, (next) =>
+      repo.readTree(next.hash),
+    );
+    const deeper: { hash: string; prefix: string }[] = [];
+    for (const [index, entries] of listings.entries()) {
+      const prefix = level[index]?.prefix ?? "";
+      if (!Array.isArray(entries) || entries.length > MAXIMUM_FILES)
         fail("managed_source_provider_invalid");
-      const filePath = path(next.prefix + entry["name"]);
-      if (names.has(entry["name"])) fail("managed_source_provider_invalid");
-      names.add(entry["name"]);
-      if (entry["mode"] === "40000" || entry["mode"] === "040000") {
-        queue.push({ hash: entry["hash"], prefix: `${filePath}/` });
-        continue;
+      const names = new Set<string>();
+      for (const entry of entries) {
+        if (
+          !record(entry) ||
+          typeof entry["name"] !== "string" ||
+          entry["name"].includes("/") ||
+          typeof entry["hash"] !== "string" ||
+          !SHA.test(entry["hash"]) ||
+          typeof entry["mode"] !== "string"
+        )
+          fail("managed_source_provider_invalid");
+        const filePath = path(prefix + entry["name"]);
+        if (names.has(entry["name"])) fail("managed_source_provider_invalid");
+        names.add(entry["name"]);
+        if (entry["mode"] === "40000" || entry["mode"] === "040000") {
+          deeper.push({ hash: entry["hash"], prefix: `${filePath}/` });
+          continue;
+        }
+        if (entry["mode"] !== "100644" && entry["mode"] !== "100755")
+          fail("managed_source_provider_invalid");
+        if (files.length >= MAXIMUM_FILES) fail("managed_source_limit_exceeded");
+        files.push({ path: filePath, hash: entry["hash"], mode: entry["mode"] });
       }
-      if (entry["mode"] !== "100644" && entry["mode"] !== "100755")
-        fail("managed_source_provider_invalid");
-      if (files.length >= MAXIMUM_FILES) fail("managed_source_limit_exceeded");
-      const blob = await repo.readBlob(entry["hash"]);
-      if (!(blob instanceof Blob)) fail("managed_source_provider_invalid");
-      totalBytes += blob.size;
-      if (blob.size > MAXIMUM_FILE_BYTES || totalBytes > MAXIMUM_TREE_BYTES)
-        fail("managed_source_limit_exceeded");
-      const body = new Uint8Array(await blob.arrayBuffer());
-      if ((await git.hashBlob({ object: body })).oid !== entry["hash"])
-        fail("managed_source_provider_invalid");
-      bodies.set(filePath, body);
-      files.push({
-        path: filePath,
-        hash: entry["hash"],
-        byteLength: blob.size,
-        mode: entry["mode"],
-      });
     }
+    level = deeper;
   }
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return files;
+}
+
+/** Content is read, and its object id verified, only where the content is actually used. */
+async function readBody(repo: ManagedArtifactsRepository, file: ManagedGitTreeFile) {
+  const blob = await repo.readBlob(file.hash);
+  if (!(blob instanceof Blob)) fail("managed_source_provider_invalid");
+  if (blob.size > MAXIMUM_FILE_BYTES) fail("managed_source_limit_exceeded");
+  const body = new Uint8Array(await blob.arrayBuffer());
+  if ((await git.hashBlob({ object: body })).oid !== file.hash)
+    fail("managed_source_provider_invalid");
+  return body;
+}
+
+async function snapshot(repo: ManagedArtifactsRepository, commitSha: string): Promise<Snapshot> {
+  const listed = await readTreeFiles(repo, commitSha);
+  const bodies = new Map<string, Uint8Array>();
+  let totalBytes = 0;
+  const files = await mapBounded(listed, PROVIDER_READ_CONCURRENCY, async (file) => {
+    const body = await readBody(repo, file);
+    totalBytes += body.byteLength;
+    if (totalBytes > MAXIMUM_TREE_BYTES) fail("managed_source_limit_exceeded");
+    bodies.set(file.path, body);
+    return { ...file, byteLength: body.byteLength };
+  });
   return { files, bodies, totalBytes };
+}
+
+interface TreeEntry {
+  readonly hash: string;
+  readonly mode: "100644" | "100755";
+}
+
+/** Reads a commit's files from the local object database of the checkout, with no provider call. */
+async function treeEntries(
+  fs: ManagedGitMemoryFileSystem,
+  ref: string,
+): Promise<Map<string, TreeEntry>> {
+  const entries = new Map<string, TreeEntry>();
+  await git.walk({
+    fs,
+    dir: ROOT,
+    trees: [git.TREE({ ref })],
+    map: async (filepath, [entry]) => {
+      if (filepath === "." || entry === null || entry === undefined) return undefined;
+      if ((await entry.type()) !== "blob") return undefined;
+      const mode = await entry.mode();
+      if (mode !== 0o100644 && mode !== 0o100755) return fail("managed_source_provider_invalid");
+      if (entries.size >= MAXIMUM_FILES) fail("managed_source_limit_exceeded");
+      entries.set(path(filepath), {
+        hash: await entry.oid(),
+        mode: mode === 0o100755 ? "100755" : "100644",
+      });
+      return undefined;
+    },
+  });
+  return entries;
 }
 
 async function mkdirParents(fs: ManagedGitMemoryFileSystem, filePath: string): Promise<void> {
@@ -627,66 +719,66 @@ export function createManagedGitAdapter(dependencies: ManagedGitDependencies): M
         const currentCommit = history.length === 0 ? null : commit(history[0]);
         const current = currentCommit?.hash ?? null;
         if (current !== input.expectedHead) fail("managed_source_conflict");
-        const previous =
-          current === null
-            ? { files: [], bodies: new Map<string, Uint8Array>(), totalBytes: 0 }
-            : await snapshot(repo, current);
-        const desired = new Map(restored?.bodies ?? previous.bodies);
-        for (const change of input.changes) {
-          if (change.content === null) desired.delete(change.path);
-          else
-            desired.set(
-              change.path,
+        // The target tree: the parent's files (or none, for a replacement or restoration) with the changes applied.
+        const plan = async (parent: ReadonlyMap<string, TreeEntry>) => {
+          const entries = new Map<string, TreeEntry & { bytes?: Uint8Array }>();
+          if (restored !== undefined)
+            for (const file of restored.files)
+              entries.set(file.path, {
+                hash: file.hash,
+                mode: file.mode,
+                bytes: restored.bodies.get(file.path) ?? fail("managed_source_provider_invalid"),
+              });
+          else if (input.replace !== true)
+            for (const [filePath, entry] of parent) entries.set(filePath, { ...entry });
+          for (const change of input.changes) {
+            if (change.content === null) {
+              entries.delete(change.path);
+              continue;
+            }
+            const bytes =
               typeof change.content === "string"
                 ? encoder.encode(change.content)
-                : change.content.slice(),
-            );
-        }
-        const totalBytes = [...desired.values()].reduce((sum, bytes) => sum + bytes.byteLength, 0);
-        if (desired.size > MAXIMUM_FILES || totalBytes > MAXIMUM_TREE_BYTES)
-          fail("managed_source_limit_exceeded");
-        const treeDirectories = new Set([""]);
-        for (const filePath of desired.keys()) {
-          const parts = filePath.split("/");
-          for (let index = 1; index < parts.length; index++) {
-            const directory = parts.slice(0, index).join("/");
-            if (desired.has(directory)) fail("managed_source_input_invalid");
-            treeDirectories.add(directory);
-            if (treeDirectories.size > MAXIMUM_TREES) fail("managed_source_limit_exceeded");
+                : change.content.slice();
+            entries.set(change.path, {
+              hash: (await git.hashBlob({ object: bytes })).oid,
+              mode:
+                change.executable === undefined
+                  ? (entries.get(change.path)?.mode ?? "100644")
+                  : change.executable
+                    ? "100755"
+                    : "100644",
+              bytes,
+            });
           }
-        }
-        const modes = new Map(
-          (restored?.files ?? previous.files).map((file) => [file.path, file.mode]),
+          if (entries.size > MAXIMUM_FILES) fail("managed_source_limit_exceeded");
+          const treeDirectories = new Set([""]);
+          for (const filePath of entries.keys()) {
+            const parts = filePath.split("/");
+            for (let index = 1; index < parts.length; index++) {
+              const directory = parts.slice(0, index).join("/");
+              if (entries.has(directory)) fail("managed_source_input_invalid");
+              treeDirectories.add(directory);
+              if (treeDirectories.size > MAXIMUM_TREES) fail("managed_source_limit_exceeded");
+            }
+          }
+          return { entries, treeDirectories };
+        };
+        // Refuse an over-limit snapshot before any Git engine starts. Only a partial change of an
+        // existing commit needs the parent for that; the checkout below stays the authority on it.
+        const independent = current === null || input.replace === true || restored !== undefined;
+        let planned = await plan(
+          independent || current === null
+            ? new Map()
+            : new Map(
+                (await readTreeFiles(repo, current)).map((file) => [
+                  file.path,
+                  { hash: file.hash, mode: file.mode },
+                ]),
+              ),
         );
-        for (const change of input.changes) {
-          if (change.content !== null && change.executable !== undefined)
-            modes.set(change.path, change.executable ? "100755" : "100644");
-        }
-        let unchanged = currentCommit !== null && desired.size === previous.files.length;
-        for (const file of previous.files) {
-          const bytes = desired.get(file.path);
-          if (
-            bytes === undefined ||
-            bytes.byteLength !== file.byteLength ||
-            (modes.get(file.path) ?? "100644") !== file.mode ||
-            (await git.hashBlob({ object: bytes })).oid !== file.hash
-          )
-            unchanged = false;
-        }
-        if (unchanged && currentCommit !== null) {
-          const result = Object.freeze({
-            repoName: input.name,
-            branch: input.branch,
-            commitSha: currentCommit.hash,
-            treeSha: currentCommit.treeHash,
-            parentSha: currentCommit.hash,
-            files: Object.freeze(previous.files.map((file) => Object.freeze(file))),
-            totalBytes,
-          });
-          states.set(result, { fs: new ManagedGitMemoryFileSystem(), info, unchanged: true });
-          return result;
-        }
         const fs = new ManagedGitMemoryFileSystem();
+        let previous = new Map<string, TreeEntry>();
         if (current === null) {
           await fs.mkdir(ROOT);
           await git.init({ fs, dir: ROOT, defaultBranch: input.branch });
@@ -705,26 +797,69 @@ export function createManagedGitAdapter(dependencies: ManagedGitDependencies): M
           });
           if ((await git.resolveRef({ fs, dir: ROOT, ref: "HEAD" })) !== current)
             fail("managed_source_conflict");
+          // Unchanged files keep the object id this checkout's tree records, whatever a provider listing said.
+          previous = await treeEntries(fs, current);
+          if (!independent) planned = await plan(previous);
         }
-        for (const file of previous.files) {
-          await git.remove({ fs, dir: ROOT, filepath: file.path });
-          await fs.unlink(`${ROOT}/${file.path}`);
+        const { entries, treeDirectories } = planned;
+        const same = (filePath: string) => {
+          const old = previous.get(filePath);
+          const entry = entries.get(filePath);
+          return (
+            old !== undefined &&
+            entry !== undefined &&
+            entry.hash === old.hash &&
+            entry.mode === old.mode
+          );
+        };
+        const files: ManagedGitFile[] = [];
+        let totalBytes = 0;
+        for (const [filePath, entry] of entries) {
+          const byteLength = entry.bytes?.byteLength ?? (await fs.stat(`${ROOT}/${filePath}`)).size;
+          totalBytes += byteLength;
+          files.push({ path: filePath, hash: entry.hash, byteLength, mode: entry.mode });
         }
-        // Remove empty checkout directories so file/directory replacements cannot collide.
-        const directories = new Set(
-          previous.files.flatMap((file) => {
-            const parts = file.path.split("/");
+        if (totalBytes > MAXIMUM_TREE_BYTES) fail("managed_source_limit_exceeded");
+        files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        if (
+          currentCommit !== null &&
+          entries.size === previous.size &&
+          [...previous.keys()].every(same)
+        ) {
+          const result = Object.freeze({
+            repoName: input.name,
+            branch: input.branch,
+            commitSha: currentCommit.hash,
+            treeSha: currentCommit.treeHash,
+            parentSha: currentCommit.hash,
+            files: Object.freeze(files.map((file) => Object.freeze(file))),
+            totalBytes,
+          });
+          states.set(result, { fs: new ManagedGitMemoryFileSystem(), info, unchanged: true });
+          return result;
+        }
+        // Only paths whose object id or mode differs leave the checkout; the rest stay as cloned.
+        const removed = [...previous.keys()].filter((filePath) => !same(filePath));
+        for (const filePath of removed) {
+          await git.remove({ fs, dir: ROOT, filepath: filePath });
+          await fs.unlink(`${ROOT}/${filePath}`);
+        }
+        // Remove emptied checkout directories so file/directory replacements cannot collide.
+        const emptied = new Set(
+          removed.flatMap((filePath) => {
+            const parts = filePath.split("/");
             return parts.slice(0, -1).map((_part, index) => parts.slice(0, index + 1).join("/"));
           }),
         );
-        for (const directory of [...directories].sort((a, b) => b.length - a.length))
-          await fs.rmdir(`${ROOT}/${directory}`);
-        for (const [filePath, body] of [...desired].sort(([a], [b]) =>
+        for (const directory of [...emptied].sort((a, b) => b.length - a.length))
+          if (!treeDirectories.has(directory)) await fs.rmdir(`${ROOT}/${directory}`);
+        for (const [filePath, entry] of [...entries].sort(([a], [b]) =>
           a < b ? -1 : a > b ? 1 : 0,
         )) {
+          if (entry.bytes === undefined || same(filePath)) continue;
           await mkdirParents(fs, `${ROOT}/${filePath}`);
-          await fs.writeFile(`${ROOT}/${filePath}`, body);
-          if (modes.get(filePath) === "100755") await fs.chmod(`${ROOT}/${filePath}`, 0o755);
+          await fs.writeFile(`${ROOT}/${filePath}`, entry.bytes);
+          if (entry.mode === "100755") await fs.chmod(`${ROOT}/${filePath}`, 0o755);
           await git.add({ fs, dir: ROOT, filepath: filePath, force: true });
         }
         const identity = {
@@ -740,15 +875,16 @@ export function createManagedGitAdapter(dependencies: ManagedGitDependencies): M
           author: identity,
           committer: identity,
         });
-        const files: ManagedGitFile[] = [];
-        for (const [filePath, body] of desired)
-          files.push({
-            path: filePath,
-            hash: (await git.hashBlob({ object: body })).oid,
-            byteLength: body.byteLength,
-            mode: modes.get(filePath) ?? "100644",
-          });
-        files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        // The candidate must hold exactly the target: every path with its expected object id and mode.
+        const built = await treeEntries(fs, commitSha);
+        if (
+          built.size !== entries.size ||
+          [...entries].some(
+            ([filePath, entry]) =>
+              built.get(filePath)?.hash !== entry.hash || built.get(filePath)?.mode !== entry.mode,
+          )
+        )
+          fail("managed_source_provider_invalid");
         const treeSha = (await git.readCommit({ fs, dir: ROOT, oid: commitSha })).commit.tree;
         const result = Object.freeze({
           repoName: input.name,
@@ -891,7 +1027,7 @@ export function createManagedGitAdapter(dependencies: ManagedGitDependencies): M
     async listFiles(input) {
       return boundedOperation(false, () =>
         usingRepo(dependencies.artifacts, input.name, async (repo) =>
-          Object.freeze((await snapshot(repo, input.commitSha)).files),
+          Object.freeze(await readTreeFiles(repo, input.commitSha)),
         ),
       );
     },
@@ -912,11 +1048,12 @@ export function createManagedGitAdapter(dependencies: ManagedGitDependencies): M
     async readFile(input) {
       path(input.path);
       return boundedOperation(false, () =>
-        usingRepo(
-          dependencies.artifacts,
-          input.name,
-          async (repo) => (await snapshot(repo, input.commitSha)).bodies.get(input.path) ?? null,
-        ),
+        usingRepo(dependencies.artifacts, input.name, async (repo) => {
+          const file = (await readTreeFiles(repo, input.commitSha)).find(
+            (candidate) => candidate.path === input.path,
+          );
+          return file === undefined ? null : readBody(repo, file);
+        }),
       );
     },
     prepareCommit(input) {

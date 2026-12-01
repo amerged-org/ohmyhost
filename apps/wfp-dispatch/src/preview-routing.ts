@@ -6,6 +6,51 @@ export interface PreviewIngressEnvironment {
   readonly PREVIEW_RUNTIME?: { fetch(request: Request): Promise<Response> };
 }
 
+const MALFORMED_LINK_MESSAGE =
+  "This preview link is incomplete or damaged. Ask your assistant to give you the preview link again.";
+
+/** A mangled or miscopied link: a short body, and the preview worker's page for a person's browser. */
+function malformedLinkResponse(request: Request): Response {
+  const navigation =
+    request.headers.get("sec-fetch-mode") === "navigate" ||
+    (request.headers.get("accept") ?? "")
+      .toLowerCase()
+      .split(",")
+      .some((range) => {
+        const [type, ...parameters] = range.split(";").map((part) => part.trim());
+        const quality = parameters.find((part) => part.startsWith("q="));
+        return type === "text/html" && (quality === undefined || Number(quality.slice(2)) > 0);
+      });
+  if (!navigation)
+    return new Response(MALFORMED_LINK_MESSAGE, {
+      status: 404,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-ohmyhost-preview-status": "malformed_link",
+      },
+    });
+  // Mirrors invalidLinkPage() of apps/preview-runtime; the dispatch Worker does not import the runtime.
+  return new Response(
+    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Preview</title><style>body{font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#faf9f6;color:#28241f}main{max-width:30rem;padding:2rem}p{line-height:1.5}</style><main><h1>Preview</h1><p>${MALFORMED_LINK_MESSAGE}</p></main></html>`,
+    {
+      status: 404,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "x-robots-tag": "noindex, nofollow",
+        "x-content-type-options": "nosniff",
+        "x-ohmyhost-preview-status": "malformed_link",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "DENY",
+        "content-security-policy":
+          "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+      },
+    },
+  );
+}
+
 /** Return null for other hosts; reserved preview hosts never fall through to project routing. */
 export async function routePreviewRequest(
   request: Request,
@@ -23,7 +68,7 @@ export async function routePreviewRequest(
     url.password !== "" ||
     !/^[a-z2-7]{51}[aq]$/u.test(label)
   )
-    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    return malformedLinkResponse(request);
   if (
     request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
     request.headers.get("origin") !== url.origin

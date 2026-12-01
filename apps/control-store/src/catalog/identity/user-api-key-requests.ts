@@ -1,3 +1,7 @@
+import {
+  normalizeRequestedUserApiKeyPermissions,
+  USER_API_KEY_PERMISSIONS,
+} from "@ohmyhost/contracts/user-api-keys";
 import { z } from "zod";
 
 import type { D1Database, D1PreparedStatement } from "../../d1-types.js";
@@ -11,6 +15,7 @@ import {
   ulid,
   type CatalogContext,
 } from "../common.js";
+import { BARRIER_FREE_MEMBERSHIP_SQL } from "./membership-barrier-sql.js";
 import { isSessionEligible } from "./membership-state.js";
 import { bytesToHex, sessionId, workosOrganizationId, workosUserId } from "./shared.js";
 
@@ -30,46 +35,11 @@ const requestName = z
   .refine((value) => value.trim() === value && !/\p{Cc}/u.test(value));
 const idempotencyKey = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/u);
 /**
- * The permissions of every own key: the source stores `AUTHORIZATION_ACTIONS` without `api-keys:manage` and takes
- * no permission input, so a caller cannot widen or narrow them. Mirrored here because the control Worker bundle
- * does not import the platform package (it would widen the bundle and the lockfile for one list of strings);
+ * Re-exported from `@ohmyhost/contracts/user-api-keys`: `AUTHORIZATION_ACTIONS` without `api-keys:manage`.
  * `identity-q1.test.ts` compares this list, order included, with the actual `AUTHORIZATION_ACTIONS` constant, so
  * a new platform action turns that test red until it is mirrored or deliberately excluded.
  */
-export const USER_API_KEY_PERMISSIONS: readonly string[] = [
-  "feedback:create",
-  "credits:read",
-  "billing:manage",
-  "projects:create",
-  "projects:read",
-  "projects:write",
-  "projects:dev-access",
-  "projects:rollback-plan",
-  "projects:rollback",
-  "projects:promote-plan",
-  "projects:promote",
-  "projects:delete-plan",
-  "projects:delete",
-  "sources:link",
-  "sources:read",
-  "deployments:plan",
-  "deployments:create",
-  "deployments:read",
-  "operations:read",
-  "operations:reconcile",
-  "logs:read",
-  "integrations:read",
-  "integrations:manage",
-  "auth:read",
-  "auth:manage",
-  "secrets:read",
-  "secrets:write",
-  "secrets:delete",
-  "audit:read",
-  "mail-domains:read",
-  "mail-domains:use",
-  "mail-domains:admin",
-];
+export { USER_API_KEY_PERMISSIONS };
 
 const scope = {
   organizationId: ulid,
@@ -85,18 +55,19 @@ async function sha256(value: string): Promise<Uint8Array> {
 
 /**
  * The own-key authorization of the original (`api-keys:manage` + active mapping + current session): an active
- * member with a fitting organization grant, an active and beta-admitted organization carrying this WorkOS
- * organization id, and no open membership barrier. One definition for the read and the in-batch guard.
+ * member with unambiguous grants, an active and beta-admitted organization carrying this WorkOS organization id,
+ * and membership free of barriers and terminal revocations. One definition for the read and the in-batch guard.
  */
 const AUTHORIZED_SQL = `EXISTS (
-  SELECT 1 FROM organizations o
+  SELECT COUNT(*) FROM organizations o
   JOIN organization_memberships m ON m.organization_id = o.organization_id AND m.workos_user_id = ?2 AND m.state = 'active'
   JOIN local_authorization_grants g ON g.organization_id = o.organization_id AND g.principal_kind = 'user'
     AND g.principal_id = 'user:' || ?2 AND g.project_id IS NULL AND g.environment_id IS NULL AND g.revoked_at IS NULL
-    AND ((g.role = 'owner' AND m.role IN ('admin','owner')) OR (g.role = 'member' AND m.role = 'member'))
   WHERE o.organization_id = ?1 AND o.workos_organization_id = ?3 AND o.state = 'active' AND o.beta_admitted_at IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM workos_membership_sync_barriers b
-      WHERE b.organization_id = o.organization_id AND b.workos_user_id = ?2 AND b.reconciled_at IS NULL))`;
+    AND ${BARRIER_FREE_MEMBERSHIP_SQL}
+  HAVING COUNT(*) BETWEEN 1 AND 2 AND COUNT(DISTINCT g.role) = 1
+    AND SUM(CASE WHEN (g.role = 'owner' AND m.role IN ('admin','owner'))
+                  OR (g.role = 'member' AND m.role = 'member') THEN 0 ELSE 1 END) = 0)`;
 
 async function assertAuthorized(
   context: CatalogContext,
@@ -141,6 +112,7 @@ const claimInput = z.strictObject({
   auditEventId: ulid,
   name: requestName,
   idempotencyKey,
+  permissions: z.array(z.string()).min(1).max(USER_API_KEY_PERMISSIONS.length).optional(),
 });
 
 interface RequestRow {
@@ -187,9 +159,20 @@ export async function claimUserApiKeyCreation(
   const parsed = claimInput.safeParse(rawInput);
   if (!parsed.success) throw failure("invalid_request");
   const input = parsed.data;
+  let requestedPermissions: readonly string[] | undefined;
+  try {
+    requestedPermissions = normalizeRequestedUserApiKeyPermissions(input.permissions);
+  } catch {
+    throw failure("invalid_request");
+  }
+  const effectivePermissions = requestedPermissions ?? USER_API_KEY_PERMISSIONS;
   const db = await assertAuthorized(context, input);
   const idempotency = await sha256(input.idempotencyKey);
-  const requestHash = await sha256(JSON.stringify([input.workosOrganizationId, input.name]));
+  const requestHash = await sha256(
+    requestedPermissions === undefined
+      ? JSON.stringify([input.workosOrganizationId, input.name])
+      : JSON.stringify([input.workosOrganizationId, input.name, requestedPermissions]),
+  );
   const command: Command<RequestRow | null, UserApiKeyClaim> = {
     name: "identity.claimUserApiKeyCreation",
     input: { ...input, now: undefined },
@@ -224,7 +207,7 @@ export async function claimUserApiKeyCreation(
         request_id: input.requestId,
         request_sha256: requestHash,
         name: input.name,
-        permissions: JSON.stringify(USER_API_KEY_PERMISSIONS),
+        permissions: JSON.stringify(effectivePermissions),
         expires_at: null,
         provider_key_id: null,
         failure_code: null,

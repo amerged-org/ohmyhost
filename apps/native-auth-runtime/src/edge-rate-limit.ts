@@ -42,17 +42,22 @@ export async function admitNativeEdgeRequest(input: {
   if (!general.success) return false;
   const aggregate = await input.bindings.NATIVE_AUTH_REALM_LIMITER.limit({ key: realm });
   if (!aggregate.success) return false;
-  const selected =
-    input.method === "POST" && input.path === "/api/auth/v1/sign-in/email"
-      ? input.bindings.NATIVE_AUTH_SIGNIN_LIMITER
-      : input.method === "POST" && input.path === "/api/auth/v1/sign-up/email"
-        ? input.bindings.NATIVE_AUTH_SIGNUP_LIMITER
-        : input.method === "POST" && input.path === "/api/auth/v1/request-password-reset"
-          ? input.bindings.NATIVE_AUTH_RESET_LIMITER
-          : // A verification mail is tight per client too; it shares the sign-up limit of three a minute.
-            input.method === "POST" && input.path === "/api/auth/v1/send-verification-email"
-            ? input.bindings.NATIVE_AUTH_SIGNUP_LIMITER
-            : null;
+  if (input.method !== "POST") return true;
+  const selected = [
+    "/api/auth/v1/sign-in/email",
+    "/api/auth/v1/reauthenticate",
+    "/api/auth/v1/change-password",
+  ].includes(input.path)
+    ? input.bindings.NATIVE_AUTH_SIGNIN_LIMITER
+    : [
+          "/api/auth/v1/sign-up/email",
+          "/api/auth/v1/send-verification-email",
+          "/api/auth/v1/enroll-recovery",
+        ].includes(input.path)
+      ? input.bindings.NATIVE_AUTH_SIGNUP_LIMITER
+      : input.path === "/api/auth/v1/request-password-reset"
+        ? input.bindings.NATIVE_AUTH_RESET_LIMITER
+        : null;
   return (
     selected === null || (await selected.limit({ key: `${realm}:${input.path}:${digest}` })).success
   );

@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { DatabaseError } from "pg";
+import { DatabaseError, type ClientConfig } from "pg";
 
 import {
   connectProjectDatabase,
   connectBoundedProjectDatabase,
+  connectRlsProjectDatabase,
   createProjectDatabaseService,
+  executePreviewDatabase,
   ProjectDatabaseBusyError,
   ProjectDatabaseInputError,
   ProjectDatabaseResultError,
+  ProjectDatabaseRlsError,
   type ProjectDatabaseClient,
 } from "../src/service.js";
 
@@ -29,7 +32,7 @@ function harness(rows: Record<string, unknown>[] = [{ id: "row-1" }]) {
     query,
     end: vi.fn(async () => undefined),
   };
-  const createClient = vi.fn(() => client);
+  const createClient = vi.fn<(configuration: ClientConfig) => ProjectDatabaseClient>(() => client);
   return {
     service: createProjectDatabaseService("postgres://project-database", { createClient }),
     client,
@@ -39,6 +42,132 @@ function harness(rows: Record<string, unknown>[] = [{ id: "row-1" }]) {
 }
 
 describe("project database runtime", () => {
+  it.each(["bounded", "rls"] as const)(
+    "rejects configuration calls and routine or session control SQL on a %s connection",
+    async (kind) => {
+      const blocked = [
+        "SELECT SeT_CoNfIg('application_name', 'test', true)",
+        'SELECT pg_catalog."set_config" /* outer /* inner */ */ ($1, $2, true)',
+        'SELECT U&"set_config"($1, $2, true)',
+        "SELECT pg_catalog.QuErY_To_XmL($1, true, false, '')",
+        "SELECT pg_catalog.\"query_to_xmlschema\" /* comment */ ($1, true, false, '')",
+        "SELECT query_to_xml_and_xmlschema($1, true, false, '')",
+        "/* comment */ DO $$ BEGIN NULL; END $$",
+        "CALL example()",
+        "PREPARE example AS SELECT 1",
+        "CREATE FUNCTION example() RETURNS int LANGUAGE SQL AS $$ SELECT 1 $$",
+        "CREATE OR REPLACE TEMPORARY PROCEDURE example()",
+        "CREATE OR REPLACE CONSTRAINT TRIGGER example",
+        "ALTER EVENT TRIGGER example DISABLE",
+        "DROP ROUTINE example()",
+        ...(kind === "rls"
+          ? ["CREATE TABLE example(id int)", "ALTER TABLE example ADD id int", "DROP TABLE example"]
+          : []),
+      ];
+      for (const text of blocked) {
+        const { query, createClient } = harness();
+        const uri = "postgres://project-database";
+        const connection =
+          kind === "rls"
+            ? await connectRlsProjectDatabase(
+                uri,
+                { createClient },
+                1,
+                { subject: "alice" },
+                async () => undefined,
+              )
+            : await connectBoundedProjectDatabase(uri, { createClient }, 1);
+        const benign = [
+          "SELECT 'set_config(' AS literal -- set_config(",
+          "SELECT $$set_config($$ AS literal /* set_config( */",
+          String.raw`SELECT E'set_config(\'quoted' AS literal`,
+          'SELECT 1 AS "set_config"',
+          'SELECT 1 AS "query_to_xml"',
+          ...(kind === "bounded"
+            ? ["CREATE TEMP TABLE example(id int)", "CREATE TABLE example(id int)"]
+            : []),
+        ];
+        for (const literal of benign) {
+          await expect(connection.query({ text: literal, values: [] })).resolves.toBeDefined();
+          expect(query).toHaveBeenCalledWith(
+            expect.objectContaining({ text: literal, queryMode: "extended" }),
+          );
+        }
+        if (kind === "rls")
+          expect(query).toHaveBeenCalledWith(
+            expect.objectContaining({
+              text: "SELECT set_config('ohmyhost.request_claims', $1, true)",
+            }),
+          );
+        await expect(
+          connection.query({ text, values: ["application_name", "test"] }),
+        ).rejects.toBeInstanceOf(ProjectDatabaseInputError);
+        expect(query).not.toHaveBeenCalledWith(expect.objectContaining({ text }));
+        await connection.close();
+      }
+    },
+  );
+
+  it("aborts stalled held queries at the Worker deadline and clears timers on teardown", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const kind of ["bounded", "rls"] as const) {
+        const { client, query, createClient } = harness();
+        const started = Promise.withResolvers<undefined>();
+        const pending = Promise.withResolvers<never>();
+        const original = query.getMockImplementation();
+        if (!original) throw new Error("Expected query harness");
+        query.mockImplementation(async (input) => {
+          if (input.text !== "SELECT active_work") return original(input);
+          started.resolve(undefined);
+          return pending.promise;
+        });
+        const disconnected = new Error("held connection terminated");
+        client.terminate = vi.fn(async () => pending.reject(disconnected));
+        const openRls = () =>
+          connectRlsProjectDatabase(
+            "postgres://project-database",
+            { createClient },
+            1,
+            { subject: "alice" },
+            async () => undefined,
+          );
+        const open = () =>
+          kind === "bounded"
+            ? connectBoundedProjectDatabase("postgres://project-database", { createClient }, 1)
+            : openRls();
+        const connection = await open();
+        await connection.query({ text: "SELECT 1", values: [] });
+        const result = connection
+          .query({ text: "SELECT active_work", values: [] })
+          .catch((error: unknown) => error);
+        await started.promise;
+        const closing = connection.close();
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(client.terminate).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(client.terminate).toHaveBeenCalledOnce();
+        expect(await result).toMatchObject({ code: "08007" });
+        await closing;
+        expect(client.end).not.toHaveBeenCalled();
+
+        if (kind === "rls") await (await openRls()).commit();
+        else await (await open()).close();
+        await (await open()).abort();
+        const on = vi.fn<NonNullable<ProjectDatabaseClient["on"]>>();
+        client.on = on;
+        const lost = await open();
+        on.mock.calls[0]?.[1](disconnected);
+        await expect(lost.query({ text: "SELECT 1", values: [] })).rejects.toBeInstanceOf(
+          kind === "rls" ? ProjectDatabaseRlsError : Error,
+        );
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("executes one prepared bounded query and closes its client", async () => {
     const { service, client, query, createClient } = harness([{ id: "row-1", at: new Date(0) }]);
     await expect(service.query({ text: "select $1::text id", values: ["row-1"] })).resolves.toEqual(
@@ -61,6 +190,8 @@ describe("project database runtime", () => {
       }),
     );
     expect(client.end).toHaveBeenCalledOnce();
+    const types = createClient.mock.calls[0]?.[0].types;
+    expect(types?.getTypeParser(1082)("2030-06-01")).toBe("2030-06-01");
   });
 
   it("retains one bounded connection across transaction-control queries and closes once", async () => {
@@ -410,4 +541,24 @@ it("rechecks preview authority after an autocommit write before dispatching COMM
   expect(query.mock.calls.map(([input]) => input.text)).not.toContain("COMMIT");
   await connection.close();
   expect(client.end).toHaveBeenCalledOnce();
+
+  query.mockClear();
+  checks = 0;
+  await expect(
+    executePreviewDatabase(
+      "postgres://project-database",
+      { createClient },
+      "query",
+      { text: "insert into item(id) values($1)", values: ["row-1"] },
+      async () => {
+        if (++checks > 1) throw new Error("revoked");
+      },
+      { run: (work) => work() },
+    ),
+  ).rejects.toThrow("revoked");
+  expect(query.mock.calls.map(([input]) => input.text)).toEqual([
+    "BEGIN",
+    "insert into item(id) values($1)",
+    "ROLLBACK",
+  ]);
 });

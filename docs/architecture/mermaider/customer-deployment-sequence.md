@@ -34,7 +34,7 @@ sequenceDiagram
 - [apps/control-store/src/catalog/identity/native-auth-resource-operations.ts · resolveNativeAuthDatabaseClaim:161](../../../apps/control-store/src/catalog/identity/native-auth-resource-operations.ts#L161)
 - [apps/control-store/src/catalog/provisioning/deployment-authorization.ts · authorize:25](../../../apps/control-store/src/catalog/provisioning/deployment-authorization.ts#L25)
 - [apps/control-store/src/catalog/provisioning/deployment-finalization.ts · finalizeProductCandidate:160](../../../apps/control-store/src/catalog/provisioning/deployment-finalization.ts#L160)
-- [apps/orchestrator/src/deployment-workflow.ts · runDeployment:814](../../../apps/orchestrator/src/deployment-workflow.ts#L814)
-- [apps/orchestrator/src/deployment-workflow.ts · activateWfpCandidate:1230](../../../apps/orchestrator/src/deployment-workflow.ts#L1230)
+- [apps/orchestrator/src/deployment-workflow.ts · runDeployment:814](../../../apps/orchestrator/src/deployment-workflow.ts#L819)
+- [apps/orchestrator/src/deployment-workflow.ts · activateWfpCandidate:1230](../../../apps/orchestrator/src/deployment-workflow.ts#L1235)
 
 Freshness checks confirm the recorded source evidence and generated output. They do not establish live deployment or prove every semantic interpretation.

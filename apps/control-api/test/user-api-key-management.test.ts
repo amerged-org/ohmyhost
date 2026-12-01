@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseUlid } from "@ohmyhost/platform";
-import type { AuthenticatedPrincipal } from "../src/contracts.js";
+import { createControlApi } from "../src/app.js";
+import type { AuthenticatedPrincipal, ControlApiDependencies } from "../src/contracts.js";
 import {
   createUserApiKeyManagementPort,
   UserApiKeyServiceError,
@@ -65,11 +66,30 @@ describe("user API key management port", () => {
     expect(
       await port.create({ principal, organizationId, name: "My agent", idempotencyKey: "once" }),
     ).toEqual(creation);
+    expect(
+      await port.create({
+        principal,
+        organizationId,
+        name: "Local dev",
+        idempotencyKey: "once-narrow",
+        permissions: ["runtime:use"],
+      }),
+    ).toEqual(creation);
     expect(requests).toEqual([
       {
         url: "https://auth-status.internal/user-api-keys/create",
         method: "POST",
         body: { ...sessionScope, name: "My agent", idempotencyKey: "once" },
+      },
+      {
+        url: "https://auth-status.internal/user-api-keys/create",
+        method: "POST",
+        body: {
+          ...sessionScope,
+          name: "Local dev",
+          idempotencyKey: "once-narrow",
+          permissions: ["runtime:use"],
+        },
       },
     ]);
   });
@@ -170,5 +190,67 @@ describe("user API key management port", () => {
     await expect(port.list({ principal, organizationId, after: null })).rejects.toMatchObject({
       code: "service_unavailable",
     });
+  });
+
+  it("validates optional permissions on POST /v1/organizations/:id/user-api-keys", async () => {
+    const createSpy = vi.fn(async (input) => ({
+      ...creation,
+      key: { ...key, permissions: [...(input.permissions ?? ["runtime:use"])] },
+    }));
+    const app = createControlApi({
+      authentication: {
+        async authenticate() {
+          return principal;
+        },
+      },
+      authorization: {
+        async check() {
+          return "allow";
+        },
+      },
+      rateLimits: {
+        async consume() {
+          return { allowed: true };
+        },
+      },
+      reporter: { report: () => undefined },
+      requestId: () => "req_user_key_perm",
+      userApiKeys: {
+        create: createSpy,
+        list: vi.fn(),
+        revoke: vi.fn(),
+      },
+    } as unknown as ControlApiDependencies);
+
+    const postKey = (body: unknown, idem = "idem-http-1") =>
+      app.fetch(
+        new Request(`https://app.ohmyho.st/v1/organizations/${organizationId}/user-api-keys`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer session-token",
+            "content-type": "application/json",
+            "idempotency-key": idem,
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    const ok = await postKey({ name: "local-dev", permissions: ["runtime:use"] });
+    expect(ok.status).toBe(201);
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "local-dev", permissions: ["runtime:use"] }),
+    );
+
+    for (const invalid of [
+      { name: "bad", permissions: [] },
+      { name: "bad", permissions: ["api-keys:manage"] },
+      { name: "bad", permissions: ["runtime:use", "runtime:use"] },
+      { name: "bad", permissions: ["unknown:perm"] },
+      { name: "bad", permissions: null },
+    ]) {
+      const rejected = await postKey(invalid, "idem-http-bad");
+      expect(rejected.status).toBe(400);
+    }
+    expect(createSpy).toHaveBeenCalledTimes(1);
   });
 });

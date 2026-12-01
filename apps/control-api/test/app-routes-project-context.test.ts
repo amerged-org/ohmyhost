@@ -142,12 +142,33 @@ describe("GET /v1/projects/:project_id/database/compute", () => {
     expect(readCompute).not.toHaveBeenCalled();
   });
 
-  it("answers 404 for an unknown database and fails closed for foreign or unavailable reports", async () => {
+  it("shows database setup guidance and fails closed for foreign or unavailable reports", async () => {
     const { reports, reporter } = recordingReporter();
     const missing = createControlApi(
-      routeDependencies({ databaseCompute: computePort(async () => null) }),
+      routeDependencies({
+        databaseCompute: computePort(async ({ environment }) => {
+          if (environment === "prod") throw new Error("compute_change_scope_unavailable");
+          return null;
+        }),
+        productSurface: {
+          ...createUnavailableProductSurfacePort(),
+          getProjectStatus: async () => ({
+            status: 200,
+            body: { ...STATUS, environments: [{ id: "00000000000000000000000005", name: "dev" }] },
+          }),
+        },
+      }),
     );
-    expect((await read(missing)).status).toBe(404);
+    const noEnvironment = await read(missing, "?environment=prod");
+    expect(noEnvironment.status).toBe(404);
+    const absent = await read(missing);
+    expect(absent.status).toBe(200);
+    expect(await absent.json()).toEqual({
+      status: "not_set_up",
+      next_step: expect.stringMatching(
+        /if an operation is creating the database.*wait.*operation_get.*ohmyhost.yaml/iu,
+      ),
+    });
 
     const foreign = createControlApi(
       routeDependencies({
@@ -164,6 +185,11 @@ describe("GET /v1/projects/:project_id/database/compute", () => {
     expect(reports.map((entry) => entry.code)).toEqual([
       "PRODUCT_SURFACE_UNAVAILABLE",
       "PRODUCT_SURFACE_UNAVAILABLE",
+    ]);
+    // The report names the error class so an unexpected 503 can be diagnosed, never its message.
+    expect(reports.map((entry) => entry.cause)).toEqual([
+      "ProductSurfaceUnavailableError",
+      "Error",
     ]);
   });
 });

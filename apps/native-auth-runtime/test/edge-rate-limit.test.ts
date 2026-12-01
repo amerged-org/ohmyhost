@@ -24,6 +24,8 @@ it("bounds each realm before selecting a hashed-address operation bucket", async
   expect(general).toHaveBeenCalledOnce();
   expect(signin).toHaveBeenCalledOnce();
   expect(JSON.stringify(signin.mock.calls)).not.toContain("192.0.2.1");
+  for (const path of ["/api/auth/v1/reauthenticate", "/api/auth/v1/change-password"])
+    expect(await admitNativeEdgeRequest({ ...input, path })).toBe(false);
   await expect(
     admitNativeEdgeRequest({ ...input, clientAddress: "untrusted.invalid" }),
   ).rejects.toThrow("auth_unavailable");
@@ -152,13 +154,13 @@ it("charges a verification mail to a tight per-client bucket, so one client cann
     NATIVE_AUTH_SIGNUP_LIMITER: counting,
     NATIVE_AUTH_RESET_LIMITER: allowed,
   };
-  const admit = () =>
+  const admit = (path = "/api/auth/v1/send-verification-email") =>
     admitNativeEdgeRequest({
       bindings,
       projectId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
       environmentId: "01ARZ3NDEKTSV4RRFFQ69G5FAW",
       method: "POST",
-      path: "/api/auth/v1/send-verification-email",
+      path,
       clientAddress: "192.0.2.9",
     });
   expect([await admit(), await admit(), await admit(), await admit()]).toEqual([
@@ -169,4 +171,11 @@ it("charges a verification mail to a tight per-client bucket, so one client cann
   ]);
   expect([...counts.keys()]).toHaveLength(1);
   expect([...counts.keys()][0]).toContain("/api/auth/v1/send-verification-email");
+  const enroll = () => admit("/api/auth/v1/enroll-recovery");
+  expect([await enroll(), await enroll(), await enroll(), await enroll()]).toEqual([
+    true,
+    true,
+    true,
+    false,
+  ]);
 });

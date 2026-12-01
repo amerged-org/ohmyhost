@@ -146,13 +146,13 @@ describe("Control API provider reconciliation", () => {
     const base = dependencies();
     const operation = await base.persistence.getOperation(ORGANIZATION_ID, OPERATION_ID);
     if (!operation) throw new Error("Missing operation fixture");
-    let observation:
-      | { state: "required" | "pending"; attempt_id: string | null; observed_at: string }
-      | undefined = {
+    let observation: import("../src/contracts.js").OperationView["reconciliation"] = {
       state: "required",
       attempt_id: null,
       observed_at: NOW,
     };
+    let providerObservationStep: import("../src/contracts.js").OperationView["providerObservationStep"];
+    let now = new Date(NOW);
     let allowed = true;
     let latest: Record<string, unknown> | null = null;
     let environments = [
@@ -178,13 +178,16 @@ describe("Control API provider reconciliation", () => {
     const app = createControlApi(
       dependencies({
         authorization: { check: async () => (allowed ? "allow" : "deny") },
+        clock: { now: () => now },
         persistence: {
           ...base.persistence,
           getOperation: async (organization, id) =>
             organization === ORGANIZATION_ID && id === OPERATION_ID
               ? {
                   ...operation,
+                  kind: "project_create",
                   ...(observation === undefined ? {} : { reconciliation: observation }),
+                  ...(providerObservationStep === undefined ? {} : { providerObservationStep }),
                 }
               : null,
         },
@@ -208,15 +211,21 @@ describe("Control API provider reconciliation", () => {
         attempt_id: null,
         observed_at: NOW,
         suggested_action: expect.stringContaining("Do not submit another deployment"),
+        code: "reconciliation_required",
+        failing_step: "workflow_recovery",
+        can_reconcile: true,
       },
     });
     expect(required).not.toHaveProperty("error");
-    latest = { ...required };
+    const projectStatusOperation = Object.fromEntries(
+      Object.entries(required).filter(([key]) => key !== "work"),
+    );
+    latest = projectStatusOperation;
     const response = await app.request(`https://api.test/v1/projects/${PROJECT_ID}/status`, {
       headers: { Authorization: AUTHORIZATION_HEADER },
     });
     expect(response.status).toBe(200);
-    expect((await response.json()).latest_operation).toEqual(required);
+    expect((await response.json()).latest_operation).toEqual(projectStatusOperation);
     expect((await mcp.getProjectStatus(PROJECT_ID)).environments).toEqual(environments);
     const project = await base.persistence.getProject(ORGANIZATION_ID, PROJECT_ID);
     if (!project) throw new Error("Missing project fixture");
@@ -246,15 +255,55 @@ describe("Control API provider reconciliation", () => {
     ).toBe(503);
     environments = validEnvironments;
     observation = { state: "pending", attempt_id: ATTEMPT_ID, observed_at: NOW };
+    providerObservationStep = "verifying_build";
     expect(await mcp.getOperation(OPERATION_ID)).toMatchObject({
       reconciliation: {
         state: "pending",
         attempt_id: ATTEMPT_ID,
         suggested_action: expect.stringContaining("after 60 seconds"),
       },
+      work: { step: "verifying_build", wait_reason: "reconciling" },
     });
+    observation = {
+      state: "required",
+      attempt_id: null,
+      observed_at: NOW,
+      recovery: {
+        failing_step: "provider_verification",
+        cause: "provider_observation_uncertain",
+        can_reconcile: false,
+      },
+    };
+    expect(await mcp.getOperation(OPERATION_ID)).toMatchObject({
+      reconciliation: {
+        failing_step: "provider_verification",
+        cause: "provider_observation_uncertain",
+        can_reconcile: false,
+      },
+      work: { next_step: expect.stringContaining("feedback_submit") },
+    });
+    providerObservationStep = undefined;
     observation = undefined;
-    expect(await mcp.getOperation(OPERATION_ID)).not.toHaveProperty("reconciliation");
+    const queued = await mcp.getOperation(OPERATION_ID);
+    expect(queued).not.toHaveProperty("reconciliation");
+    expect(queued).toMatchObject({
+      work: {
+        kind: "project_create",
+        step: "queued",
+        age_seconds: 0,
+        usual_duration_seconds: 60,
+        wait_reason: "queued",
+        next_step: expect.stringContaining("operation_get"),
+      },
+    });
+    now = new Date(Date.parse(NOW) + 37 * 60_000);
+    expect(await mcp.getOperation(OPERATION_ID)).toMatchObject({
+      work: {
+        age_seconds: 2220,
+        wait_reason: "taking_longer_than_usual",
+        next_step: expect.stringMatching(/operation_get again in 60 seconds.*feedback_submit/u),
+      },
+    });
     expect(
       (
         await app.request(`https://api.test/v1/operations/${EVENT_ID}`, {
@@ -469,7 +518,7 @@ describe("Control API provider reconciliation", () => {
     expect(JSON.parse(mcp.result.content[0].text).error).toMatchObject({
       code: "reconciliation_exhausted",
       retryable: false,
-      suggested_action: policy.suggestedAction,
+      next_step: expect.stringContaining("feedback_submit"),
     });
     binding.reconcile.mockResolvedValueOnce({
       attemptId: ATTEMPT_ID,

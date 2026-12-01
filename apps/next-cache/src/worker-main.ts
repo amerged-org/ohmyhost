@@ -6,13 +6,21 @@ const CHUNK_BYTES = 1024 * 1024;
 const VALUE_BYTES = 12 * 1024 * 1024;
 const SCOPE_BYTES = 64 * 1024 * 1024;
 const MAX_ENTRIES = 8192;
+const MAX_JSON_DEPTH = 128;
+const MAX_JSON_TOKENS = 100_000;
 const MAX_TAGS = 8192;
 const MAX_BATCH = 128;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type CacheType = "cache" | "fetch" | "composable";
 type Input = Record<string, unknown>;
-type Meta = { generation: number; last_at: number; bytes: number; retired: number };
+type Meta = {
+  generation: number;
+  last_at: number;
+  bytes: number;
+  retired: number;
+  seed_fenced: number;
+};
 type Entry = { kind: "value" | "tombstone"; length: number; modified: number; generation: number };
 type Tag = {
   tag: string;
@@ -92,10 +100,33 @@ function parseGet(raw: unknown) {
   const value = record(raw, ["key", "cacheType"]);
   return { key: text(value["key"], 2048), cacheType: cacheType(value["cacheType"]) };
 }
+/** Bound the tree JSON.parse can allocate. Punctuation inside a quoted value does not count. */
+function checkJsonStructure(json: string): void {
+  let depth = 0;
+  let tokens = 0;
+  let quoted = false;
+  for (let index = 0; index < json.length; index++) {
+    const character = json[index];
+    if (quoted) {
+      if (character === "\\") index++;
+      else if (character === '"') quoted = false;
+      continue;
+    }
+    if (character === '"') quoted = true;
+    else if (character === "{" || character === "[") depth++;
+    else if (character === "}" || character === "]") depth--;
+    else if (character !== "," && character !== ":") continue;
+    if (++tokens > MAX_JSON_TOKENS || depth > MAX_JSON_DEPTH || depth < 0) invalid();
+  }
+}
+
 function parsePut(raw: unknown) {
   const value = record(raw, ["key", "cacheType", "valueJson", "expectedGeneration"]);
   const json = value["valueJson"];
-  if (typeof json !== "string" || encoder.encode(json).byteLength > VALUE_BYTES) return invalid();
+  if (typeof json !== "string" || json.length > VALUE_BYTES) return invalid();
+  const bytes = encoder.encode(json);
+  if (bytes.byteLength > VALUE_BYTES) return invalid();
+  checkJsonStructure(json);
   try {
     const parsed: unknown = JSON.parse(json);
     if (typeof parsed !== "object" || parsed === null) return invalid();
@@ -105,7 +136,7 @@ function parsePut(raw: unknown) {
   return {
     key: text(value["key"], 2048),
     cacheType: cacheType(value["cacheType"]),
-    valueJson: json,
+    bytes,
     expectedGeneration: generation(value["expectedGeneration"]),
   };
 }
@@ -216,13 +247,16 @@ export class NextCacheObject extends DurableObject<CacheBindings> {
     this.ctx.storage.sql
       .exec(`CREATE TABLE IF NOT EXISTS cache_meta(id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL,last_at INTEGER NOT NULL,bytes INTEGER NOT NULL,retired INTEGER NOT NULL CHECK(retired IN(0,1)));
       INSERT OR IGNORE INTO cache_meta VALUES(1,0,0,0,0);
+      CREATE TABLE IF NOT EXISTS cache_seed_fence(id INTEGER PRIMARY KEY CHECK(id=1));
       CREATE TABLE IF NOT EXISTS cache_entries(cache_key TEXT NOT NULL,cache_type TEXT NOT NULL,kind TEXT NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(cache_key,cache_type));
       CREATE TABLE IF NOT EXISTS cache_chunks(cache_key TEXT NOT NULL,cache_type TEXT NOT NULL,position INTEGER NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(cache_key,cache_type,position));
       CREATE TABLE IF NOT EXISTS cache_tags(tag TEXT PRIMARY KEY,generation INTEGER NOT NULL,revalidated_at INTEGER NOT NULL,stale INTEGER,expire INTEGER);`);
   }
   #meta(): Meta {
     const rows = this.ctx.storage.sql
-      .exec<Meta>("SELECT generation,last_at,bytes,retired FROM cache_meta WHERE id=1")
+      .exec<Meta>(
+        "SELECT generation,last_at,bytes,retired,EXISTS(SELECT 1 FROM cache_seed_fence) seed_fenced FROM cache_meta WHERE id=1",
+      )
       .toArray();
     if (rows.length !== 1 || rows[0] === undefined) throw new Error("NEXT_CACHE_CORRUPT");
     return rows[0];
@@ -252,7 +286,11 @@ export class NextCacheObject extends DurableObject<CacheBindings> {
       const meta = this.#meta(),
         entry = this.#entry(key, type);
       this.#active(meta);
-      if (entry === null) return { kind: "missing", generation: meta.generation };
+      if (entry === null)
+        return {
+          kind: meta.seed_fenced === 1 ? "tombstone" : "missing",
+          generation: meta.generation,
+        };
       if (entry.kind === "tombstone") return { kind: "tombstone", generation: meta.generation };
       const rows = this.ctx.storage.sql
         .exec<{
@@ -288,23 +326,71 @@ export class NextCacheObject extends DurableObject<CacheBindings> {
       };
     });
   }
+  #entryCount(): number {
+    return (
+      this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) n FROM cache_entries").toArray()[0]
+        ?.n ?? MAX_ENTRIES
+    );
+  }
+  // An absent key would otherwise serve its build-time value again after eviction or compaction.
+  #fenceSeed(): void {
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cache_seed_fence VALUES(1)");
+  }
+  #makeRoom(input: ReturnType<typeof parsePut>, bytes: number, adding: boolean): number {
+    const sql = this.ctx.storage.sql;
+    const allowedExisting = MAX_ENTRIES - Number(adding);
+    if (input.bytes.byteLength > SCOPE_BYTES) throw new Error("NEXT_CACHE_CAPACITY");
+    if (bytes <= SCOPE_BYTES && (!adding || this.#entryCount() <= allowedExisting)) return bytes;
+
+    this.#fenceSeed();
+    sql.exec(
+      "DELETE FROM cache_entries WHERE kind='tombstone' AND NOT (cache_key=? AND cache_type=?)",
+      input.key,
+      input.cacheType,
+    );
+    let entries = this.#entryCount();
+    if (bytes <= SCOPE_BYTES && entries <= allowedExisting) return bytes;
+
+    const victims: number[] = [];
+    for (const row of sql
+      .exec<{
+        id: number;
+        length: number;
+      }>(
+        "SELECT rowid id,length FROM cache_entries WHERE NOT (cache_key=? AND cache_type=?) ORDER BY modified ASC,rowid ASC",
+        input.key,
+        input.cacheType,
+      )
+      .toArray()) {
+      victims.push(row.id);
+      bytes -= row.length;
+      entries--;
+      if (bytes <= SCOPE_BYTES && entries <= allowedExisting) break;
+    }
+    if (bytes > SCOPE_BYTES || entries > allowedExisting) throw new Error("NEXT_CACHE_CAPACITY");
+
+    const ids = JSON.stringify(victims);
+    sql.exec(
+      "DELETE FROM cache_chunks WHERE (cache_key,cache_type) IN (SELECT cache_key,cache_type FROM cache_entries WHERE rowid IN (SELECT value FROM json_each(?)))",
+      ids,
+    );
+    sql.exec("DELETE FROM cache_entries WHERE rowid IN (SELECT value FROM json_each(?))", ids);
+    return bytes;
+  }
   put(raw: unknown) {
     const input = parsePut(raw),
-      bytes = encoder.encode(input.valueJson);
+      { bytes } = input;
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql,
         meta = this.#meta(),
         old = this.#entry(input.key, input.cacheType);
       this.#active(meta);
       if (meta.generation !== input.expectedGeneration) throw new Error("NEXT_CACHE_STALE_WRITE");
-      if (meta.bytes - (old?.length ?? 0) + bytes.byteLength > SCOPE_BYTES)
-        throw new Error("NEXT_CACHE_CAPACITY");
-      if (
-        old === null &&
-        (sql.exec<{ n: number }>("SELECT count(*) n FROM cache_entries").toArray()[0]?.n ??
-          MAX_ENTRIES) >= MAX_ENTRIES
-      )
-        throw new Error("NEXT_CACHE_CAPACITY");
+      const totalBytes = this.#makeRoom(
+        input,
+        meta.bytes - (old?.length ?? 0) + bytes.byteLength,
+        old === null,
+      );
       const modified = this.#advance(meta);
       sql.exec(
         "DELETE FROM cache_chunks WHERE cache_key=? AND cache_type=?",
@@ -329,11 +415,7 @@ export class NextCacheObject extends DurableObject<CacheBindings> {
         modified,
         meta.generation,
       );
-      sql.exec(
-        "UPDATE cache_meta SET bytes=?,last_at=? WHERE id=1",
-        meta.bytes - (old?.length ?? 0) + bytes.byteLength,
-        modified,
-      );
+      sql.exec("UPDATE cache_meta SET bytes=?,last_at=? WHERE id=1", totalBytes, modified);
       return { kind: "stored" as const, generation: meta.generation, lastModified: modified };
     });
   }
@@ -346,21 +428,26 @@ export class NextCacheObject extends DurableObject<CacheBindings> {
       this.#active(meta);
       if (meta.generation !== input.expectedGeneration) throw new Error("NEXT_CACHE_STALE_WRITE");
       if (meta.generation >= Number.MAX_SAFE_INTEGER) throw new Error("NEXT_CACHE_CLOCK_EXHAUSTED");
-      if (
-        old === null &&
-        (sql.exec<{ n: number }>("SELECT count(*) n FROM cache_entries").toArray()[0]?.n ??
-          MAX_ENTRIES) >= MAX_ENTRIES
-      )
-        throw new Error("NEXT_CACHE_CAPACITY");
       const now = this.#advance(meta),
         next = meta.generation + 1;
-      sql.exec("DELETE FROM cache_chunks WHERE cache_key=? AND cache_type='cache'", input.key);
-      sql.exec(
-        "INSERT INTO cache_entries(cache_key,cache_type,kind,length,modified,generation) VALUES(?,'cache','tombstone',0,?,?) ON CONFLICT(cache_key,cache_type) DO UPDATE SET kind='tombstone',length=0,modified=excluded.modified,generation=excluded.generation",
-        input.key,
-        now,
-        next,
-      );
+      const compact = meta.seed_fenced === 0 && old === null && this.#entryCount() >= MAX_ENTRIES;
+      if (compact) {
+        this.#fenceSeed();
+        sql.exec("DELETE FROM cache_entries WHERE kind='tombstone'");
+      }
+      if (old !== null)
+        sql.exec("DELETE FROM cache_chunks WHERE cache_key=? AND cache_type='cache'", input.key);
+      if (meta.seed_fenced === 1 || compact) {
+        if (old !== null)
+          sql.exec("DELETE FROM cache_entries WHERE cache_key=? AND cache_type='cache'", input.key);
+      } else {
+        sql.exec(
+          "INSERT INTO cache_entries(cache_key,cache_type,kind,length,modified,generation) VALUES(?,'cache','tombstone',0,?,?) ON CONFLICT(cache_key,cache_type) DO UPDATE SET kind='tombstone',length=0,modified=excluded.modified,generation=excluded.generation",
+          input.key,
+          now,
+          next,
+        );
+      }
       sql.exec(
         "UPDATE cache_meta SET bytes=?,last_at=?,generation=? WHERE id=1",
         meta.bytes - (old?.length ?? 0),
@@ -432,6 +519,7 @@ export class NextCacheObject extends DurableObject<CacheBindings> {
       sql.exec("DELETE FROM cache_chunks");
       sql.exec("DELETE FROM cache_entries");
       sql.exec("DELETE FROM cache_tags");
+      sql.exec("DELETE FROM cache_seed_fence");
       sql.exec(
         "UPDATE cache_meta SET retired=1,bytes=0,generation=?,last_at=? WHERE id=1",
         meta.generation + 1,

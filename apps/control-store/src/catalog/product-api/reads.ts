@@ -235,7 +235,12 @@ export async function readApiProductStatus(context: CatalogContext, raw: unknown
       LATEST,
       BLOCKING,
       RECONCILIATION,
-      `SELECT state FROM cleanup_runs WHERE organization_id=?1 AND project_id=?2 ORDER BY created_at DESC,cleanup_run_id DESC LIMIT 1`,
+      `SELECT CASE WHEN operation.state='failed' AND intent.event_type='ProjectDeletionRequestedV1'
+        AND cleanup.state IN('pending','running') THEN 'reconciliation_required' ELSE cleanup.state END AS state
+        FROM cleanup_runs cleanup JOIN operations operation USING(organization_id,project_id,operation_id)
+        LEFT JOIN product_command_intents intent USING(organization_id,project_id,operation_id)
+        WHERE cleanup.organization_id=?1 AND cleanup.project_id=?2
+        ORDER BY cleanup.created_at DESC,cleanup.cleanup_run_id DESC LIMIT 1`,
       `SELECT hostname,state FROM paid_project_domains WHERE organization_id=?1 AND project_id=?2 AND state NOT IN('deleted','displaced') ORDER BY hostname`,
     ].map((sql) => ({ sql, parameters })),
   ]);

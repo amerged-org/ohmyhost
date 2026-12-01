@@ -1,18 +1,27 @@
 ---
 name: ohmyhost-deploy
-description: Develop, version, preview and publish an application with ohmyho.st from a local checkout or a connected native chat. Reuse the saved project and source, select managed source or GitHub only when needed, and switch an existing project only on request. From a native chat, also set private application secrets with a one-hour link that needs no sign-in. Use troubleshooting for a stuck deployment.
+description: Develop and version an application with ohmyho.st, open a private live preview, apply the app's database changes where the user chooses, and deploy or publish on request from a local checkout or a connected native chat. Reuse the saved project and source; an unbound local checkout is published as it is, without GitHub, and GitHub is the later step for deployment on every push. Switch an existing project only on request. Set private application secrets with a 24-hour link that needs no sign-in, from a native chat or from a local agent whose customer has no terminal. Use troubleshooting for a stuck deployment.
 ---
 
 # Develop and deploy an app
 
+Use the [customer voice](../ohmyhost-get-started/references/customer-voice.md) in replies.
+
+Anyone can read the [ohmyho.st platform source](https://github.com/amerged-org/ohmyhost) to trace a build or deployment, and the [managed PostgreSQL source](https://github.com/amerged-org/cloudflare-postgres) to trace a database change. Your app’s code stays in your project.
+
 Read available MCP tool schemas or installed CLI help. Complete access with
-**ohmyhost-get-started**, preserving the user's selected account, organization and project.
-Keep explanations in the user's language; users need app versions, a preview and a working
-address, not the storage provider's implementation details.
+**ohmyhost-get-started**, preserving the user's selected account, workspace and project.
+
+## Show the app to the user
+
+Follow the [preview workflow](references/preview.md) for every plan, before deploying.
+For a request to build or edit, the preview is the first handoff.
 
 ## Select the source once
 
 The saved project binding and `source_get` determine how to continue an existing application.
+When opening a preview of a new starter, use `preview_open` to wait for its initialization.
+When preparing a source edit, follow `source_get` polling guidance and keep the original initialization.
 Reuse them before interpreting local Git remotes. Never silently replace a source because the
 agent changed, a checkout was cloned, or a GitHub remote is missing on this computer.
 For generation-aware inspection, initialization, commits or a source switch, request
@@ -20,22 +29,100 @@ For generation-aware inspection, initialization, commits or a source switch, req
 the opt-in returns the exact source connection and generation. Managed source already includes
 those guards in either view. `ohmyhost source status` opts in for the local source workflow.
 
-| Situation                                                           | Continue with                                                |
-| ------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Existing managed binding                                            | Managed source on that project                               |
-| Existing GitHub binding                                             | **ohmyhost-deploy-github**                                   |
-| Explicit request to use GitHub                                      | **ohmyhost-deploy-github**, including GitHub setup if needed |
-| Explicit request to store/deploy directly with ohmyho.st            | Managed source                                               |
-| New application developed entirely in native chat                   | Managed source                                               |
-| Unbound local checkout with a selected GitHub remote                | **ohmyhost-deploy-github**                                   |
-| Unbound local checkout without GitHub and no explicit source choice | Ask once: "Keep versions with ohmyho.st, or set up GitHub?"  |
+| Situation                                                | Continue with                                                |
+| -------------------------------------------------------- | ------------------------------------------------------------ |
+| Existing managed binding                                 | Managed source on that project                               |
+| Existing GitHub binding                                  | **ohmyhost-deploy-github**                                   |
+| Explicit request to use GitHub                           | **ohmyhost-deploy-github**, including GitHub setup if needed |
+| Explicit request to store/deploy directly with ohmyho.st | Managed source                                               |
+| New application developed entirely in native chat        | Managed source                                               |
+| Unbound local checkout, nothing else said                | Save and preview the working directory as it is              |
 
-A local `.git` directory may belong to a non-GitHub host or have no remote. A copied GitHub
-remote alone does not override the saved project binding. If the existing source conflicts
+Save an unbound checkout as it is whether or not it has a GitHub remote and whether or
+not the workspace has a GitHub installation; a remote can be a local Git proxy or another host,
+and a copied GitHub remote alone neither overrides a saved binding nor sends the checkout to
+GitHub. GitHub is the later step, for deployment on every push. If the existing source conflicts
 with an explicit new choice, use the source-switch flow after its concrete effects are reviewed.
 The direct managed route requires neither GitHub signup nor a copied platform/device token.
 
+## Local checkout: first deployment
+
+Decide first whether this checkout is bound, before anything is created.
+`ohmyhost source inspect` shows only the local Git state and unfinished publications; it does not
+show a binding. The link is read by any project command that leaves out `--project`:
+
+```
+ohmyhost whoami --json
+ohmyhost project status --json
+ohmyhost project list --json
+```
+
+- `project status` answers with a project: the checkout is bound. Continue that project with the
+  source its `source` field names; do not create one.
+- It answers that several links match: ask the customer once which workspace is meant.
+- It answers `invalid_command`: there is no usable local link, either none or one that cannot be
+  read. A new container has none even for an app that exists. Read the whole project list,
+  following `next_cursor` with `--cursor` until there is none.
+  - The workspace has no project: this is a new app. Go on with the commands below.
+  - The workspace has projects: nothing is created silently. If exactly one project carries the
+    name the customer gave, or exactly one has this checkout's repository as its saved source
+    (`ohmyhost source status --project PROJECT_ULID --json`), continue that project and say so.
+    If several match, or none, use recognizable app names to ask which project is meant or
+    whether this is a new app, before anything is published or deployed.
+
+For an unbound checkout, create the project and save its first version in this order:
+
+```
+ohmyhost project create --organization ORGANIZATION_ULID --name NAME --region eu --idempotency-key KEY --json
+ohmyhost operation get OPERATION_ULID --json
+ohmyhost init --dry-run --region eu --json
+ohmyhost init --region eu --json
+ohmyhost source publish --project PROJECT_ULID --mode initialize --expected-source-generation 0 --message "Initial version" --idempotency-key KEY --wait --json
+ohmyhost project status --project PROJECT_ULID --json
+```
+
+- `project create` answers `accepted`; read its operation until it succeeds.
+- `--organization` may be omitted when exactly one workspace is visible. Set it when choosing among several workspaces.
+- `--idempotency-key` on project creation is optional. Keep a key for safe retries. A retry without one may create another project.
+- An existing `ohmyhost.yaml` is kept: only analyse it with `--dry-run`, and run the second `init` only when there is none.
+- The region is the customer's one answer (`eu` or `us`) and goes to `project create` and `init`. Free starts with Prod only. Paid includes Dev with protected access by default. Data mode defaults to shared. Public Dev is `ohmyhost project dev-access mode --project PROJECT_ULID --mode public --idempotency-key KEY --yes --json`; isolated data is the confirmed flow of **ohmyhost-deploy-github**, starting with `ohmyhost project data plan --project PROJECT_ULID --change isolate_prod_keeps_data --json`.
+- Every `--idempotency-key` is 1 to 128 characters of letters, digits and `.`, `_`, `:`, `-`; any other key answers `invalid_command` without saying why.
+- A first publication is generation 0 without a connection. Later ones take the generation and connection from `ohmyhost source status --project PROJECT_ULID --json`.
+- A publication that is still pending is finished with `ohmyhost source publish complete`, below.
+- The commit to deploy is `receipt.commit_sha` of the publication.
+- Stop before the upload on `application_root_ambiguous` (ask once which root) and on a snapshot over 2 MiB a file, 8 MiB in total or 2,000 files, or with a symbolic link. Explain what exceeds the limit and ask the customer how to go on; do not promise that the GitHub route takes the same checkout, because it has limits of its own.
+- Once the source save succeeds, choose the environment using the [preview workflow](references/preview.md).
+  Open and check the preview, then give the customer its link. On Free use `--environment prod`.
+  On Paid with Dev, use `--environment dev`.
+
+```sh
+ohmyhost project preview open --project PROJECT_ULID --environment prod --json
+```
+
+For a requested deployment, deploy the version from the source receipt after the preview
+handoff. Use `--environment dev` for the Paid Dev site, or `--environment prod` for the live site.
+
+```sh
+ohmyhost deploy --project PROJECT_ULID --commit COMMIT_SHA --environment prod --idempotency-key KEY --yes --wait --json
+```
+
+Verify the deployed address and the main app action through the site access available to you.
+For a data app, use the [published-site save check](references/preview.md).
+
+An app that needs private values has two routes, and the value never enters chat, arguments, files or logs. `ENVIRONMENT_ULID` is the Dev or Prod environment ID from `ohmyhost project status --project PROJECT_ULID --json`; Prod has its own secrets and none is copied from Dev.
+
+- The customer has no terminal (a cloud session, a container, a chat client with local tools): create a protected form for one to ten distinct names with `ohmyhost secret form create --project PROJECT_ULID --environment ENVIRONMENT_ULID --names NAME_ONE,NAME_TWO --json` (tool `secret_form_request`). Give the customer its `url` as the last line of the reply, with nothing after it, and keep it out of files and notes. The link needs no sign-in, is single use and is valid for 24 hours; the customer types the values in the form. Then read `ohmyhost secret form status REQUEST_ID --project PROJECT_ULID --environment ENVIRONMENT_ULID --json` (tool `secret_form_status`): `saved` means every name is set, `pending` means the customer has not saved yet, and `expired` or `incomplete` (with the names that are `failed` or `unconfirmed`) needs a new form for those names. The form needs `secrets:write`: a revoked token, an ended session or a lost permission ends the link, and `ohmyhost logout` does not.
+- The customer is at a terminal: one command per secret, with the value on standard input:
+
+```
+printf '%s' "$SECRET_VALUE" | ohmyhost secret set NAME --project PROJECT_ULID --environment ENVIRONMENT_ULID --idempotency-key KEY --stdin --json
+```
+
+A chat with the remote tools uses `secret_input_request` instead.
+
 ## Local managed checkout
+
+To develop or test locally against real hosted Dev/Prod resources (`pnpm dev`, Vitest, `ohmyhost dev --edge`, local crons and signed webhook replay) before saving a version, follow the [local development guide](../ohmyhost-build-portable-app/references/local-development.md) (<https://docs.ohmyho.st/local-development>).
 
 Run the installed source/deploy help and inspect the repository with `ohmyhost init --dry-run
 --json`. Resolve real framework/configuration blockers through **ohmyhost-build-portable-app**;
@@ -54,16 +141,16 @@ application manifest, uploads the changed blobs and commits
 the completed tree. Preserve executable bits. Exclude credentials, `.env` files, local caches,
 dependency directories and build outputs. Do not require `git push` to GitHub for this route.
 Save the returned project/source binding; the accepted server commit identifies the version
-to plan and deploy. An upload is not itself a successful build or publication.
+to preview. Follow the [preview workflow](references/preview.md), then plan and deploy that saved version
+when the customer requested it.
 
 If publication is pending, poll its saved `operation_get` and then run
 `ohmyhost source publish complete --project ULID --directory PATH --operation ULID --json`
 under the same login. This confirms the persisted version and finishes the local binding.
-If `operation_get` reports `managed_source_dispatch_failed`, the platform ended that publication
-because its dispatch never completed. Read `source_get` to confirm whether the change landed, then
-submit the change again with a new idempotency key if it did not.
+A terminal `managed_source_dispatch_failed` ends that publication. Read `source_get` to check its
+current commit. If the intended change is still missing, use fresh source guards and a new key.
 Resume a pending upload from `source inspect`'s `pending_publications`; preserve its operation
-and key. Completing an already authorized publication needs no second routing question.
+and key.
 
 | Local task                               | Installed command                                                                                                 |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -93,24 +180,31 @@ This workflow needs the authenticated remote tools; it has no local filesystem o
 dependency. Verify the connected account and workspace using the get-started Skill before project actions.
 
 1. Reuse the chosen project via `project_list`/`project_get` and read `project_context_get`. For a new
-   app, use `project_create` with its approved organization, name, region, data mode and, when
-   Dev is included, its access mode, `source_provider: "managed"` and the intended `template`. Choose `vite-react`
-   for a basic web app, or `empty` for a specifically chosen supported stack. Preserve an
-   existing project's region and data; do not infer region from an
-   agent's IP. Dev and Prod are created by default; set `include_development_environment: false`
-   only for an explicitly requested Prod-only project, and use `project_development_add` to add
-   Dev later. Both shared and isolated data allow a direct Prod deployment. Shared data means
+   app, use `project_create` with a name, `source_provider: "managed"` and the intended `template`.
+   Omit `organization_id` when exactly one workspace is visible, or use the chosen workspace's ID.
+   Keep an `idempotency_key` for safe retries. A retry without a key may create another project.
+   Choose `vite-react` for a starter (it supplies a finished lockfile; add packages by editing `package.json` only.
+   Preview and build can update the pnpm lockfile when every saved dependency pin can be preserved), or
+   `empty` for a specifically chosen supported stack whose lockfile you save yourself. Use the
+   chosen region and keep an existing project's region and data. Free projects start with Prod only.
+   Paid projects include protected Dev by default. On Paid, set `include_development_environment: false`
+   to start with Prod only, or use `project_development_add` to add Dev later.
+   Both shared and isolated data allow a direct Prod deployment. Shared data means
    database migrations and writes also affect Dev when it exists; isolated environments incur
    separate database usage.
-2. Follow the accepted project operation, then read `source_get` with `include_binding: true` until its managed source is
+2. To show the starter, call `preview_open` with the returned `project_id` and follow the
+   [preview workflow](references/preview.md). It waits for managed source and tells you when to open again.
+   Continue with source changes when saving the user's own app code. For that workflow, follow the accepted
+   project operation, then read `source_get` with `include_binding: true` until its managed source is
    `ready` and has a persisted commit. Creation queues source initialization after the project
    is provisioned; a completed project operation can still have `source.status: "pending"`.
    Keep polling that source rather than starting a duplicate initialization. A `failed` source
    needs its recorded failure diagnosed. When `initialization_operation_id` is returned, follow
-   that actual child operation with `operation_get`; otherwise use the returned
+   that child operation with `operation_get`. Otherwise use the returned
    `initialization_error_code`. An `authorization_changed` failure needs the current account, role and token access checked through **ohmyhost-get-started** before retrying the source action.
-   A `managed_source_dispatch_failed` failure means the platform ended the queued initialization before it ran, so no
-   child publication exists. Reread `source_get` to confirm the source is still unbound, then `source_initialize` may create the explicitly chosen template again with a new key.
+   If initialization ends with `managed_source_dispatch_failed`, read the current source and follow any
+   returned child operation. If the source is still unbound and no initialization is pending, use
+   `source_initialize` with the explicitly chosen template and a new key.
    For an existing project with no source and no pending
    initialization, `source_initialize` can create the explicitly chosen template under the
    current generation and a saved key. Observe that accepted operation and reread `source_get`
@@ -126,48 +220,63 @@ dependency. Verify the connected account and workspace using the get-started Ski
    the returned executable flags when editing existing files. Reuse the idempotency key after an uncertain
    response. If another chat advanced the source, read the current version and reconcile the
    changes; never force-overwrite the other chat's work. Follow each accepted source operation
-   to success, then read `source_get` for its persisted commit before planning a build.
+   to success, then read `source_get` for its persisted commit.
    Source generation changes when a binding is initialized or switched, not on every commit;
    concurrent edits are guarded by the expected commit. Copy both guards from current state.
    A change batch accepts at most 2 MiB of decoded content. For a complete atomic tree or
    related edits larger than that batch, use the remote upload flow below rather than
    splitting one intended version into several unrelated commits.
-4. Use `source_versions` and `source_diff` to inspect saved work. `source_restore` creates a
+4. After the source save succeeds, follow the [preview workflow](references/preview.md).
+   Open the saved app, wait for readiness and give the customer the preview link first.
+   For data apps, explain when saving works and use the [database setup workflow](references/database-setup.md)
+   when it applies. Deploy only when the user requests a deployment.
+
+5. Use `source_versions` and `source_diff` to inspect saved work. `source_restore` creates a
    new version from the selected earlier commit under the same revision guards; it does not
    delete history or roll back database migrations. Observe its accepted operation before
    reading the resulting current commit.
-5. Set required application credentials with one `secret_input_request` for the chosen project and
-   environment. Pass up to ten distinct secret names in `names` and give the single `url` to the
-   person who sets the values. The page needs no sign-in and has Dice, Copy and Show/Hide buttons
-   for each field. One valid Save consumes the link. It expires after one hour. Use
+6. Set credentials required for the authorized deployment with one `secret_input_request` for the
+   chosen project and environment. Pass up to ten distinct secret names in `names` and give the
+   single `url` to the person who sets the values. The page needs no sign-in and has Dice, Copy and Show/Hide buttons
+   for each field. One valid Save consumes the link. It expires after 24 hours. Use
    `connection_status` for the result by name. Request a fresh link for failed names and confirm
    unconfirmed writes before retrying them. Keep the link private and values out of source, chat and
    tool arguments.
-6. Call `deployment_plan` for the exact accepted commit and the requested environment (`dev` for
-   a preview or `prod` for a direct production deployment); review its
-   real costs/effects within the user's existing authorization, then `deployment_create` with
+7. Deploy or publish when the user asks for that action; "deploy", "publish" and "go live" each ask for it.
+   Call `deployment_plan` for the exact accepted commit and the requested environment (`dev` for
+   the Paid-only Dev site or `prod` for the live site). With no Dev, omitting the environment selects Prod.
+   For `auth.provider: omh-native`,
+   `native_auth_launch_unavailable` means the project needs rollout approval from ohmyho.st.
+   Preserve the current project and saved commit. Once approval is confirmed, plan the commit again. Review its
+   real costs and effects, then `deployment_create` with
    the plan and one saved key. Follow the same `operation_get` until its terminal state; use
    `deployment_get` and `deployment_logs` for diagnosis. A running operation is not a reason
    to start another build. A workspace has at most four open builds: `build_capacity_reached` (429)
    means wait for one to finish, then start the deployment again with a new key.
-7. Read `project_status` for the selected URL. For Dev, check its access mode: public Dev opens directly. For
-   protected Dev, give the user the private reusable `share_url` from
-   `project_dev_share_link_get`. To inspect it as the agent, use `project_dev_access_create`
-   and open its one-time `redeem_url`; do not issue another ticket while the first is unused. A repeated request revokes the unused ticket, and a key does not replay it.
-   Then verify the clean preview URL; for a direct Prod deployment verify the Prod URL instead.
+8. After a successful Prod deployment, verify and share the public URL from the operation.
+   Use `project_status` when you need to check the deployed version or find the Dev address.
+   For protected Dev, inspect the site with `project_dev_access_create` and its one-time
+   `redeem_url`; an agent without a browser reports what it could not inspect and gives the
+   private `share_url` only when the user asks for the deployed Dev site. Do not issue another
+   ticket while the first is unused. A repeated request revokes the unused ticket, and a key
+   does not replay it.
+   Open a public Dev site or direct Prod deployment at its deployed address for verification.
+   For a data app, follow the [published-site save check](references/preview.md) at that address.
    Keep these entry links out of notes, source and logs.
    Verify the app's meaningful
    interaction, expected content and any requested data flow before calling it ready. If the
-   chat cannot inspect the preview, say exactly what remains unverified and keep the same project.
-8. If step 6 already deployed to Prod, verify that operation and do not create another deployment.
+   chat cannot inspect the site, say exactly what remains unverified and keep the same project.
+9. If step 7 already deployed to Prod, verify that operation and do not create another deployment.
    Otherwise publish only when requested and authorized by the current role and token. Use
    `promotion_plan` then `deployment_promote` for the verified Dev deployment, including the
    exact ETag, confirmation and idempotency guards. Alternatively plan an exact commit into
    Prod when that is the requested route, including with shared data. Prod needs its own secret inputs;
-   they are not copied from Dev. Poll the accepted operation and verify the public result.
+   they are not copied from Dev. Poll the accepted operation and verify the public result,
+   including the save check for a data app.
 
-Return the project's working address, exact commit and verification result, plus any required
-user action. Do not claim a plugin installation, finished OAuth page, saved commit or accepted
+Report the deployment verification result and any required user action. For a requested Prod
+deployment or publication, give the verified public address. To show the app, use the live preview
+handoff above. Do not claim a plugin installation, finished OAuth page, saved commit or accepted
 deployment proves that the app is live.
 
 ## Save a complete tree in native chat
@@ -201,8 +310,10 @@ no pending initialization.
    finalize key. Use `source_switch` only for switch mode, as described below.
 4. Observe the same `operation_get` and `source_upload`. Require operation `succeeded`
    and receipt `state: "committed"` before treating the receipt's own `commit_sha` as saved.
-   A sealed receipt can already name an unpushed candidate; it is not deployable proof.
-   Current main can later advance, so keep this operation's own committed SHA for its build.
+   The service continues checking a sealed candidate even if the original chat disconnects.
+   Follow its existing operation. If you repeat the source mutation to wake processing, keep its
+   original arguments and key. For finalization, retain the same complete manifest, generation,
+   operation ID and finalize key. Build from the committed SHA returned for that operation.
 
 `source_upload` reports state, original generation/parent, expiry and commit; it is not a
 file inventory. Recover a lost blob receipt by repeating identical `source_blob_put`
@@ -244,3 +355,5 @@ operation/idempotency key. Read `source_get` after completion before planning th
 Rollback, deletion, data-mode changes and domain/mail changes retain their own reviewed plans
 and scopes. Use the existing deployment, database and domains Skills as appropriate; switching
 source alone authorizes none of them.
+
+Skill release 0.1.93. Compare it with the version at <https://ohmyho.st/client-release.json>. If your copy is older, refresh the installed Skill or plugin before following its instructions.

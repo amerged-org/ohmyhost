@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import worker, { gatewayFromEnvironment } from "../src/worker-main.js";
+vi.mock("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {
+    constructor(
+      protected readonly ctx: unknown,
+      protected readonly env: unknown,
+    ) {}
+  },
+}));
+import worker, { AiLocalBridgeEntrypoint, gatewayFromEnvironment } from "../src/worker-main.js";
 import {
   answer,
   bodyOf,
@@ -185,5 +193,40 @@ describe("scheduled", () => {
     expect(warn).toHaveBeenCalledWith(
       JSON.stringify({ event: "ai_gateway_sweep", outcome: "sweep_failed" }),
     );
+  });
+});
+
+describe("AiLocalBridgeEntrypoint", () => {
+  it("answers 503 when unconfigured and proxies trusted local calls with jurisdiction and settlement", async () => {
+    const scope = scopeOf("any");
+    const unconfigured = new AiLocalBridgeEntrypoint(
+      fakeContext() as never,
+      environment({ ORQ_API_KEY: undefined }),
+    );
+    expect(
+      (
+        await unconfigured.fetchTrusted(
+          new Request("https://ai.test/v1/chat/completions", { method: "POST" }),
+          scope,
+        )
+      ).status,
+    ).toBe(503);
+
+    vi.stubGlobal("fetch", async () => answer(JSON.stringify({ id: "chat-local" }), "trace-local"));
+    const core = new FakeCore();
+    const ctx = fakeContext();
+    const bridge = new AiLocalBridgeEntrypoint(ctx as never, environment({ AI_RUNTIME: core }));
+    const res = await bridge.fetchTrusted(
+      new Request("https://ai.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: HAIKU, messages: [{ role: "user", content: "Hi" }] }),
+      }),
+      scope,
+    );
+    expect(res.status).toBe(200);
+    await res.text();
+    await ctx.drain();
+    expect(core.settleCalls).toHaveLength(1);
   });
 });

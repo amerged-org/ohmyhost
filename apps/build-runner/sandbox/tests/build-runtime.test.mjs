@@ -19,6 +19,9 @@ import {
   FrameworkVersionRefusal,
   createBuildArtifactArchive,
   createBuildFailureExcerpt,
+  diagnoseInstallOutput,
+  installFailureLine,
+  installFrozenDependencies,
   createDependencyInventory,
   createOpenNextPlatformConfig,
   createNextPlatformConfig,
@@ -32,7 +35,8 @@ import {
   finalizeFunctionsWorkerOutput,
   finalizeViteCompanionOutput,
   copyBuildOutputFile,
-  packageBuildArtifact,
+  packageBuildArtifact as packageArtifact,
+  installedLockfileEvidence,
   packagingFailureLine,
   populateNextStaticCache,
   PackagingLimitError,
@@ -72,6 +76,18 @@ function temporaryDirectory() {
   return directory;
 }
 
+function packageBuildArtifact(options) {
+  return packageArtifact({
+    ...options,
+    installedLockfile:
+      options.installedLockfile ??
+      installedLockfileEvidence(
+        options.applicationRoot,
+        readPackageManagerReceipt(options.packageManagerReceiptPath),
+      ),
+  });
+}
+
 function tarEntry(entryPath, type = "0", body = Buffer.from("x")) {
   const header = Buffer.alloc(512);
   header.write(entryPath, 0, 100, "utf8");
@@ -89,6 +105,209 @@ function tarEntry(entryPath, type = "0", body = Buffer.from("x")) {
   return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
 }
 
+test("updates only pnpm drift and refuses any change to saved pins", async () => {
+  const pnpmOutdated =
+    '\u2009ERR_PNPM_OUTDATED_LOCKFILE\u2009 Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date with <ROOT>/package.json\n\n  Failure reason:\n  specifiers in the lockfile don\'t match specifiers in package.json:\n* 1 dependencies were added: react-router-dom@^7.9.0\n';
+  const npmOutdated =
+    "npm error code EUSAGE\nnpm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync.\nnpm error Missing: is-odd@3.0.1 from lock file\n";
+  const pnpmMissing =
+    " ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/@scope%2Fnot-a-package: Not Found - 404\n\nThis error happened while installing a direct dependency of /work\n";
+  const pnpmVersion =
+    " ERR_PNPM_NO_MATCHING_VERSION  No matching version found for left-pad@>=99.0.0 <100.0.0 while fetching it from https://registry.npmjs.org/\n";
+  const npmMissing =
+    "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/not-a-package - Not found\n";
+  const npmVersion =
+    "npm error code ETARGET\nnpm error notarget No matching version found for left-pad@>=99.0.0 <100.0.0.\n";
+  assert.deepEqual(diagnoseInstallOutput("pnpm", pnpmOutdated), { kind: "lockfile_outdated" });
+  assert.deepEqual(diagnoseInstallOutput("npm", npmOutdated), { kind: "lockfile_outdated" });
+  assert.deepEqual(
+    diagnoseInstallOutput(
+      "yarn",
+      "YN0028: The lockfile would have been modified by this install, which is explicitly forbidden.",
+    ),
+    { kind: "lockfile_outdated" },
+  );
+  assert.deepEqual(
+    diagnoseInstallOutput("bun", "error: lockfile had changes, but lockfile is frozen"),
+    { kind: "lockfile_outdated" },
+  );
+  assert.deepEqual(diagnoseInstallOutput("pnpm", pnpmMissing), {
+    kind: "package_not_found",
+    package: "@scope/not-a-package",
+  });
+  assert.deepEqual(diagnoseInstallOutput("pnpm", pnpmVersion), {
+    kind: "version_not_found",
+    package: "left-pad",
+    range: ">=99.0.0 <100.0.0",
+  });
+  assert.deepEqual(diagnoseInstallOutput("npm", npmMissing), {
+    kind: "package_not_found",
+    package: "not-a-package",
+  });
+  assert.deepEqual(diagnoseInstallOutput("npm", npmVersion), {
+    kind: "version_not_found",
+    package: "left-pad",
+    range: ">=99.0.0 <100.0.0",
+  });
+  assert.equal(installFailureLine("pnpm", { kind: "lockfile_outdated" }), null);
+  assert.deepEqual(diagnoseInstallOutput("pnpm", "ERR_PNPM_FETCH_503 registry unavailable"), {
+    kind: "failed",
+  });
+  assert.match(
+    installFailureLine("pnpm", { kind: "package_not_found", package: "not-a-package" }),
+    /package "not-a-package" is not in the npm registry/u,
+  );
+  assert.match(
+    installFailureLine("npm", { kind: "version_not_found", package: "left-pad", range: "99.0.0" }),
+    /no version of "left-pad" matches "99.0.0"/u,
+  );
+  for (const manager of ["npm", "yarn", "bun"])
+    assert.match(
+      installFailureLine(manager, { kind: "lockfile_outdated" }),
+      /updates lockfiles only for pnpm apps.*commit the updated lockfile/u,
+    );
+  assert.equal(installFailureLine("pnpm", { kind: "failed" }), null);
+
+  const cwd = temporaryDirectory();
+  const lockfile = path.join(cwd, "pnpm-lock.yaml");
+  const saved =
+    "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-original}\n\nsnapshots:\n  a@1.0.0: {}\n";
+  const updated = saved
+    .replace("packages:", "      b:\n        specifier: 2.0.0\n        version: 2.0.0\n\npackages:")
+    .replace("snapshots:", "  b@2.0.0:\n    resolution: {integrity: sha512-new}\n\nsnapshots:")
+    .concat("  b@2.0.0: {}\n");
+  fs.writeFileSync(
+    path.join(cwd, "package.json"),
+    JSON.stringify({ dependencies: { a: "1.0.0", b: "2.0.0" } }),
+  );
+  const argv = ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile"];
+  const simulate = async (manager, output, update, retry = 0) => {
+    const calls = [];
+    fs.writeFileSync(lockfile, saved);
+    const status = await installFrozenDependencies(manager, argv, {
+      cwd,
+      log: false,
+      run: async (command) => {
+        calls.push(command);
+        if (calls.length === 1) return { code: 1, output };
+        if (command.includes("--lockfile-only")) {
+          fs.writeFileSync(lockfile, update);
+          return { code: 0, output: "" };
+        }
+        return { code: retry, output: "" };
+      },
+    });
+    return { status, calls, lockfileText: fs.readFileSync(lockfile, "utf8") };
+  };
+  for (const unrelated of [
+    "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH Cannot proceed",
+    "ERR_PNPM_FETCH_503 registry unavailable (ERR_PNPM_OUTDATED_LOCKFILE)",
+  ]) {
+    assert.deepEqual(await simulate("pnpm", unrelated, updated), {
+      status: 1,
+      calls: [argv],
+      lockfileText: saved,
+    });
+  }
+  assert.deepEqual(await simulate("npm", npmOutdated, updated), {
+    status: 20,
+    calls: [argv],
+    lockfileText: saved,
+  });
+  const recovered = await simulate("pnpm", pnpmOutdated, updated);
+  assert.equal(recovered.status, 0);
+  assert.equal(recovered.lockfileText, updated);
+  assert.equal(recovered.calls.length, 3);
+  assert.deepEqual(recovered.calls[1].slice(0, 6), [
+    "pnpm",
+    "install",
+    "--ignore-scripts",
+    "--ignore-pnpmfile",
+    "--lockfile-only",
+    "--no-frozen-lockfile",
+  ]);
+  assert.deepEqual(recovered.calls[2].slice(0, argv.length), argv);
+  assert.ok(recovered.calls[1].includes("--config.@amerged:registry=https://registry.npmjs.org/"));
+  for (const refused of [
+    updated.replace("sha512-original", "sha512-changed"),
+    updated.replace("  a@1.0.0: {}\n", ""),
+    updated.replace("specifier: 1.0.0", "specifier: 9.0.0"),
+    updated.replace("version: 1.0.0", "version: 9.0.0"),
+  ]) {
+    const result = await simulate("pnpm", pnpmOutdated, refused);
+    assert.equal(result.status, 22);
+    assert.equal(result.calls.length, 2);
+    assert.equal(result.lockfileText, saved);
+  }
+  assert.equal((await simulate("pnpm", pnpmOutdated, updated, 1)).lockfileText, saved);
+
+  // The code at the start of real process output survives when the specifier diff fills the tail.
+  fs.writeFileSync(lockfile, saved);
+  const command = [
+    process.execPath,
+    "-e",
+    `
+    const fs = require("node:fs");
+    if (process.argv.includes("--lockfile-only")) fs.writeFileSync("pnpm-lock.yaml", ${JSON.stringify(updated)});
+    else if (fs.readFileSync("pnpm-lock.yaml", "utf8") !== ${JSON.stringify(updated)}) {
+      process.stdout.write(${JSON.stringify(pnpmOutdated)} + "dependency mismatch\\n".repeat(5000));
+      process.exitCode = 1;
+    }
+  `,
+    "--",
+    "--frozen-lockfile",
+  ];
+  assert.equal(await installFrozenDependencies("pnpm", command, { cwd, log: false }), 0);
+  assert.equal(fs.readFileSync(lockfile, "utf8"), updated);
+
+  const fixture = staticPackageFixture();
+  const installCommand = "npm ci --ignore-scripts";
+  const buildCommand = "npm run build";
+  fs.rmSync(path.join(fixture.site, "pnpm-lock.yaml"));
+  fs.writeFileSync(
+    path.join(fixture.site, "package.json"),
+    JSON.stringify({
+      packageManager: "npm@11.6.0",
+      scripts: { build: "vite build" },
+    }),
+  );
+  fs.writeFileSync(path.join(fixture.site, "package-lock.json"), "unused npm lockfile");
+  const effective = path.join(fixture.site, "npm-shrinkwrap.json");
+  fs.writeFileSync(effective, "lockfile npm actually used");
+  fs.rmSync(fixture.packageManagerReceiptPath);
+  const inventory = path.join(fixture.site, ".ohmyhost-resolved-dependencies.json");
+  fs.rmSync(inventory);
+  writePackageManagerReceipt({
+    applicationRoot: fixture.site,
+    installCommand,
+    buildCommand,
+    outputPath: fixture.packageManagerReceiptPath,
+  });
+  fs.writeFileSync(inventory, "[]\n");
+  const installedLockfile = installedLockfileEvidence(
+    fixture.site,
+    readPackageManagerReceipt(fixture.packageManagerReceiptPath),
+  );
+  fs.writeFileSync(effective, "rewritten by a customer build command");
+  const artifact = packageBuildArtifact({
+    applicationRoot: fixture.site,
+    bundleRoot: fixture.bundle,
+    dependencyEvidencePath: ".ohmyhost-resolved-dependencies.json",
+    packageManagerReceiptPath: fixture.packageManagerReceiptPath,
+    installedLockfile,
+    environment: {
+      ...fixture.environment,
+      INSTALL_COMMAND: installCommand,
+      BUILD_COMMAND: buildCommand,
+    },
+  });
+  assert.equal(artifact.lifecycleEvidence.frozenInstall.lockfile, "npm-shrinkwrap.json");
+  assert.equal(
+    artifact.lifecycleEvidence.frozenInstall.lockfileSha256,
+    createHash("sha256").update("lockfile npm actually used").digest("hex"),
+  );
+});
+
 test("keeps the G005 build runtime custody, Next overlay, and package-manager defects in one table", () => {
   fs.mkdirSync("/tmp/ohmyho", { recursive: true });
   const output = "/tmp/ohmyho/user-build.sh";
@@ -104,10 +323,9 @@ test("keeps the G005 build runtime custody, Next overlay, and package-manager de
   ]) {
     assert.ok(body.includes(command));
   }
-  // Every package manager leaves node_modules for the installed framework version check.
   assert.match(
     body,
-    /\nexport YARN_NODE_LINKER=node-modules\n(?:#[^\n]*\n)*case "\$package_manager:\$INSTALL_COMMAND" in\n/u,
+    /if test "\$2" = "install"; then\n {2}case "\$package_manager:\$INSTALL_COMMAND" in/u,
   );
   assert.match(body, /NEXT_PRIVATE_STANDALONE=true/u);
   assert.match(body, /next-open-next-config \.ohmyhost-open-next\.config\.ts/u);
@@ -128,7 +346,7 @@ test("keeps the G005 build runtime custody, Next overlay, and package-manager de
   assert.match(body, /\/opt\/ohmyhost-platform\/bin\/corepack/u);
   assert.match(
     body,
-    /pnpm_config_package_import_method=copy \/opt\/ohmyhost-platform\/bin\/corepack "pnpm@\$package_manager_version" install --frozen-lockfile --ignore-scripts --config\.package-import-method=copy/u,
+    /\/opt\/ohmyhost-platform\/bin\/corepack "pnpm@\$package_manager_version" install --frozen-lockfile --ignore-scripts --ignore-pnpmfile --config\.package-import-method=copy/u,
   );
   assert.doesNotMatch(body, /\s--package-import-method(?:=|\s)/u);
   assert.match(
@@ -1745,10 +1963,59 @@ test("creates the fixed provider-free TanStack Wrangler input before the custome
   assert.deepEqual(config, {
     $schema: "./node_modules/wrangler/config-schema.json",
     name: "ohmyhost-platform-tanstack-build",
-    main: "@tanstack/react-start/server-entry",
+    main: "virtual:tanstack-start-server-entry",
     compatibility_date: "2026-08-21",
     compatibility_flags: ["nodejs_compat"],
   });
+  for (const [extension, source] of [
+    ["jsonc", '{ /* local development */ "main": "./src/worker.ts", "routes": ["dev.test/*"], }'],
+    ["json", '{"main":"./src/worker.ts","vars":{"DEV_ONLY":"ignored"}}'],
+    ["toml", 'main = "./src/worker.ts"\n[vars]\nDEV_ONLY = "ignored"\n'],
+  ]) {
+    const custom = staticPackageFixture();
+    fs.mkdirSync(path.join(custom.site, "src"));
+    fs.writeFileSync(path.join(custom.site, "src", "worker.ts"), "export default {};\n");
+    const sourceConfig = path.join(custom.site, `wrangler.${extension}`);
+    fs.writeFileSync(sourceConfig, source);
+    const customConfig = {
+      applicationRoot: custom.site,
+      outputPath: path.join(custom.site, ".ohmyhost-tanstack-wrangler.jsonc"),
+      environment,
+    };
+    assert.deepEqual(createTanStackPlatformConfig(customConfig), {
+      ...config,
+      main: "./src/worker.ts",
+    });
+    fs.unlinkSync(customConfig.outputPath);
+    fs.writeFileSync(path.join(custom.repository, "outside.ts"), "export default {};\n");
+    fs.symlinkSync(
+      path.join(custom.repository, "outside.ts"),
+      path.join(custom.site, "src", "link.ts"),
+    );
+    for (const main of ["../outside.ts", "/outside.ts", "src/link.ts", "src/missing.ts"]) {
+      fs.unlinkSync(sourceConfig);
+      const invalid = extension === "toml" ? `main = "${main}"\n` : JSON.stringify({ main });
+      fs.writeFileSync(sourceConfig, invalid);
+      assert.throws(
+        () => createTanStackPlatformConfig(customConfig),
+        (error) => packagingFailureLine(error)?.includes("TanStack Wrangler main") === true,
+      );
+      assert.equal(fs.existsSync(customConfig.outputPath), false);
+    }
+  }
+  const inherited = staticPackageFixture();
+  fs.writeFileSync(
+    path.join(inherited.site, "wrangler.jsonc"),
+    '{"__proto__":{"main":"./missing.ts"}}',
+  );
+  assert.deepEqual(
+    createTanStackPlatformConfig({
+      applicationRoot: inherited.site,
+      outputPath: path.join(inherited.site, ".ohmyhost-tanstack-wrangler.jsonc"),
+      environment,
+    }),
+    config,
+  );
   assert.equal(fs.readFileSync(outputPath, "utf8"), JSON.stringify(config));
   assert.equal(fs.statSync(outputPath).mode & 0o777, 0o400);
   assert.equal(fs.lstatSync(outputPath).nlink, 1);
@@ -1860,7 +2127,7 @@ test("treats the TanStack input as a non-secret untrusted handoff after chown", 
   assert.deepEqual(input, {
     $schema: "./node_modules/wrangler/config-schema.json",
     name: "ohmyhost-platform-tanstack-build",
-    main: "@tanstack/react-start/server-entry",
+    main: "virtual:tanstack-start-server-entry",
     compatibility_date: "2026-08-21",
     compatibility_flags: ["nodejs_compat"],
   });
@@ -1890,7 +2157,7 @@ test("treats the TanStack input as a non-secret untrusted handoff after chown", 
         compressedWorkerPath: path.join(fixture.repository, "unused.gz"),
         environment: fixture.environment,
       }),
-    /generated Worker config capability is invalid/u,
+    /dist\/server\/wrangler\.json vars must be empty/u,
   );
   assert.equal(cleanupTanStackPlatformConfig({ applicationRoot: fixture.site }), true);
 });
@@ -2089,112 +2356,11 @@ function tanstackEdgePackageFixture() {
     path.join(serverRoot, "index.js"),
     'import "./assets/chunk.js"; export default { fetch() { return new Response("ok"); } };\n',
   );
-  const workerConfigKeys = [
-    "configPath",
-    "userConfigPath",
-    "topLevelName",
-    "definedEnvironments",
-    "compatibility_date",
-    "compatibility_flags",
-    "jsx_factory",
-    "jsx_fragment",
-    "rules",
-    "name",
-    "main",
-    "triggers",
-    "assets",
-    "vars",
-    "durable_objects",
-    "workflows",
-    "migrations",
-    "exports",
-    "kv_namespaces",
-    "cloudchamber",
-    "send_email",
-    "queues",
-    "connect",
-    "r2_buckets",
-    "d1_databases",
-    "vectorize",
-    "ai_search_namespaces",
-    "ai_search",
-    "agent_memory",
-    "hyperdrive",
-    "services",
-    "analytics_engine_datasets",
-    "dispatch_namespaces",
-    "mtls_certificates",
-    "pipelines",
-    "secrets_store_secrets",
-    "artifacts",
-    "unsafe_hello_world",
-    "flagship",
-    "worker_loaders",
-    "ratelimits",
-    "vpc_services",
-    "vpc_networks",
-    "logfwdr",
-    "python_modules",
-    "dev",
-    "no_bundle",
-  ];
-  const workerConfig = Object.fromEntries(workerConfigKeys.map((key) => [key, null]));
-  Object.assign(workerConfig, {
-    configPath: path.join(fixture.site, ".ohmyhost-tanstack-wrangler.jsonc"),
-    userConfigPath: path.join(fixture.site, ".ohmyhost-tanstack-wrangler.jsonc"),
-    topLevelName: "ohmyhost-platform-tanstack-build",
-    definedEnvironments: [],
-    compatibility_date: "2026-08-21",
-    compatibility_flags: ["nodejs_compat"],
-    jsx_factory: "React.createElement",
-    jsx_fragment: "React.Fragment",
-    rules: [{ type: "ESModule", globs: ["**/*.js", "**/*.mjs"] }],
-    name: "ohmyhost-platform-tanstack-build",
-    main: "index.js",
-    triggers: {},
-    assets: { directory: "../client" },
-    vars: {},
-    durable_objects: { bindings: [] },
-    workflows: [],
-    migrations: [],
-    exports: {},
-    kv_namespaces: [],
-    cloudchamber: {},
-    send_email: [],
-    queues: { consumers: [], producers: [] },
-    connect: [],
-    r2_buckets: [],
-    d1_databases: [],
-    vectorize: [],
-    ai_search_namespaces: [],
-    ai_search: [],
-    agent_memory: [],
-    hyperdrive: [],
-    services: [],
-    analytics_engine_datasets: [],
-    dispatch_namespaces: [],
-    mtls_certificates: [],
-    pipelines: [],
-    secrets_store_secrets: [],
-    artifacts: [],
-    unsafe_hello_world: [],
-    flagship: [],
-    worker_loaders: [],
-    ratelimits: [],
-    vpc_services: [],
-    vpc_networks: [],
-    logfwdr: { bindings: [] },
-    python_modules: { exclude: ["**/*.pyc"] },
-    dev: {
-      enable_containers: true,
-      generate_types: false,
-      ip: "localhost",
-      local_protocol: "http",
-      upstream_protocol: "http",
-    },
-    no_bundle: true,
-  });
-  fs.writeFileSync(path.join(serverRoot, "wrangler.json"), JSON.stringify(workerConfig));
+  // Captured from fixtures/tanstack-edge with Cloudflare Vite 1.64.0 and the platform input.
+  fs.copyFileSync(
+    new URL("./fixtures/tanstack-vite-1.64-wrangler.json", import.meta.url),
+    path.join(serverRoot, "wrangler.json"),
+  );
   fs.mkdirSync(path.join(fixture.site, ".wrangler", "deploy"), { recursive: true });
   fs.writeFileSync(
     path.join(fixture.site, ".wrangler", "deploy", "config.json"),
@@ -3105,8 +3271,8 @@ test("selects the build flag from bounded installed framework metadata at or abo
   assert.match(invalidPlan.stderr, /framework plan is invalid/u);
 });
 
-test("accepts measured Wrangler source-map evidence through 24 MiB and rejects larger output", () => {
-  const measured = nextPackageFixture(21_950_844);
+test("accepts measured Wrangler source-map evidence through 64 MiB and reports limit errors cleanly", () => {
+  const measured = nextPackageFixture(40 * 1024 * 1024);
   measured.environment.STORAGE_REQUIREMENT_JSON =
     '{"enabled":true,"provider":"r2","jurisdiction":"eu","public":false}';
   const manifest = packageBuildArtifact({
@@ -3124,18 +3290,33 @@ test("accepts measured Wrangler source-map evidence through 24 MiB and rejects l
     public: false,
   });
 
-  const oversized = nextPackageFixture(25_165_825);
+  const oversizedMap = nextPackageFixture(64 * 1024 * 1024 + 1);
   assert.throws(
     () =>
       packageBuildArtifact({
-        applicationRoot: oversized.applicationRoot,
-        bundleRoot: oversized.bundleRoot,
+        applicationRoot: oversizedMap.applicationRoot,
+        bundleRoot: oversizedMap.bundleRoot,
         dependencyEvidencePath: ".ohmyhost-resolved-dependencies.json",
-        packageManagerReceiptPath: oversized.packageManagerReceiptPath,
+        packageManagerReceiptPath: oversizedMap.packageManagerReceiptPath,
         compressedWorkerPath: ".ohmyhost-next-worker.js.gz",
-        environment: oversized.environment,
+        environment: oversizedMap.environment,
       }),
-    /Wrangler evidence exceeds limit/u,
+    (error) =>
+      error instanceof PackagingLimitError &&
+      /source map is 67108865 bytes.*67108864/u.test(error.message),
+  );
+
+  // Worker size limits are checked before source-map evidence so oversized Workers always report their real size.
+  const oversizedBoth = nextPackageFixture(64 * 1024 * 1024 + 1);
+  fs.writeFileSync(
+    path.join(oversizedBoth.applicationRoot, ".ohmyhost-worker", "worker.js"),
+    "export default {};".padEnd(25 * 1024 * 1024 + 1),
+  );
+  assert.throws(
+    () => packageNextFixture(oversizedBoth),
+    (error) =>
+      error instanceof PackagingLimitError &&
+      /the Next\.js Worker is 26214401 bytes.*26214400 bytes/u.test(error.message),
   );
 });
 
@@ -3298,7 +3479,7 @@ test("requires bounded valid Next trace evidence and retains the Worker aggregat
   writeNextTrace(overBudget, ["../../../runtime.bin"]);
   fs.writeFileSync(
     path.join(overBudget.applicationRoot, ".ohmyhost-worker", "worker.js"),
-    " ".repeat(10_485_761),
+    " ".repeat(20_971_521),
   );
   assert.throws(() => packageNextFixture(overBudget), /Worker modules exceed/u);
   const traceLimit = nextPackageFixture(1);
@@ -3467,6 +3648,29 @@ test("packages the bundled Worker module of declared crons beside the Next.js mo
   );
   assert.equal(manifest.runtime.entryWrapperVersion, "nextjs-opennext-wrapper-v1");
 
+  const largeWithin25MiB = nextPackageFixture(1);
+  largeWithin25MiB.environment.FUNCTIONS_REQUIREMENT_JSON =
+    fixture.environment.FUNCTIONS_REQUIREMENT_JSON;
+  fs.cpSync(serverRoot, path.join(largeWithin25MiB.applicationRoot, ".ohmyhost", "functions"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(largeWithin25MiB.applicationRoot, ".ohmyhost-worker", "worker.js"),
+    "export default {};".padEnd(19 * 1024 * 1024),
+  );
+  assert.equal(packageNextFixture(largeWithin25MiB).modules.length, 2);
+
+  const oversized = nextPackageFixture(1);
+  oversized.environment.FUNCTIONS_REQUIREMENT_JSON = fixture.environment.FUNCTIONS_REQUIREMENT_JSON;
+  fs.cpSync(serverRoot, path.join(oversized.applicationRoot, ".ohmyhost", "functions"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(oversized.applicationRoot, ".ohmyhost-worker", "worker.js"),
+    "export default {};".padEnd(25 * 1024 * 1024),
+  );
+  assert.throws(() => packageNextFixture(oversized), /26214435 bytes.*26214400/u);
+
   const stray = nextPackageFixture(1);
   fs.mkdirSync(path.join(stray.applicationRoot, ".ohmyhost", "functions"), { recursive: true });
   assert.throws(
@@ -3552,13 +3756,20 @@ test("rejects compiled non-root asset references for Next.js, Vite, and TanStack
   );
 
   for (const adapter of ["vite-static", "tanstack-start"]) {
-    for (const assetReference of ["/customer/assets/app.js", "./assets/app.js"]) {
+    for (const markup of [
+      '<script src="/customer/assets/app.js"></script>',
+      '<script src="./assets/app.js"></script>',
+      '<script type="module" src="https://app.example.test/preview/assets/app.js?v=1#module"></script>',
+      '<script src="https://app.example.test/preview/(wide)/%61ssets/app.js"></script>',
+      "<script src=https://app.example.test/preview/(wide)/assets/app.js></script>",
+      "<style>div{background:url( https://app.example.test/preview/assets/logo.png)}</style>",
+    ]) {
       const fixture = staticPackageFixture();
       fixture.environment.FRAMEWORK_ADAPTER = adapter;
-      fs.writeFileSync(
-        path.join(fixture.site, "dist", "index.html"),
-        `<!doctype html><script src="${assetReference}"></script>`,
-      );
+      fs.mkdirSync(path.join(fixture.site, "dist", "assets"));
+      fs.writeFileSync(path.join(fixture.site, "dist", "assets", "app.js"), "export {};");
+      fs.writeFileSync(path.join(fixture.site, "dist", "assets", "logo.png"), "test image");
+      fs.writeFileSync(path.join(fixture.site, "dist", "index.html"), `<!doctype html>${markup}`);
       assert.throws(
         () =>
           packageBuildArtifact({
@@ -3611,12 +3822,11 @@ test("accepts relative TanStack Worker chunk imports while rejecting public non-
     );
   }
 
-  // A full HTML document can use an external content image, whether served as a page or sent as
-  // transactional mail. The image URL is not the Vite asset base used by the application.
+  // The compiled email markup can be a fragment, with the image from an external service.
   const emailFixture = tanstackEdgePackageFixture();
   fs.writeFileSync(
     path.join(emailFixture.site, "dist", "server", "index.js"),
-    'function email(x){return `<!doctype html><html lang="${x}"><body><img src="https://brand.example.test/brand/assets/logo.png" width="194"></body></html>`;} export default { fetch() { return new Response(email("en")); } };\n',
+    'const html = `<img width="194" src="https://brand.example.test/brand/(wide)/assets/logo?format=png">`; export default { fetch() { return new Response(html); } };\n',
   );
   assert.doesNotThrow(() =>
     packageBuildArtifact({
@@ -3648,14 +3858,14 @@ test("accepts relative TanStack Worker chunk imports while rejecting public non-
   );
 
   for (const publicAssetReference of [
+    'return new Response("https://app.example.test/preview/assets/app.js?v=1")',
     'return new Response("/customer/assets/app.js")',
-    'return new Response("https://cdn.example.com/assets/app.js")',
-    'return `<!doctype html><html><body><script src="https://cdn.example.com/assets/app.js"></script></body></html>`',
-    'return `<!doctype html><html><head><link rel="stylesheet" href="https://cdn.example.com/assets/site.css"></head><body></body></html>`',
-    'return `<!doctype html><html><head><base href="https://cdn.example.com/assets/"></head><body></body></html>`',
-    'return new URL("https://cdn.example.com/assets/logo.png", request.url)',
-    'const asset = `<!doctype html><html><body><img src="https://cdn.example.com/assets/app.js"></body></html>`; return fetch(asset)',
-    'return `<img src="https://cdn.example.com/assets/app.js">`',
+    'return new Response("//cdn.example.com/assets/app.js")',
+    'return `<!doctype html><html><body><script src="/customer/assets/app.js"></script></body></html>`',
+    'return `<!doctype html><html><head><link rel="stylesheet" href="/customer/assets/site.css"></head><body></body></html>`',
+    'return new URL("/customer/assets/logo.png", request.url)',
+    'return `<img src="/customer/assets/logo.png">`',
+    'return `<img src="https://brand.example.test/brand/assets/logo"><img src="./assets/local.png">`',
     'return new Response("customer/assets/app.js")',
     'return fetch("./assets/app.js")',
     'return fetch("../assets/app.js")',
@@ -3676,6 +3886,9 @@ test("accepts relative TanStack Worker chunk imports while rejecting public non-
     'const value = []; /[import("./assets/app.js")]/.source;',
   ]) {
     const adversarialFixture = tanstackEdgePackageFixture();
+    const clientAssets = path.join(adversarialFixture.site, "dist", "client", "assets");
+    fs.mkdirSync(clientAssets);
+    fs.writeFileSync(path.join(clientAssets, "app.js"), "export {};");
     fs.writeFileSync(
       path.join(adversarialFixture.site, "dist", "server", "index.js"),
       `export default { fetch() { ${publicAssetReference}; } };\n`,
@@ -3774,7 +3987,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
           applicationRoot: invalid.site,
           environment: invalid.environment,
         }),
-      /TanStack Worker (?:output is invalid|redirect is unsafe)/u,
+      /TanStack Worker redirect is (?:invalid|unsafe)/u,
     );
   }
 
@@ -3793,7 +4006,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
         applicationRoot: extraKey.site,
         environment: extraKey.environment,
       }),
-    /TanStack Worker output is invalid/u,
+    /TanStack Worker redirect is invalid/u,
   );
 
   for (const field of ["auxiliaryWorkers", "prerenderWorkerConfigPath"]) {
@@ -3810,7 +4023,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
           applicationRoot: invalid.site,
           environment: invalid.environment,
         }),
-      /TanStack Worker output is invalid/u,
+      /TanStack Worker redirect is invalid/u,
       field,
     );
   }
@@ -3826,7 +4039,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
         applicationRoot: nonCanonical.site,
         environment: nonCanonical.environment,
       }),
-    /TanStack Worker output is invalid/u,
+    /TanStack Worker redirect is invalid/u,
   );
 
   const auxiliary = tanstackEdgePackageFixture();
@@ -3837,7 +4050,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
         applicationRoot: auxiliary.site,
         environment: auxiliary.environment,
       }),
-    /TanStack Worker output is invalid/u,
+    /TanStack Worker redirect is invalid/u,
   );
 
   for (const custody of ["symlink", "hardlink"]) {
@@ -3858,7 +4071,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
           applicationRoot: invalid.site,
           environment: invalid.environment,
         }),
-      /TanStack Worker (?:output is invalid|redirect is unsafe)/u,
+      /TanStack Worker redirect is (?:invalid|unsafe)/u,
       custody,
     );
   }
@@ -3876,7 +4089,7 @@ test("accepts only the canonical TanStack Wrangler redirect and the standard ind
           applicationRoot: invalid.site,
           environment: invalid.environment,
         }),
-      /TanStack Worker output is invalid/u,
+      /TanStack Worker module inventory is invalid/u,
       mode,
     );
   }
@@ -3906,7 +4119,8 @@ test("regresses the f644 assets-only TanStack output to a hard failure", () => {
         compressedWorkerPath: path.join(fixture.repository, "unused.gz"),
         environment: fixture.environment,
       }),
-    /generated Worker config is unsafe|TanStack Worker output is invalid/u,
+    (error) =>
+      packagingFailureLine(error)?.includes("wrangler.json must describe index.js") === true,
   );
 });
 
@@ -3915,6 +4129,7 @@ test("accepts the exact empty TanStack metadata generated by Wrangler", () => {
   const configPath = path.join(fixture.site, "dist", "server", "wrangler.json");
   const generated = JSON.parse(fs.readFileSync(configPath, "utf8"));
 
+  assert.deepEqual(generated.k2, []);
   assert.deepEqual(generated.definedEnvironments, []);
   assert.deepEqual(generated.dev, {
     enable_containers: true,
@@ -3929,9 +4144,8 @@ test("accepts the exact empty TanStack metadata generated by Wrangler", () => {
       environment: fixture.environment,
     }),
   );
-  // Cloudflare Vite plugin 1.64 adds this optional, empty generated field. A populated field
-  // or an unrecognized capability still cannot enter the platform-owned Worker.
-  generated.k2 = [];
+  // Cloudflare Vite versions before 1.64 omit this field.
+  delete generated.k2;
   fs.writeFileSync(configPath, JSON.stringify(generated));
   assert.doesNotThrow(() =>
     validateTanStackBuildOutput({
@@ -3942,23 +4156,36 @@ test("accepts the exact empty TanStack metadata generated by Wrangler", () => {
   for (const invalid of [null, {}, ["binding"]]) {
     generated.k2 = invalid;
     fs.writeFileSync(configPath, JSON.stringify(generated));
-    assert.throws(() =>
-      validateTanStackBuildOutput({
-        applicationRoot: fixture.site,
-        environment: fixture.environment,
-      }),
+    assert.throws(
+      () =>
+        validateTanStackBuildOutput({
+          applicationRoot: fixture.site,
+          environment: fixture.environment,
+        }),
+      (error) => packagingFailureLine(error)?.includes("k2 must be an empty array") === true,
     );
   }
   generated.k2 = [];
-  generated.unrecognized = [];
-  fs.writeFileSync(configPath, JSON.stringify(generated));
-  assert.throws(() =>
-    validateTanStackBuildOutput({
-      applicationRoot: fixture.site,
-      environment: fixture.environment,
-    }),
-  );
-  delete generated.unrecognized;
+  for (const [field, expected] of [
+    ["routes", "routes is unsupported"],
+    ["unsafe", "unsafe is unsupported"],
+    ["unrecognized", "an unsupported field"],
+  ]) {
+    fs.writeFileSync(configPath, JSON.stringify({ ...generated, [field]: ["private-value"] }));
+    assert.throws(
+      () =>
+        validateTanStackBuildOutput({
+          applicationRoot: fixture.site,
+          environment: fixture.environment,
+        }),
+      (error) => {
+        const line = packagingFailureLine(error);
+        assert.ok(line?.includes(expected));
+        assert.doesNotMatch(line, /private-value|unrecognized/u);
+        return true;
+      },
+    );
+  }
   generated.upload_source_maps = true;
   fs.writeFileSync(configPath, JSON.stringify(generated));
   assert.throws(
@@ -3967,7 +4194,8 @@ test("accepts the exact empty TanStack metadata generated by Wrangler", () => {
         applicationRoot: fixture.site,
         environment: fixture.environment,
       }),
-    (error) => packagingFailureLine(error)?.includes("contains source maps") === true,
+    (error) =>
+      packagingFailureLine(error)?.includes("upload_source_maps must be disabled") === true,
   );
   delete generated.upload_source_maps;
   fs.writeFileSync(configPath, JSON.stringify(generated));
@@ -4036,7 +4264,12 @@ test("rejects every nonempty generated TanStack provider capability", () => {
           compressedWorkerPath: path.join(fixture.repository, "unused.gz"),
           environment: fixture.environment,
         }),
-      /generated Worker config capability is invalid/u,
+      (error) => {
+        const line = packagingFailureLine(error);
+        assert.ok(line?.includes(`dist/server/wrangler.json ${field} must be empty`));
+        assert.doesNotMatch(line, /must-reject|PLATFORM_SECRET/u);
+        return true;
+      },
       field,
     );
   }
@@ -4054,7 +4287,7 @@ test("rejects nonempty TanStack metadata and adversarial dev defaults", () => {
         applicationRoot: metadataFixture.site,
         environment: metadataFixture.environment,
       }),
-    /generated Worker config metadata is invalid/u,
+    /dist\/server\/wrangler\.json definedEnvironments has an unsupported value/u,
   );
 
   const defaultDev = {
@@ -4094,7 +4327,7 @@ test("rejects nonempty TanStack metadata and adversarial dev defaults", () => {
           applicationRoot: fixture.site,
           environment: fixture.environment,
         }),
-      /generated Worker config metadata is invalid/u,
+      /dist\/server\/wrangler\.json dev has an unsupported value/u,
       description,
     );
   }
@@ -4432,10 +4665,6 @@ test("names every broken build-output limit in one customer-safe packaging line"
   );
   assert.equal(fs.existsSync(expandedOutput), false);
   assert.equal(packagingFailureLine(new Error("unsafe build output")), null);
-  assert.equal(
-    packagingFailureLine(new Error("generated Worker config capability is invalid")),
-    "ohmyho.st packaging: the TanStack Worker output declares an unsupported Cloudflare capability; remove it from the build configuration and deploy again",
-  );
   assert.equal(
     packagingFailureLine(new Error("compiled output contains a non-root framework asset prefix")),
     "ohmyho.st packaging: compiled framework assets use a non-root prefix; configure the framework asset base as '/' and deploy again",
@@ -4809,4 +5038,30 @@ test("pins the build sandbox base image by digest", () => {
     from[0],
     /^FROM --platform=linux\/amd64 node:24\.15\.0-bookworm-slim@sha256:[0-9a-f]{64}$/u,
   );
+});
+
+test("pins the shared build runtime parsers in both container images", () => {
+  const runtime = fs.readFileSync(new URL("../build-runtime.mjs", import.meta.url), "utf8");
+  const { devDependencies } = JSON.parse(
+    fs.readFileSync(new URL("../../../../package.json", import.meta.url), "utf8"),
+  );
+  const parsers = [...runtime.matchAll(/ from "((?![.])[^":]+)";$/gmu)].map(
+    ([, packageName]) => packageName,
+  );
+  assert.ok(parsers.includes("yaml"));
+  assert.ok(parsers.includes("jsonc-parser"));
+  assert.ok(parsers.includes("smol-toml"));
+  for (const relative of ["../Dockerfile", "../../../preview-runtime/container/Dockerfile"]) {
+    const dockerfile = fs.readFileSync(new URL(relative, import.meta.url), "utf8");
+    const install = dockerfile
+      .split("\n")
+      .find((line) => line.startsWith("RUN npm install --prefix /opt/ohmyho "));
+    for (const name of parsers) {
+      assert.ok(devDependencies[name], name);
+      assert.ok(
+        install?.split(/\s+/u).includes(`${name}@${devDependencies[name]}`),
+        `${relative}: ${name}`,
+      );
+    }
+  }
 });

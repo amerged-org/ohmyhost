@@ -175,6 +175,59 @@ export async function createStripeBillingProvider(
     );
   }
 
+  /** Only consult historical invoices when a canceled subscription could predate the current credit ledger. */
+  async function historicalPaidStatus(
+    customerId: string,
+  ): Promise<"first" | "returning" | "unverified"> {
+    let cursor: string | undefined;
+    try {
+      for (let n = 0; n < 3; n++) {
+        const page = await providerCall(() =>
+          stripe.invoices.list(
+            {
+              customer: customerId,
+              status: "paid",
+              limit: 100,
+              ...(cursor ? { starting_after: cursor } : {}),
+            },
+            requestOptions,
+          ),
+        );
+        if (
+          !Array.isArray(page.data) ||
+          page.data.length > 100 ||
+          typeof page.has_more !== "boolean"
+        )
+          return "unverified";
+        for (const invoice of page.data) {
+          if (
+            invoice.customer !== customerId ||
+            invoice.status !== "paid" ||
+            invoice.livemode !== (configuration.mode === "live") ||
+            !Number.isSafeInteger(invoice.amount_paid)
+          )
+            return "unverified";
+          if (
+            invoice.amount_paid > 0 &&
+            invoice.subtotal > 0 &&
+            invoice.currency === "usd" &&
+            invoice.parent?.subscription_details?.subscription &&
+            (invoice.billing_reason === "subscription_create" ||
+              invoice.billing_reason === "subscription_cycle")
+          )
+            return "returning";
+        }
+        if (!page.has_more) return "first";
+        const next = page.data.at(-1)?.id;
+        if (!next || next === cursor) return "unverified";
+        cursor = next;
+      }
+    } catch {
+      console.warn("paid_conversion_history_unavailable");
+    }
+    return "unverified";
+  }
+
   return {
     ...createRechargeProvider(stripe, configuration, requireCustomer, checkoutBranding),
     async recoverCustomer(input: { organizationId: string; requestId: string }) {
@@ -210,7 +263,7 @@ export async function createStripeBillingProvider(
      * subscription Checkout of another checkout that is still open and could become one. The paid purchase of a
      * checkout does not count against itself.
      */
-    async hasPaidPurchase(input: {
+    async paidCheckoutStatus(input: {
       organizationId: string;
       customerId: string;
       checkoutId: string;
@@ -219,6 +272,7 @@ export async function createStripeBillingProvider(
       await requireCustomer(input.organizationId, input.customerId);
       let cursor: string | undefined;
       const seen = new Set<string>();
+      let hasPastSubscription = false;
       for (let i = 0; i < 3; i++) {
         const page = await providerCall(() =>
           stripe.subscriptions.list(
@@ -247,9 +301,14 @@ export async function createStripeBillingProvider(
           )
             throw new StripeBillingError("stripe_response_invalid");
           seen.add(subscription.id);
-          if (!endedSubscriptionStatuses.includes(subscription.status)) return true;
+          if (!endedSubscriptionStatuses.includes(subscription.status)) return "blocked" as const;
+          // A canceled subscription could have been paid before the current credit ledger existed.
+          if (subscription.status === "canceled") hasPastSubscription = true;
         }
-        if (!page.has_more) return hasOpenSubscriptionCheckout(input);
+        if (!page.has_more) {
+          if (await hasOpenSubscriptionCheckout(input)) return "blocked" as const;
+          return hasPastSubscription ? historicalPaidStatus(input.customerId) : ("first" as const);
+        }
         cursor = page.data.at(-1)?.id;
         if (!cursor) throw new StripeBillingError("stripe_response_invalid");
       }
@@ -368,7 +427,9 @@ export async function createStripeBillingProvider(
             billing_address_collection: "required",
             ...(input.offer === "topup" ? { invoice_creation: { enabled: true } } : {}),
             expires_at: Date.parse(input.expiresAt) / 1000,
-            success_url: configuration.returnOrigin + "/billing",
+            success_url:
+              configuration.returnOrigin +
+              (input.offer === "paid" ? "/billing?checkout=subscription_created" : "/billing"),
             cancel_url: configuration.returnOrigin + "/billing",
             expand: ["line_items"],
           },
@@ -607,6 +668,7 @@ export async function createStripeBillingProvider(
         taxIssue,
         subscriptionEndedAt,
         invoice: {
+          initialSubscriptionInvoice: invoice.billing_reason === "subscription_create",
           accountId: configuration.accountId,
           mode: configuration.mode,
           customerId: input.customerId,

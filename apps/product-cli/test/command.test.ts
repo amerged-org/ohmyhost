@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   InvalidCommandError,
+  defaultRequestTimeoutMs,
+  extractTimeoutSeconds,
   parseProductCliCommand,
   recognizedCommandLabel,
 } from "../src/command.js";
@@ -2198,6 +2200,55 @@ it("parses connection consent with the default saved session and requires explic
   expect(
     parseProductCliCommand(["connection", "discover", "--organization", org, "--grant", project]),
   ).toMatchObject({ kind: "connection-discover", grantId: project });
+  const selections = [
+    { app_name: "google-sheets", app_version: 2, endpoint_names: ["getValues", "updateValues"] },
+    { app_name: "slack", app_version: 4, module_ids: ["createMessage"] },
+  ];
+  const credentialCreate = [
+    "connection",
+    "credential-request-create",
+    "--organization",
+    org,
+    "--grant",
+    project,
+    "--provider-organization",
+    "1",
+    "--team",
+    "2",
+    "--idempotency-key",
+    "one",
+    "--selections",
+  ];
+  expect(parseProductCliCommand([...credentialCreate, JSON.stringify(selections)])).toMatchObject({
+    kind: "connection-credential-request-create",
+    organizationId: org,
+    grantId: project,
+    providerOrganizationId: 1,
+    teamId: 2,
+    selections,
+  });
+  expect(() =>
+    parseProductCliCommand([
+      ...credentialCreate,
+      JSON.stringify([{ ...selections[0], endpoint_names: ["*"] }]),
+    ]),
+  ).toThrow();
+  expect(
+    parseProductCliCommand([
+      "connection",
+      "credential-request-status",
+      "--organization",
+      org,
+      "--grant",
+      project,
+      "--request",
+      "a".repeat(64),
+    ]),
+  ).toMatchObject({
+    kind: "connection-credential-request-status",
+    grantId: project,
+    requestId: "a".repeat(64),
+  });
   expect(
     parseProductCliCommand([
       "connection",
@@ -2278,4 +2329,35 @@ it("parses connection consent with the default saved session and requires explic
       "one",
     ]),
   ).toThrow(InvalidCommandError);
+});
+
+it("parses --timeout SECONDS, uses longer defaults for plan/complete, and links both public repos in --help", () => {
+  expect(extractTimeoutSeconds(["project", "list", "--json"])).toEqual({
+    argv: ["project", "list", "--json"],
+  });
+  expect(extractTimeoutSeconds(["deployment", "plan", "--timeout", "120", "--json"])).toEqual({
+    argv: ["deployment", "plan", "--json"],
+    timeoutSeconds: 120,
+  });
+  for (const bad of [
+    ["--timeout"],
+    ["--timeout", "4"],
+    ["--timeout", "301"],
+    ["--timeout", "12.5"],
+    ["--timeout", "60", "--timeout", "90"],
+  ])
+    expect(() => extractTimeoutSeconds(["project", "list", ...bad])).toThrow(InvalidCommandError);
+  expect(recognizedCommandLabel(["plan", "--timeout", "120", "--json"])).toBe("plan");
+  expect(defaultRequestTimeoutMs("plan")).toBe(90_000);
+  expect(defaultRequestTimeoutMs("source-publish")).toBe(90_000);
+  expect(defaultRequestTimeoutMs("source-complete")).toBe(90_000);
+  expect(defaultRequestTimeoutMs("project-preview-open")).toBe(90_000);
+  expect(defaultRequestTimeoutMs("project-preview-get")).toBe(30_000);
+  expect(defaultRequestTimeoutMs("project-list")).toBe(30_000);
+  const help = JSON.parse(cliMetadataResult("help").stdout);
+  expect(help.usage).toContain("--timeout SECONDS");
+  expect(help.source_repositories).toEqual({
+    platform: "https://github.com/amerged-org/ohmyhost",
+    postgres: "https://github.com/amerged-org/cloudflare-postgres",
+  });
 });

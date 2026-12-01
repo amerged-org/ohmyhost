@@ -10,8 +10,17 @@ import {
 } from "@ohmyhost/contracts/project-data-changes";
 import {
   frameworkConversionDiagnosticFromDetail,
-  parseFrameworkConversionDetail,
+  frameworkConversionDetail,
+  hasConfigurationFields,
+  readSourceProblemDiagnostic,
+  type FrameworkConversionDiagnostic,
 } from "@ohmyhost/contracts/framework-admission";
+import {
+  parseInvalidRequestFields,
+  parseWorkspaceChoices,
+  type WorkspaceChoice,
+} from "@ohmyhost/contracts/chat-guidance";
+import { renderConfigurationExample } from "@ohmyhost/contracts/framework-source-rules";
 import {
   parseOperationDeploymentProgress,
   type OperationDeploymentProgress,
@@ -25,14 +34,20 @@ import type {
   OrganizationMcpConnectionRevocation,
   ProjectCreditBudget,
 } from "@ohmyhost/sdk-ts";
-import { isSaasCnameTarget, type SaasCnameTarget } from "@ohmyhost/contracts/platform-origins";
+import {
+  isCloudflareDnsConfirmationUrl,
+  isCloudflareProviderAuthorizationUrl,
+  isSaasCnameTarget,
+  type SaasCnameTarget,
+} from "@ohmyhost/contracts/platform-origins";
 import {
   publicOperationFailure,
   parseMigrationFailureDiagnostic,
-  publicOperationReconciliation,
+  parsePublicOperationReconciliation,
   type PublicOperationFailure,
   type PublicOperationReconciliation,
 } from "@ohmyhost/contracts/operation-failure";
+import { parseOperationWork, type OperationWork } from "@ohmyhost/contracts/chat-guidance";
 export type { PublicOperationFailure } from "@ohmyhost/contracts/operation-failure";
 
 import { PROBLEM_POLICY, type ProblemCode } from "@ohmyhost/contracts/problem-policy";
@@ -59,16 +74,44 @@ export interface SafeProblem {
   /** The error's documentation page, when the server names one on docs.ohmyho.st. */
   readonly docsUrl?: string;
   readonly retryAfterSeconds?: number;
+  readonly invalidFields?: readonly string[];
+  readonly workspaceChoices?: readonly WorkspaceChoice[];
+  readonly frameworkDiagnostic?: FrameworkConversionDiagnostic;
   readonly code: ProblemCode;
   readonly retryable: boolean;
   readonly suggestedAction: string;
 }
 
-export interface PublicCurrentIdentity {
+interface PublicGuidance {
+  readonly next_step?: string;
+  readonly say_to_user?: string;
+}
+
+const GUIDANCE_FIELDS = ["next_step", "say_to_user"] as const;
+
+function readPublicGuidance(input: Record<string, unknown>): PublicGuidance {
+  const { next_step: nextStep, say_to_user: sayToUser } = input;
+  if (
+    (nextStep !== undefined && typeof nextStep !== "string") ||
+    (sayToUser !== undefined && typeof sayToUser !== "string")
+  )
+    throw new ResponseContractError();
+  return {
+    ...(nextStep === undefined ? {} : { next_step: nextStep }),
+    ...(sayToUser === undefined ? {} : { say_to_user: sayToUser }),
+  };
+}
+
+export interface PublicCurrentIdentity extends PublicGuidance {
   readonly actor_id: string;
   readonly email: string | null;
   readonly organization_ids: readonly string[];
-  readonly organizations: readonly { readonly id: string; readonly name: string }[];
+  readonly organizations: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly plan?: "free" | "paid";
+    readonly remaining_credits_micros?: string;
+  }[];
 }
 
 /** One workspace the signed-in user belongs to, with the provider identity a selection needs. */
@@ -233,6 +276,7 @@ export interface PublicCloudflareDnsAuthorization {
   readonly authorization_id: string;
   readonly authorization_url: string;
   readonly expires_at: string;
+  readonly verification_code?: string;
 }
 
 export interface PublicCloudflareDnsAuthorizationStatus {
@@ -251,7 +295,12 @@ export interface PublicCloudflareDnsAuthorizationStatus {
 export const parseCloudflareDnsAuthorization = (
   value: unknown,
 ): PublicCloudflareDnsAuthorization => {
-  const input = exactRecord(value, ["authorization_id", "authorization_url", "expires_at"]);
+  const input = exactRecord(value, [
+    "authorization_id",
+    "authorization_url",
+    "expires_at",
+    "verification_code",
+  ]);
   const authorizationUrl = input["authorization_url"];
   if (
     !isUlid(input["authorization_id"]) ||
@@ -266,18 +315,14 @@ export const parseCloudflareDnsAuthorization = (
   } catch {
     throw new ResponseContractError();
   }
+  const verificationCode = input["verification_code"];
+  const forwarded = isCloudflareDnsConfirmationUrl(url, input["authorization_id"]);
   if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.hostname !== "dash.cloudflare.com" ||
-    url.pathname !== "/oauth2/auth" ||
-    url.hash !== "" ||
-    !url.searchParams.has("client_id") ||
-    !url.searchParams.has("state")
-  ) {
+    forwarded
+      ? typeof verificationCode !== "string" || !/^[0-9A-F]{6}$/u.test(verificationCode)
+      : verificationCode !== undefined || !isCloudflareProviderAuthorizationUrl(url)
+  )
     throw new ResponseContractError();
-  }
   return input as unknown as PublicCloudflareDnsAuthorization;
 };
 
@@ -663,7 +708,14 @@ export function parseProjectCreditBudget(value: unknown): ProjectCreditBudget {
 }
 
 export const parseCurrentIdentity = (value: unknown): PublicCurrentIdentity => {
-  const input = exactRecord(value, ["actor_id", "email", "organization_ids", "organizations"]);
+  const input = exactRecord(value, [
+    "actor_id",
+    "email",
+    "organization_ids",
+    "organizations",
+    ...GUIDANCE_FIELDS,
+  ]);
+  readPublicGuidance(input);
   const email = input["email"];
   const organizationIds = input["organization_ids"];
   const organizations = input["organizations"];
@@ -688,8 +740,12 @@ export const parseCurrentIdentity = (value: unknown): PublicCurrentIdentity => {
     throw new ResponseContractError();
   }
   organizations.forEach((organization: unknown, index) => {
-    const entry = exactRecord(organization, ["id", "name"]);
+    const entry = exactRecord(organization, ["id", "name", "plan", "remaining_credits_micros"]);
     if (
+      (("plan" in entry || "remaining_credits_micros" in entry) &&
+        ((entry["plan"] !== "free" && entry["plan"] !== "paid") ||
+          typeof entry["remaining_credits_micros"] !== "string" ||
+          !/^(0|[1-9][0-9]{0,18})$/u.test(entry["remaining_credits_micros"]))) ||
       entry["id"] !== organizationIds[index] ||
       !boundedString(entry["name"], 1, 128) ||
       entry["name"].trim() !== entry["name"] ||
@@ -707,6 +763,10 @@ export const parseCurrentIdentity = (value: unknown): PublicCurrentIdentity => {
 /** The signed-in user and the workspaces it belongs to, as `GET /v1/me/profile` reports them. */
 export interface PublicAccount {
   readonly userId: string;
+  /** Whether the provider confirmed the account's email address; a first workspace needs it. */
+  readonly emailVerified: boolean;
+  /** The public acquisition source recorded for the account, or none for a direct visit. */
+  readonly signupSource: string | null;
   readonly organizations: readonly PublicWorkspace[];
 }
 
@@ -726,6 +786,8 @@ export const parseAccountProfile = (value: unknown): PublicAccount => {
   const organizationIds = input["organization_ids"];
   if (
     !boundedString(input["user_id"], 1, 128) ||
+    typeof input["email_verified"] !== "boolean" ||
+    !(input["signup_source"] === null || boundedString(input["signup_source"], 1, 64)) ||
     !Array.isArray(organizations) ||
     !Array.isArray(organizationIds) ||
     organizationIds.some((organizationId) => !isUlid(organizationId)) ||
@@ -748,7 +810,12 @@ export const parseAccountProfile = (value: unknown): PublicAccount => {
   });
   if (new Set(workspaces.map((workspace) => workspace.id)).size !== organizationIds.length)
     throw new ResponseContractError();
-  return { userId: input["user_id"] as string, organizations: workspaces };
+  return {
+    userId: input["user_id"] as string,
+    emailVerified: input["email_verified"],
+    signupSource: input["signup_source"],
+    organizations: workspaces,
+  };
 };
 
 export interface PublicProject {
@@ -789,8 +856,8 @@ const parseProject = (value: unknown): PublicProject => {
 
 export const parseProjectPage = (
   value: unknown,
-): Readonly<{ items: readonly PublicProject[]; next_cursor?: string }> => {
-  const input = exactRecord(value, ["items", "next_cursor"]);
+): Readonly<{ items: readonly PublicProject[]; next_cursor?: string }> & PublicGuidance => {
+  const input = exactRecord(value, ["items", "next_cursor", ...GUIDANCE_FIELDS]);
   if (
     !Array.isArray(input["items"]) ||
     (input["next_cursor"] !== undefined && !isUlid(input["next_cursor"]))
@@ -800,6 +867,7 @@ export const parseProjectPage = (
   return Object.freeze({
     items: input["items"].map(parseProject),
     ...(input["next_cursor"] === undefined ? {} : { next_cursor: input["next_cursor"] }),
+    ...readPublicGuidance(input),
   });
 };
 
@@ -817,6 +885,8 @@ export const parseProjectStatus = (value: unknown): Readonly<Record<string, unkn
     "head_deployment",
     "dev_url",
     "prod_url",
+    "expected_dev_url",
+    "expected_prod_url",
     "latest_operation",
     "cleanup_state",
     "custom_domains",
@@ -841,6 +911,18 @@ export const parseProjectStatus = (value: unknown): Readonly<Record<string, unkn
       ![`https://${handle}.dev.check.omh.st`, `https://${handle}.check.omh.st`].includes(
         String(input["prod_url"]),
       )) ||
+    (input["expected_dev_url"] !== undefined &&
+      input["expected_dev_url"] !== null &&
+      (typeof input["expected_dev_url"] !== "string" ||
+        ![`https://dev-${handle}.dev.check.omh.st`, `https://dev-${handle}.check.omh.st`].includes(
+          input["expected_dev_url"],
+        ))) ||
+    (input["expected_prod_url"] !== undefined &&
+      input["expected_prod_url"] !== null &&
+      (typeof input["expected_prod_url"] !== "string" ||
+        ![`https://${handle}.dev.check.omh.st`, `https://${handle}.check.omh.st`].includes(
+          input["expected_prod_url"],
+        ))) ||
     (input["cleanup_state"] !== "not_started" &&
       input["cleanup_state"] !== "pending" &&
       input["cleanup_state"] !== "completed" &&
@@ -907,29 +989,9 @@ export const parseProjectSource = (value: unknown): void => {
     }
     return;
   }
-  const input = exactRecord(value, [
-    "provider",
-    "installation_id",
-    "repository_full_name",
-    "status",
-    "linked_at",
-    "updated_at",
-    "failure_summary",
-  ]);
-  if (
-    input["provider"] !== "github" ||
-    typeof input["installation_id"] !== "string" ||
-    !/^[1-9][0-9]{0,19}$/u.test(input["installation_id"]) ||
-    typeof input["repository_full_name"] !== "string" ||
-    !/^[^/]+\/[^/]+$/u.test(input["repository_full_name"]) ||
-    (input["status"] !== "pending" &&
-      input["status"] !== "ready" &&
-      input["status"] !== "failed" &&
-      input["status"] !== "revoked") ||
-    !isIsoInstant(input["linked_at"]) ||
-    !isIsoInstant(input["updated_at"]) ||
-    (input["failure_summary"] !== undefined && !boundedString(input["failure_summary"], 1, 512))
-  ) {
+  try {
+    assertGithubSourceResponse("legacy", value);
+  } catch {
     throw new ResponseContractError();
   }
 };
@@ -992,7 +1054,7 @@ const parseProjectDeployment = (value: unknown): void => {
   }
 };
 
-export interface PublicOperation {
+export interface PublicOperation extends PublicGuidance {
   readonly blocking_operation_id?: string;
   /** The deployment this operation created; its diagnostics explain a failure. */
   readonly deployment_id?: string;
@@ -1004,6 +1066,7 @@ export interface PublicOperation {
   readonly result?: Readonly<Record<string, unknown>>;
   readonly error?: PublicOperationFailure;
   readonly reconciliation?: PublicOperationReconciliation;
+  readonly work?: OperationWork;
 }
 
 export interface PublicProviderReconciliationAttempt {
@@ -1255,12 +1318,14 @@ const DEPLOYMENT_RECORD_KEYS = [
   "url",
   "created_at",
   "updated_at",
+  ...GUIDANCE_FIELDS,
 ];
 
 export const parseDeploymentRecord = (value: unknown): Readonly<Record<string, unknown>> => {
   const record = exactRecord(value, DEPLOYMENT_RECORD_KEYS);
   if (!isUlid(record["id"]) || typeof record["status"] !== "string")
     throw new ResponseContractError();
+  readPublicGuidance(record);
   return record;
 };
 
@@ -1284,7 +1349,9 @@ export const parseDeploymentPlan = (value: unknown): Readonly<Record<string, unk
     "required_confirmations",
     "created_at",
     "expires_at",
+    ...GUIDANCE_FIELDS,
   ]);
+  readPublicGuidance(input);
   const cost = exactRecord(input["estimated_cost"], [
     "amount_micros",
     "currency",
@@ -1434,9 +1501,14 @@ export const parseSafeProblem = (value: unknown): SafeProblem => {
     "retryable",
     "suggested_action",
     "retry_after_seconds",
+    "invalid_fields",
+    "workspace_choices",
+    "configuration_diagnostic",
+    "valid_example",
   ]);
   const code = input["code"];
-  if (typeof code !== "string" || !(code in PROBLEM_POLICY)) throw new ResponseContractError();
+  if (typeof code !== "string" || !Object.hasOwn(PROBLEM_POLICY, code))
+    throw new ResponseContractError();
   const policy = PROBLEM_POLICY[code as ProblemCode];
   if (
     input["status"] !== policy.status ||
@@ -1455,11 +1527,37 @@ export const parseSafeProblem = (value: unknown): SafeProblem => {
   const retryAfter = input["retry_after_seconds"];
   if (
     retryAfter !== undefined &&
-    (code !== "rate_limited" ||
+    ((code !== "rate_limited" && code !== "service_unavailable") ||
       typeof retryAfter !== "number" ||
       !Number.isSafeInteger(retryAfter) ||
       retryAfter < 1 ||
       retryAfter > 86400)
+  )
+    throw new ResponseContractError();
+  const invalidFields = parseInvalidRequestFields(input["invalid_fields"]);
+  if (
+    input["invalid_fields"] !== undefined &&
+    (code !== "invalid_request" || invalidFields === null)
+  )
+    throw new ResponseContractError();
+  const workspaceChoices = parseWorkspaceChoices(input["workspace_choices"]);
+  if (
+    input["workspace_choices"] !== undefined &&
+    (workspaceChoices === null || !invalidFields?.includes("organization_id"))
+  )
+    throw new ResponseContractError();
+  const diagnostic = readSourceProblemDiagnostic(
+    code,
+    input["detail"],
+    input["configuration_diagnostic"],
+  );
+  const configuration = hasConfigurationFields(diagnostic) ? diagnostic : null;
+  if (
+    (input["configuration_diagnostic"] !== undefined && configuration === null) ||
+    input["valid_example"] !==
+      (configuration?.example == null
+        ? undefined
+        : renderConfigurationExample(configuration.example))
   )
     throw new ResponseContractError();
   const docsUrl = String(input["type"]);
@@ -1470,34 +1568,49 @@ export const parseSafeProblem = (value: unknown): SafeProblem => {
     code: code as ProblemCode,
     retryable: policy.retryable,
     suggestedAction:
-      (code === "framework_conversion_required"
-        ? (parseFrameworkConversionDetail(input["detail"]) ?? policy.action)
+      (code === "framework_conversion_required" || code === "source_syntax_error"
+        ? (frameworkConversionDetail(diagnostic) ?? policy.action)
         : code === "invalid_request"
-          ? (parseFeedbackSubmissionDetail(input["detail"]) ?? policy.action)
-          : policy.action) +
+          ? workspaceChoices === null
+            ? (parseFeedbackSubmissionDetail(input["detail"]) ?? policy.action)
+            : workspaceChoices.length === 0
+              ? "Set up or select a workspace before creating a project."
+              : "Pass the chosen workspace ID with --organization."
+          : code === "service_unavailable" && retryAfter !== undefined
+            ? "Nothing was changed. Read again."
+            : policy.action) +
       (retryAfter === undefined ? "" : ` Retry after ${String(retryAfter)} seconds.`),
     ...(retryAfter === undefined ? {} : { retryAfterSeconds: retryAfter as number }),
+    ...(invalidFields === null ? {} : { invalidFields }),
+    ...(workspaceChoices === null ? {} : { workspaceChoices }),
+    ...(diagnostic === null ? {} : { frameworkDiagnostic: diagnostic }),
   };
 };
 
 /** The accepted project creation: its operation and the identifier of the new project. */
-export interface AcceptedProjectCreation {
+export interface AcceptedProjectCreation extends PublicGuidance {
   readonly operation: PublicOperation;
   readonly project_id: string;
 }
 
 export const parseProjectCreateAccepted = (value: unknown): AcceptedProjectCreation => {
-  const fields = ["created_at", "id", "project_id", "state", "updated_at"];
-  const input = exactRecord(value, fields);
-  const { project_id: projectId, ...operation } = input;
-  if (
-    Object.keys(input).length !== fields.length ||
-    operation["state"] !== "queued" ||
-    !isUlid(projectId)
-  ) {
+  const input = exactRecord(value, [
+    "created_at",
+    "id",
+    "project_id",
+    "state",
+    "updated_at",
+    ...GUIDANCE_FIELDS,
+  ]);
+  const { project_id: projectId, id, state, created_at: createdAt, updated_at: updatedAt } = input;
+  if (state !== "queued" || !isUlid(projectId)) {
     throw new ResponseContractError();
   }
-  return { operation: parseOperation(operation), project_id: projectId };
+  return {
+    operation: parseOperation({ id, state, created_at: createdAt, updated_at: updatedAt }),
+    project_id: projectId,
+    ...readPublicGuidance(input),
+  };
 };
 
 export const parseOperation = (value: unknown): PublicOperation => {
@@ -1512,6 +1625,8 @@ export const parseOperation = (value: unknown): PublicOperation => {
     "error",
     "reconciliation",
     "progress",
+    "work",
+    ...GUIDANCE_FIELDS,
   ]);
   const id = input["id"];
   const state = input["state"];
@@ -1552,30 +1667,19 @@ export const parseOperation = (value: unknown): PublicOperation => {
     throw new ResponseContractError();
   }
   let reconciliation: PublicOperationReconciliation | undefined;
-  if (input["reconciliation"] !== undefined) {
-    const observed = exactRecord(input["reconciliation"], [
-      "state",
-      "attempt_id",
-      "observed_at",
-      "suggested_action",
-    ]);
-    if (
-      (state !== "queued" && state !== "running") ||
-      (observed["state"] !== "required" && observed["state"] !== "pending") ||
-      !isIsoInstant(observed["observed_at"]) ||
-      !boundedString(observed["suggested_action"], 1, 500) ||
-      (observed["state"] === "required"
-        ? observed["attempt_id"] !== null
-        : !isUlid(observed["attempt_id"]))
-    )
-      throw new ResponseContractError();
-    reconciliation = publicOperationReconciliation({
-      state: observed["state"],
-      attempt_id: observed["attempt_id"] as string | null,
-      observed_at: observed["observed_at"] as string,
-    });
-    if (reconciliation.suggested_action !== observed["suggested_action"])
-      throw new ResponseContractError();
+  let work: OperationWork | undefined;
+  try {
+    if (input["reconciliation"] !== undefined) {
+      if (state !== "queued" && state !== "running") throw new ResponseContractError();
+      reconciliation = parsePublicOperationReconciliation(input["reconciliation"]);
+    }
+    if (input["work"] !== undefined) {
+      work = parseOperationWork(input["work"]);
+      if ((work.wait_reason !== undefined) !== (state === "queued" || state === "running"))
+        throw new ResponseContractError();
+    }
+  } catch {
+    throw new ResponseContractError();
   }
   return {
     id,
@@ -1587,9 +1691,11 @@ export const parseOperation = (value: unknown): PublicOperation => {
       : { blocking_operation_id: blockingOperationId as string }),
     ...(deploymentId === undefined ? {} : { deployment_id: deploymentId as string }),
     ...(progress === undefined ? {} : { progress }),
+    ...(work === undefined ? {} : { work }),
     ...(result === undefined ? {} : { result }),
     ...(error === undefined ? {} : { error }),
     ...(reconciliation === undefined ? {} : { reconciliation }),
+    ...readPublicGuidance(input),
   };
 };
 
@@ -1624,8 +1730,7 @@ function parseOperationFailure(value: unknown): PublicOperationFailure {
     !boundedString(input["suggested_action"], 1, 500) ||
     (detail !== undefined && framework === null) ||
     (input["migration"] !== undefined &&
-      (input["code"] !== "database_migration_failed" ||
-        migration === null ||
+      (migration === null ||
         normalize(input["migration"] as Record<string, unknown>) !==
           normalize(migration as unknown as Record<string, unknown>)))
   )
@@ -1693,7 +1798,7 @@ const shortStringArray = (value: unknown, maximumItems: number, maximumLength: n
 const isPaidHostname = (value: unknown): value is string =>
   typeof value === "string" &&
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(value) &&
-  !value.endsWith(".poc.aixyte.com");
+  !value.endsWith(".poc.installation.example.test");
 const isPaidValidationRecord = (value: unknown) => {
   if (
     typeof value !== "object" ||

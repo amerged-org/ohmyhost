@@ -604,6 +604,26 @@ export class NativeAdminService extends WorkerEntrypoint<NativeAdminBindings> {
   public applyProviderPolicy(input: Parameters<NativeAdminOperations["applyProviderPolicy"]>[0]) {
     return realm(this.env, input).applyProviderPolicy(input, nativeRequestDeadline().at);
   }
+  /** Owner-authenticated local runtime bridge session check; enforces the exact hosted realm rules. */
+  public async validateLocalSession(input: {
+    readonly projectId: string;
+    readonly environmentId: string;
+    readonly deploymentId: string;
+    readonly cookie: string;
+  }) {
+    if (
+      !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/u.test(input.deploymentId) ||
+      typeof input.cookie !== "string" ||
+      input.cookie.length > 16_384
+    )
+      throw new Error("auth_unavailable");
+    const scope = {
+      projectId: input.projectId,
+      environmentId: input.environmentId,
+      deploymentId: input.deploymentId,
+    };
+    return realm(this.env, scope).validateSession(scope, input.cookie, nativeRequestDeadline().at);
+  }
 }
 
 /** Provisioning receives policy fencing only, never user-administration methods. */

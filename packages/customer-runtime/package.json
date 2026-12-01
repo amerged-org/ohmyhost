@@ -1,6 +1,6 @@
 {
   "name": "@ohmyhost/customer-runtime",
-  "version": "0.1.70",
+  "version": "0.1.93",
   "private": true,
   "type": "module",
   "sideEffects": false,
@@ -8,52 +8,62 @@
     ".": {
       "source": "./src/index.ts",
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./mail": {
       "source": "./src/mail.ts",
       "types": "./dist/mail.d.ts",
-      "import": "./dist/mail.js"
+      "import": "./dist/mail.js",
+      "default": "./dist/mail.js"
     },
     "./mail-attachment": {
       "source": "./src/mail-attachment.ts",
       "types": "./dist/mail-attachment.d.ts",
-      "import": "./dist/mail-attachment.js"
+      "import": "./dist/mail-attachment.js",
+      "default": "./dist/mail-attachment.js"
     },
     "./database": {
       "source": "./src/database.ts",
       "types": "./dist/database.d.ts",
-      "import": "./dist/database.js"
+      "import": "./dist/database.js",
+      "default": "./dist/database.js"
     },
     "./database-kysely": {
       "source": "./src/database-kysely.ts",
       "types": "./dist/database-kysely.d.ts",
-      "import": "./dist/database-kysely.js"
+      "import": "./dist/database-kysely.js",
+      "default": "./dist/database-kysely.js"
     },
     "./database-rls": {
       "source": "./src/database-rls.ts",
       "types": "./dist/database-rls.d.ts",
-      "import": "./dist/database-rls.js"
+      "import": "./dist/database-rls.js",
+      "default": "./dist/database-rls.js"
     },
     "./auth-server": {
       "source": "./src/auth-server.ts",
       "types": "./dist/auth-server.d.ts",
-      "import": "./dist/auth-server.js"
+      "import": "./dist/auth-server.js",
+      "default": "./dist/auth-server.js"
     },
     "./auth-browser": {
       "source": "./src/auth-browser.ts",
       "types": "./dist/auth-browser.d.ts",
-      "import": "./dist/auth-browser.js"
+      "import": "./dist/auth-browser.js",
+      "default": "./dist/auth-browser.js"
     },
     "./preview-transport": {
       "source": "./src/preview-transport.ts",
       "types": "./dist/preview-transport.d.ts",
-      "import": "./dist/preview-transport.js"
+      "import": "./dist/preview-transport.js",
+      "default": "./dist/preview-transport.js"
     },
     "./storage": {
       "source": "./src/storage.ts",
       "types": "./dist/storage.d.ts",
-      "import": "./dist/storage.js"
+      "import": "./dist/storage.js",
+      "default": "./dist/storage.js"
     }
   },
   "scripts": {

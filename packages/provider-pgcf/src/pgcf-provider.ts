@@ -744,6 +744,7 @@ export class PgcfProjectProvider {
       (input.headers !== undefined && !validHeaders(input.headers)) ||
       // PGCF stores the normalized URL; refuse what it would store above its own limit.
       !isHttpsUrl(input.url, MAX_WEBHOOK_URL_LENGTH) ||
+      !isPublicWebhookDestination(input.url) ||
       new URL(input.url).toString().length > MAX_WEBHOOK_URL_LENGTH
     )
       throw new PgcfProviderError("input");
@@ -1299,6 +1300,18 @@ function isHttpsUrl(value: string, maxLength: number): boolean {
   } catch {
     return false;
   }
+}
+/** A customer can only create a webhook on a public DNS name over default-port HTTPS. */
+function isPublicWebhookDestination(value: string): boolean {
+  const url = new URL(value);
+  const host = url.hostname.replace(/\.$/u, "");
+  return (
+    /^https:\/\/[^/?#\\\s@]+(?=[/?#]|$)/iu.test(value) &&
+    url.port === "" &&
+    host.length <= 253 &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(host) &&
+    !/(?:^|\.)(?:local|internal|localhost|workers\.dev|ohmyho\.st)$/u.test(host)
+  );
 }
 function validHeaders(headers: Readonly<Record<string, string>>): boolean {
   const entries = Object.entries(headers);

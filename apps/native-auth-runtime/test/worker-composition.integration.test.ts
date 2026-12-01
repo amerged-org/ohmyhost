@@ -938,19 +938,17 @@ it("refuses cookies that are not the native session token before any authority w
     "omh_native.junk=x",
     "__Secure-omh_native.junk=x",
     "other=omh_native.session_token=x",
+    "__Secure-omh_native.session_token=x",
+    "omh_native.session_token=x",
   ]) {
     expect(await instance.validateSession(c5, cookie)).toBeNull();
   }
   expect(resolve).not.toHaveBeenCalled();
-  // The session token itself, under each prefix the engine emits, still reaches the check.
-  for (const cookie of [
-    "__Host-omh_native.session_token=x",
-    "__Secure-omh_native.session_token=x",
-    "omh_native.session_token=x",
-  ]) {
-    await expect(instance.validateSession(c5, cookie)).rejects.toThrow("synthetic-authority-read");
-  }
-  expect(resolve).toHaveBeenCalledTimes(3);
+  // Only the configured __Host- session cookie reaches authority work.
+  await expect(instance.validateSession(c5, "__Host-omh_native.session_token=x")).rejects.toThrow(
+    "synthetic-authority-read",
+  );
+  expect(resolve).toHaveBeenCalledTimes(1);
 });
 
 it("keeps legacy DO calls and closes gated errors across the private envelope", async () => {
@@ -979,12 +977,12 @@ it("keeps legacy DO calls and closes gated errors across the private envelope", 
   try {
     // Old outer -> new DO: legacy three-argument callers retain the exact failure, no envelope.
     await expect(
-      instance.validateSession(c5, "__Secure-omh_native.session_token=private-cookie"),
+      instance.validateSession(c5, "__Host-omh_native.session_token=private-cookie"),
     ).rejects.toBe(cause);
     expect(logger).not.toHaveBeenCalled();
     const privateResult = await instance.validateSession(
       c5,
-      "__Secure-omh_native.session_token=private-cookie",
+      "__Host-omh_native.session_token=private-cookie",
       undefined,
       {
         kind: "native_private_latency_request_v2",
@@ -1000,7 +998,7 @@ it("keeps legacy DO calls and closes gated errors across the private envelope", 
     // New outer emits a closed record and preserves the unavailable error, never anonymous null.
     const session = new NativeSessionService({ props: c5 } as never, binding as never);
     await expect(
-      session.validateSession({ cookie: "__Secure-omh_native.session_token=private-cookie" }),
+      session.validateSession({ cookie: "__Host-omh_native.session_token=private-cookie" }),
     ).rejects.toThrow("auth_unavailable");
     expect(logger).toHaveBeenCalledTimes(1);
     const message = String(logger.mock.calls[0]?.[0]);
@@ -1012,11 +1010,11 @@ it("keeps legacy DO calls and closes gated errors across the private envelope", 
     });
     expect(message).not.toContain(c5.projectId);
     expect(message).not.toContain(c5.environmentId);
-    expect(message).not.toContain("__Secure-omh_native.session_token=private-cookie");
+    expect(message).not.toContain("__Host-omh_native.session_token=private-cookie");
     expect(message).not.toContain("synthetic-private-error");
     binding.NATIVE_AUTH_LATENCY_PROFILE = undefined;
     await expect(
-      instance.validateSession(c5, "__Secure-omh_native.session_token=private-cookie", undefined, {
+      instance.validateSession(c5, "__Host-omh_native.session_token=private-cookie", undefined, {
         kind: "native_private_latency_request_v2",
       }),
     ).rejects.toBe(cause);

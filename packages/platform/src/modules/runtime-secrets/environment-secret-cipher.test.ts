@@ -202,13 +202,13 @@ describe("environment secret cipher", () => {
     const previous = await previousCipher.encrypt({ ...scope, value: "previous-secret" });
     const keyring = createEnvironmentSecretCipherKeyring({
       primaryKeyBase64: keyBase64,
-      additionalKeysJson: JSON.stringify({ 2: secondKeyBase64 }),
-      currentKeyVersion: 2,
+      additionalKeysJson: JSON.stringify({ 10: secondKeyBase64 }),
+      currentKeyVersion: 10,
       crypto: webcrypto as unknown as Crypto,
     });
 
     const current = await keyring.encrypt({ ...scope, value: "current-secret" });
-    expect(current.keyVersion).toBe(2);
+    expect(current.keyVersion).toBe(10);
     await expect(keyring.decrypt({ ...scope, ...previous })).resolves.toBe("previous-secret");
     await expect(keyring.decrypt({ ...scope, ...current })).resolves.toBe("current-secret");
   });

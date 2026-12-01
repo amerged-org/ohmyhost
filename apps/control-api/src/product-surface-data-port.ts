@@ -75,7 +75,7 @@ export interface ProductSurfaceDataPort {
 }
 
 /** The project, source and environment facts one deployment plan is built from. */
-interface ProductPlanningSource {
+export interface ProductPlanningSource {
   projectHandle: ProjectHandle;
   region: "us" | "eu";
   storageJurisdiction: "us" | "eu";

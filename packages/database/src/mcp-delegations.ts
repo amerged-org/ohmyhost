@@ -107,6 +107,8 @@ export interface McpDelegationStore {
     identity: McpDelegationIdentity,
     projectId: string | null,
     now: string,
+    /** A read may prove a project that is `deleting` (or `deleted`, for operation reads); a write never does. */
+    readable?: "deleting" | "deleted",
   ): Promise<McpDelegationGrant | null>;
   revoke(
     identity: Omit<McpDelegationIdentity, "organizationId">,

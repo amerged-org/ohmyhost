@@ -77,9 +77,7 @@ it("runs the shared-mail port over the Core: provider phases run once per receip
     });
     expect(isD1SharedMailRuntime(store.sharedMail)).toBe(true);
     expect(isD1SharedMailRuntime({ listDomains: () => [] })).toBe(false);
-    await expect(port.readProjectMailDomainBinding(project_)).rejects.toThrow(
-      "mail_scope_unavailable",
-    );
+    await expect(port.readProjectMailDomainBinding(project_)).resolves.toBeNull();
 
     await control.core
       .prepare(

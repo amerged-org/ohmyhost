@@ -1,22 +1,22 @@
 # Decision register
 
-This register preserves every accepted D identifier through D630. The 593 distinct decisions have stable anchors. D063 was absent from the original register, D457 was withdrawn without an anchor, and D486 to D489, D560 to D569, D572, D576 to D589 and D594 to D599 are unused. D468 to D549 record the security wave of November 2026: hostname and sender ownership, authority withdrawal, shared sweeps, rate-limit isolation, billing ceilings, build and database limits, the control-API surface and the release tooling. Never renumber or reuse an ID. Each decision has a stable `#dNNN` fragment in its topic file. Update its existing row in the same behavior/configuration change, including exact verified source references.
+This register preserves every accepted D identifier through D655 with stable anchors. D063 was absent from the original register, D457 was withdrawn without an anchor, and D486 to D489, D560 to D569, D572, D576 to D589 and D594 to D599 are unused. D468 to D549 record the security wave of November 2026: hostname and sender ownership, authority withdrawal, shared sweeps, rate-limit isolation, billing ceilings, build and database limits, the control-API surface and the release tooling. Never renumber or reuse an ID. Each decision has a stable `#dNNN` fragment in its topic file. Update its existing row in the same behavior/configuration change, including exact verified source references.
 
 `Implemented` means checked-in behavior; release/customer evidence remains scoped. `Required`, `Deferred`, `Proposed` and `Superseded` identify different contracts explicitly. Code existence, a successful fixture or a recent package version does not establish full Production/customer acceptance.
 
 | Topic                                                                        | Decisions |
 | ---------------------------------------------------------------------------- | --------- |
 | [Product and module foundations](foundations.md)                             | 11        |
-| [Identity, authorization and local profiles](identity.md)                    | 54        |
-| [Source admission, builds and artifacts](source-and-build.md)                | 59        |
-| [Runtime, operations and deletion](runtime-and-lifecycle.md)                 | 89        |
-| [Database, data identities and PostgreSQL](data.md)                          | 78        |
-| [Domains, DNS and managed mail](domains-and-mail.md)                         | 60        |
+| [Identity, authorization and local profiles](identity.md)                    | 60        |
+| [Source admission, builds and artifacts](source-and-build.md)                | 63        |
+| [Runtime, operations and deletion](runtime-and-lifecycle.md)                 | 92        |
+| [Database, data identities and PostgreSQL](data.md)                          | 80        |
+| [Domains, DNS and managed mail](domains-and-mail.md)                         | 61        |
 | [Credits, billing and usage](billing-and-usage.md)                           | 65        |
 | [Files, schedules and recovery](files-functions-recovery.md)                 | 32        |
 | [Project state and private feedback](project-and-feedback.md)                | 16        |
 | [Delivery, verification and operator boundaries](delivery-and-operations.md) | 33        |
-| [Clients, public content and agent discovery](clients-and-public-content.md) | 95        |
+| [Clients, public content and agent discovery](clients-and-public-content.md) | 104       |
 
 [Foundation rationale](rationale.md) reconciles the six original ADRs with the current system. Original ADR/register text remains in historical documentation; preserve commit-pinned links to its earlier code rather than presenting retired code as the current graph.
 
@@ -88,9 +88,9 @@ after the observation window.
 
 [D454](identity.md#d454) records the approved optional Native Auth boundary. The private runtime, isolated Auth resource and management surfaces are an implementation in progress; the full lifecycle and hosted qualification remain open. The [18 November source candidate](identity.md#d454-native-oauth-activation--source-candidate-18-november-2026) permits explicit customer-owned OAuth configuration for allowlisted projects.
 
-[D455](runtime-and-lifecycle.md#d455) was parked by the owner on 8 November 2026 and removed from `main` on 13 November 2026. The W38 disposition, the parked source and branch `feat/sandbox` (commit ccf25327) retain the Preview/Paid-Dev design and evidence.
+[D455](runtime-and-lifecycle.md#d455) was parked by the owner on 8 November 2026, removed from `main` on 13 November 2026, and its retired branch was deleted on 27 November 2026. The [W38 disposition](../../../PLAN.md#historical-decisions) retains the historical record.
 
-D457 is withdrawn by the owner on 13 November 2026: native commit previews were removed from `main` and Development on that day (W41; `main` at `c396865e` was released to Development in 30 steps and to Production in 24 steps) and never ran in Production. The work is preserved at commit ccf25327 on the branch `feat/sandbox` (paused, not released) and resumes only when the owner reopens it. Core migrations 0629 and 0630 stay in the repository and are applied in Development and Production.
+D457 is withdrawn by the owner on 13 November 2026: native commit previews were removed from `main` and Development on that day ([W41](../../../PLAN.md#historical-decisions); `main` at `c396865e` was released to Development in 30 steps and to Production in 24 steps), never ran in Production, and the retired `feat/sandbox` and `preview/boat.dev` branches were deleted by the owner on 27 November 2026. Core migrations 0629 and 0630 stay in the repository and are applied in Development and Production.
 
 [D458](clients-and-public-content.md#d458) records the plain environment-secret link without sign-in: one hour, one value, consumed by the first save, written under the stored handoff authority. The form has a browser-side dice and eye under one hash-pinned script. It was released to Development and Production with `c396865e`, but its browser Save did not work (the form page sent `Referrer-Policy: no-referrer`, so browsers posted `Origin: null`); `6039c11b` fixes it (`strict-origin`, a retry form for an oversized value) and passed a real browser Save on Development on 13 November 2026. A real browser Save on Production with an owner-connected account is pending. GitHub and Native Auth handoffs are unchanged.
 
@@ -122,3 +122,49 @@ D600 to D605 record the approved W47 feedback closeout: [D600](runtime-and-lifec
 [D630](data.md#d630) records that the current migration SQL policy applies only to files the database ledger has not applied: an already applied file, proven by an exact ordered path and digest prefix under the migrations lock, is neither re-checked nor re-run, while pending files keep the unchanged policy. It is implemented in source (a hosted Sign redeploy of an unchanged applied file failed `not_admitted`); exact-source CI, the Development and Production release of the deployment workflow and PGCF-runtime Workers and hosted acceptance remain pending.
 
 [W53 under D458](clients-and-public-content.md#d458-w53) extends plain-secret links to multiple named fields and one Save with per-field Copy and status.
+
+[D631](identity.md#d631) records the platform's choice of login store (owner-only files on Linux, the native store elsewhere), one owner per login and the one operation login may perform. [D632](clients-and-public-content.md#d632) records that a first deployment publishes the working directory before GitHub. [D633](identity.md#d633) records the portal's Sign in and Create account and the token page's kept request key. All three were released in 0.1.76 to Development and Production on 22 November 2026; the owner checks of 23 November 2026 passed except the macOS Keychain step, which awaits the owner ([record](../../../PLAN.md#historical-decisions)).
+
+[D634](source-and-build.md#d634) records direct dispatch of project Workflows and managed source from the leased Core outbox, with compatibility for prior Queue deliveries. Its [24 November 2026 follow-up](source-and-build.md#d634-large-saves) records saves over large commits: checkout-only parent reads with a verified candidate tree, batched staged reads, a request that no longer waits for the publisher and a two-way compatible rollout, released in 0.1.80 to Development and Production on 24 November 2026.
+
+[D635](clients-and-public-content.md#d635) records W55 release 1's shared MCP guidance, provider verification steps on operation reads, preview readiness contract and coordinated Worker and client release. Hosted release and native acceptance remain pending.
+
+[D636](clients-and-public-content.md#d636) records Q4's approved catalog recovery guidance and safe facts in failed MCP calls. Release 0.1.79 lets a connector read, never write, a project that is `deleting`, and read the final operation of a `deleted` one, released in 0.1.79 to Development and Production on 23 November 2026.
+
+[D637](clients-and-public-content.md#d637) records the preview, Dev site and live site terms, the shorter MCP instructions, and the shared Skill voice, copy version and preview workflow.
+
+[D638](clients-and-public-content.md#d638) records the typed, visible reason a preview start failed and the immutable 24-hour preview lifetime. It amends [D608](runtime-and-lifecycle.md#d608)'s stable link and thirty-day backups. Released in 0.1.78 to Development and Production on 23 November 2026. Release 0.1.79 answers a malformed preview link with a short explanation and the branded page, released in 0.1.79 to Development and Production on 23 November 2026.
+
+[D639](identity.md#d639) records the protected secret form for a signed-in CLI or a user API token: its own request table, a provider observation of the caller's credential when the link is used, and the Core guards of every write. It is released to Development and Production (23 November 2026, Workers only); the clients and Skills that name the route follow in release B.
+
+[D640](data.md#d640) records `database_migrate`: the saved version's migration files are applied to the Dev or Prod database the user chose, which is created when it does not exist, without building, deploying or publishing; the preview reports what its database needs in `data`. Released in 0.1.80 to Development and Production on 24 November 2026; saving data from the preview stays an open follow-up.
+
+[D641](identity.md#d641) records the clients and Skills of the protected secret form: `ohmyhost secret form create` and `status`, the local tools `secret_form_request` and `secret_form_status`, and the same two routes for a local agent in every Skill and public carrier. It is implemented in source; CI, the client release and hosted acceptance are pending.
+
+[D642](identity.md#d642) records the database Skill, tools and error actions that state what works: one `SELECT` or `WITH` rule of any letter case and 32 parameters in REST, the remote tool and the local tool, `headers_file` instead of inline headers on the local webhook tool, and error actions that name no refused recovery. It is implemented in source; CI, the client release and hosted acceptance are pending.
+
+[D643](identity.md#d643) records the correction of the domain, mail, usage, export and migration texts: the exact confirmation argument of each tool, the 30-day handle hold, the portal browser of the consent tools, the meaning of a Stop budget, the mail binding arguments, the password file, the migration commands and one mail sentence in every Skill. It is a text correction in source; CI, the client release and hosted acceptance are pending.
+
+[D644](source-and-build.md#d644) records the server starter with its finished lockfile for apps built in a chat and the lockfile update that the build sandbox and the preview guest run when `package.json` differs from it. The update is recorded with the build, not saved to the managed source. Source candidate, release pending.
+
+[D645](domains-and-mail.md#d645) records the browser-confirmed Cloudflare DNS link a project operator can send to the zone administrator.
+
+[D646](data.md#d646) records bounded versioned replacements of migration-owned function bodies and triggers with source-plan review and transactional catalog checks. Released in 0.1.81 to Development and Production on 24 November 2026 ([receipt](../../../PLAN.md#historical-decisions)).
+
+[D647](runtime-and-lifecycle.md#d647) preserves the customer CPU cap, offloads password hashing to a private stateless platform Worker, and gives provider resource-limit failures distinct deployment diagnostics. Development and Production shipped this change in 0.1.82 on 25 November 2026, with regional hosted acceptance. [Release receipt](../../../PLAN.md#historical-decisions).
+
+[D648](runtime-and-lifecycle.md#d648) records bounded managed staging erasure, how project status surfaces terminal deletion failure, and exactly when confirmed PGCF deletion releases database capacity.
+
+[D649](source-and-build.md#d649) records the bounded GitHub archive acquisition and typed planning refusals. Hosted qualification is pending.
+
+[D650](source-and-build.md#d650) records TanStack edge Worker entry selection, the inert Cloudflare Vite 1.64 metadata, and rule-specific packaging diagnostics.
+
+[D651](runtime-and-lifecycle.md#d651) records the approved finite customer job model, EU custody requirements and credit admission boundary.
+
+[D652](clients-and-public-content.md#d652) records the 0.1.85 LLM and developer-experience contract updates: public platform/PGCF repository links across Skills, MCP instructions, OpenAPI and CLI help, hard runtime budgets in both Build Skills, CLI `--timeout SECONDS` with 90-second defaults for slow commands, deterministic `expected_dev_url`/`expected_prod_url` on `ProjectStatus`, bounded `source_changes` settling in Remote MCP, and `x-ohmyhost-preview-status` 404 headers.
+
+[D653](clients-and-public-content.md#d653) records loginless guest preview drafts (`preview_draft` mixed `noauth`/`oauth2`, 6-hour guest-pool drafts with centralized `guest` tier capability policy, `/64` burst rate limiting, `$0.50` per-draft / `$25` pool budget bounds, `edit_token`-only updates, intentional Shadow-DOM claim banner, `commit_sha`-pinned `/claim/{token}` handoff and durable Managed Git/R2 cleanup) and idempotent initial workspace creation at verified sign-in, including the scheduled backfill and authenticated MCP fallback.
+
+[D654](runtime-and-lifecycle.md#d654) records W57 and W58: Owner-authenticated Cloud Runtime Bridge on Control API, `resolveOhMyHostEnv` in `@amerged/ohmyhost-runtime`, Owner-only `runtime:use` permission, redacted runtime diagnostics (`route`, `status_code`, `exception_class`, `request_id`, `duration_ms`) with Core migration `0975` and CLI `deployment logs --follow`, plus W58 local `ohmyhost dev --edge`, `dev cron trigger`, `dev webhook replay` and local `OHMYHOST_AUTH` session validation.
+
+[D655](clients-and-public-content.md#d655) records single-workspace project creation, the first managed starter preview, empty-workspace guidance and Prod-only creation by default on Free.

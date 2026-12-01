@@ -1,3 +1,4 @@
+import { executeContainerJob, type ContainerJobOperationId } from "@ohmyhost/sdk-ts";
 import { parseConnectionResponse } from "@ohmyhost/contracts/connection-management";
 import {
   beginConnection,
@@ -6,6 +7,8 @@ import {
   getConnectionRequest,
   discoverConnection,
   disconnectConnection,
+  createMakeCredentialRequest,
+  getMakeCredentialRequest,
 } from "@ohmyhost/sdk-ts";
 import type { ProductCliCommand } from "./command.js";
 import { randomUUID } from "node:crypto";
@@ -32,7 +35,10 @@ import {
   type ProjectDatabaseWriteRequest,
   type ProjectDatabaseWriteReceipt,
 } from "@ohmyhost/contracts/database-access";
-import { assertDatabaseCompute, type DatabaseCompute } from "@ohmyhost/contracts/database-compute";
+import {
+  assertDatabaseComputeRead,
+  type DatabaseComputeRead,
+} from "@ohmyhost/contracts/database-compute";
 import {
   DATABASE_TABLE_COLUMN_TYPES,
   DATABASE_TABLE_DEFAULTS,
@@ -43,6 +49,7 @@ import {
 import {
   assertDatabaseExecutionUsagePage,
   assertDatabaseSchedule,
+  assertDatabaseScheduleRead,
   assertDatabaseSchedulePage,
   assertDatabaseScheduleDeleted,
   assertDatabaseScheduleRunAccepted,
@@ -61,6 +68,7 @@ import {
   assertDatabaseWebhookSubscriptionActivation,
   type DatabaseExecutionUsagePage,
   type DatabaseSchedule,
+  type DatabaseScheduleRead,
   type DatabaseScheduleDeleted,
   type DatabaseSchedulePage,
   type DatabaseScheduleRunAccepted,
@@ -107,6 +115,7 @@ import {
   setProjectNotes,
   getDatabaseCompute,
   changeDatabaseCompute,
+  migrateDatabase,
   createClient,
   createProjectExport,
   getProjectExport,
@@ -164,6 +173,7 @@ import {
   disconnectGithubOrganization,
   listOrganizationMcpConnections,
   revokeOrganizationMcpConnection,
+  createSecretInputRequest,
   deleteEnvironmentSecret,
   deleteProject,
   deletePaidProjectDomain,
@@ -175,6 +185,7 @@ import {
   listDeployments,
   getProjectSourceAutoDeploy,
   getProjectStatus,
+  getSecretInputRequest,
   getPaidProjectDomain,
   getDeploymentLogs,
   linkProjectSource,
@@ -230,6 +241,8 @@ import {
   type EnvironmentSecretPage,
   type FunctionRunPage,
   type DeleteEnvironmentSecretResult,
+  type SecretInputRequest,
+  type SecretInputRequestStatus,
   type OhMyHostClient,
   type ProviderReconciliationAttempt,
   type CurrentIdentity,
@@ -255,13 +268,13 @@ import { GeneratedSdkManagedSourceApi } from "./source-managed-client.js";
 import type { ManagedSourceApi } from "./source-publisher.js";
 
 export interface ProjectCreateInput {
-  readonly organizationId: string;
+  readonly organizationId?: string;
   readonly name: string;
   readonly dataMode?: "shared" | "isolated";
   readonly devAccessMode?: "protected" | "public";
   readonly includeDevelopmentEnvironment?: boolean;
   readonly region?: "us" | "eu";
-  readonly idempotencyKey: string;
+  readonly idempotencyKey?: string;
 }
 
 interface WebhookSubscriptionScope {
@@ -312,10 +325,16 @@ export type ConnectionCommand = Extract<
       | "connection-status"
       | "connection-discover"
       | "connection-disconnect"
+      | "connection-credential-request-create"
+      | "connection-credential-request-status"
       | "connection-import";
   }
 >;
 export interface ProductApi {
+  containerJob?(
+    operation: ContainerJobOperationId,
+    input: Record<string, unknown>,
+  ): Promise<unknown>;
   connection?(command: ConnectionCommand): Promise<unknown>;
   preview?(
     action: "get" | "open" | "stop" | "rotate",
@@ -344,7 +363,13 @@ export interface ProductApi {
   getDatabaseCompute(input: {
     projectId: string;
     environment: "dev" | "prod";
-  }): Promise<DatabaseCompute>;
+  }): Promise<DatabaseComputeRead>;
+  migrateDatabase(input: {
+    projectId: string;
+    environment: "dev" | "prod";
+    commitSha: string;
+    idempotencyKey: string;
+  }): Promise<import("@ohmyhost/sdk-ts").Operation>;
   getProjectContext(projectId: string): Promise<ProjectContext>;
   setProjectNotes(input: {
     projectId: string;
@@ -366,6 +391,7 @@ export interface ProductApi {
     organizationId: string;
     name: string;
     idempotencyKey: string;
+    permissions?: readonly string[];
   }): Promise<UserApiKeyCreation>;
   listUserApiKeys(input: { organizationId: string; after?: string }): Promise<UserApiKeyPage>;
   revokeUserApiKey(input: { organizationId: string; keyId: string }): Promise<void>;
@@ -538,7 +564,7 @@ export interface ProductApi {
     readonly projectId: string;
     readonly environment: "dev" | "prod";
     readonly name: string;
-  }): Promise<DatabaseSchedule>;
+  }): Promise<DatabaseScheduleRead>;
   deleteProjectDatabaseSchedule(input: {
     readonly projectId: string;
     readonly environment: "dev" | "prod";
@@ -738,6 +764,17 @@ export interface ProductApi {
     readonly name: string;
     readonly idempotencyKey: string;
   }): Promise<DeleteEnvironmentSecretResult>;
+  /** The link is a capability for the person who types the values; the values never reach this client. */
+  createSecretInputRequest(input: {
+    readonly projectId: string;
+    readonly environmentId: string;
+    readonly names: readonly string[];
+  }): Promise<SecretInputRequest>;
+  getSecretInputRequest(input: {
+    readonly projectId: string;
+    readonly environmentId: string;
+    readonly requestId: string;
+  }): Promise<SecretInputRequestStatus>;
   sharedMail?(input: SharedMailCommand): Promise<unknown>;
   managedMail?(input: ManagedMailCommand): Promise<unknown>;
 }
@@ -869,6 +906,27 @@ export async function executeConnectionCommand(
         { client: client },
       );
       break;
+    case "connection-credential-request-create":
+      result = await createMakeCredentialRequest(
+        {
+          organization_id,
+          grant_id: command.grantId,
+          "Idempotency-Key": command.idempotencyKey,
+          makeCredentialRequestCreate: {
+            provider_organization_id: command.providerOrganizationId,
+            team_id: command.teamId,
+            selections: command.selections,
+          },
+        },
+        { client },
+      );
+      break;
+    case "connection-credential-request-status":
+      result = await getMakeCredentialRequest(
+        { organization_id, grant_id: command.grantId, request_id: command.requestId },
+        { client },
+      );
+      break;
   }
   return parseConnectionResponse(command.kind, result, origin);
 }
@@ -890,6 +948,24 @@ export class GeneratedSdkProductApi implements ProductApi {
 
   public async connection(command: ConnectionCommand): Promise<unknown> {
     return executeConnectionCommand(this.#client, this.#connectionOrigin, command);
+  }
+
+  public async migrateDatabase(input: {
+    projectId: string;
+    environment: "dev" | "prod";
+    commitSha: string;
+    idempotencyKey: string;
+  }) {
+    return migrateDatabase(
+      {
+        project_id: input.projectId,
+        environment: input.environment,
+        commit_sha: input.commitSha,
+        confirm: true,
+        "Idempotency-Key": input.idempotencyKey,
+      },
+      { client: this.#client },
+    );
   }
 
   public async changeDatabaseCompute(
@@ -919,8 +995,11 @@ export class GeneratedSdkProductApi implements ProductApi {
       { project_id: input.projectId, environment: input.environment },
       { client: this.#client },
     );
-    assertDatabaseCompute(value);
-    if (value.project_id !== input.projectId || value.environment !== input.environment)
+    assertDatabaseComputeRead(value);
+    if (
+      "project_id" in value &&
+      (value.project_id !== input.projectId || value.environment !== input.environment)
+    )
       throw new TypeError("Compute response scope mismatch");
     return value;
   }
@@ -999,6 +1078,13 @@ export class GeneratedSdkProductApi implements ProductApi {
         {
           organization_id: input.organizationId,
           name: input.name,
+          ...(input.permissions === undefined
+            ? {}
+            : {
+                permissions: [...input.permissions] as NonNullable<
+                  Parameters<typeof createUserApiKey>[0]["permissions"]
+                >,
+              }),
           "Idempotency-Key": input.idempotencyKey,
         },
         { client: this.#client },
@@ -1527,13 +1613,13 @@ export class GeneratedSdkProductApi implements ProductApi {
 
   public async getProjectDatabaseSchedule(
     input: Parameters<ProductApi["getProjectDatabaseSchedule"]>[0],
-  ): Promise<DatabaseSchedule> {
+  ): Promise<DatabaseScheduleRead> {
     const value = await getProjectDatabaseSchedule(
       { project_id: input.projectId, environment: input.environment, name: input.name },
       { client: this.#client },
     );
-    assertDatabaseSchedule(value);
-    if (value.name !== input.name || value.environment !== input.environment)
+    assertDatabaseScheduleRead(value);
+    if ("name" in value && (value.name !== input.name || value.environment !== input.environment))
       throw new TypeError(SCHEDULE_SCOPE_MISMATCH);
     return value;
   }
@@ -1772,9 +1858,9 @@ export class GeneratedSdkProductApi implements ProductApi {
   public async createProject(input: ProjectCreateInput): Promise<ProjectCreateOperation> {
     return createProject(
       {
-        "Idempotency-Key": input.idempotencyKey,
+        ...(input.idempotencyKey === undefined ? {} : { "Idempotency-Key": input.idempotencyKey }),
         createProjectRequest: {
-          organization_id: input.organizationId,
+          ...(input.organizationId === undefined ? {} : { organization_id: input.organizationId }),
           name: input.name,
           ...(input.dataMode === undefined ? {} : { data_mode: input.dataMode }),
           ...(input.devAccessMode === undefined ? {} : { dev_access_mode: input.devAccessMode }),
@@ -2167,6 +2253,36 @@ export class GeneratedSdkProductApi implements ProductApi {
     );
   }
 
+  public async createSecretInputRequest(input: {
+    readonly projectId: string;
+    readonly environmentId: string;
+    readonly names: readonly string[];
+  }): Promise<SecretInputRequest> {
+    return createSecretInputRequest(
+      {
+        project_id: input.projectId,
+        environment_id: input.environmentId,
+        createSecretInputRequest: { names: [...input.names] },
+      },
+      { client: this.#client },
+    );
+  }
+
+  public async getSecretInputRequest(input: {
+    readonly projectId: string;
+    readonly environmentId: string;
+    readonly requestId: string;
+  }): Promise<SecretInputRequestStatus> {
+    return getSecretInputRequest(
+      {
+        project_id: input.projectId,
+        environment_id: input.environmentId,
+        request_id: input.requestId,
+      },
+      { client: this.#client },
+    );
+  }
+
   public sharedMail(input: SharedMailCommand) {
     return executeSharedMail(this.#client, input);
   }
@@ -2175,6 +2291,9 @@ export class GeneratedSdkProductApi implements ProductApi {
     return executeManagedMail(this.#client, input);
   }
 
+  public containerJob(operation: ContainerJobOperationId, input: Record<string, unknown>) {
+    return executeContainerJob(this.#client, operation, input);
+  }
   public nativeAuth(input: NativeAuthCommand) {
     return executeNativeAuth(this.#client, input);
   }

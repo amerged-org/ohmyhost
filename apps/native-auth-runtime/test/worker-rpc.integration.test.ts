@@ -487,6 +487,27 @@ it("validates a real PostgreSQL session through a scoped workerd binding", async
       expect.arrayContaining([expect.objectContaining({ id: session.user.id, email })]),
     );
     expect((await mf.dispatchFetch("https://client.example/admin/member")).status).toBe(403);
+    const limiterRows = async () =>
+      (
+        await pool.query(
+          "select key_digest, count from native_password_rate_limit order by key_digest",
+        )
+      ).rows;
+    const beforeInvalidCookies = await limiterRows();
+    for (const invalid of [
+      "__Host-omh_native.session_token=unsigned",
+      "__Host-omh_native.session_token=malformed.%ZZ",
+      `__Host-omh_native.session_token=invalid.${Buffer.alloc(32).toString("base64")}`,
+    ]) {
+      const rejected = await mf.dispatchFetch("https://client.example/", {
+        method: "POST",
+        body: invalid,
+      });
+      expect(rejected.status).toBe(200);
+      expect(await rejected.json()).toBeNull();
+    }
+    expect(await limiterRows()).toEqual(beforeInvalidCookies);
+
     const response = await mf.dispatchFetch("https://client.example/", {
       method: "POST",
       body: cookie,

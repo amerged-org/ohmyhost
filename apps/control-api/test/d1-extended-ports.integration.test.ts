@@ -12,10 +12,10 @@ import { createD1GithubPushConsumer } from "../src/d1-github-auto-deploy.js";
 import { GeneratedSdkProductApi } from "../../product-cli/src/product-api.js";
 import { GeneratedSdkLocalMcpClient } from "../../mcp/src/local-client.js";
 import { createLocalOhmyhostMcpHandler } from "../../mcp/src/local-server.js";
+import type { PreviewExecutionBinding } from "../src/preview-surface.js";
 import {
   createD1ExtendedPorts,
   lazyPort,
-  wakeOperationPublisher,
   type D1ExtendedBindings,
 } from "../src/d1-extended-ports.js";
 
@@ -51,7 +51,6 @@ it("builds each Core port on first use, names the binding a call lacks and runs 
           clock,
           ids,
         }),
-      woken: string[] = [],
       bindings = {
         CONTROL_RUNTIME: {
           ...store.customerReads,
@@ -78,7 +77,6 @@ it("builds each Core port on first use, names the binding a call lacks and runs 
         SOURCE_INSPECTOR: { managedGit: async () => ({}), managedBlob: async () => ({}) },
         MANAGED_ARTIFACTS_NAMESPACE_US: "artifacts-us",
         MANAGED_ARTIFACTS_NAMESPACE_EU: "artifacts-eu",
-        OPERATION_PUBLISHER: { wake: async () => void woken.push("wake") },
         AUTH_STATUS: { fetch: async () => Response.json({}) },
         ENVIRONMENT_SECRET_KEY_BASE64: Buffer.alloc(32, 0x43).toString("base64"),
         ENVIRONMENT_SECRET_KEY_VERSION: "1",
@@ -175,13 +173,6 @@ it("builds each Core port on first use, names the binding a call lacks and runs 
     let built = 0;
     const once = lazyPort(() => ((built += 1), { answer: 42 }));
     expect([once.answer, once.answer, built]).toEqual([42, 42, 1]);
-
-    // The publisher is woken as a method of its binding; a Worker without it fails the wake, not the build.
-    await wakeOperationPublisher(bindings)();
-    expect(woken).toEqual(["wake"]);
-    await expect(wakeOperationPublisher({})()).rejects.toThrow(
-      "operation_publisher_binding_required",
-    );
   } finally {
     await control.dispose();
   }
@@ -230,13 +221,34 @@ it("runs the public preview lifecycle through real Core, generated clients and l
       fence: vi.fn(async (input: unknown) => {
         void input;
       }),
-      wake: vi.fn(async () => {}),
+      wake: vi.fn<NonNullable<PreviewExecutionBinding["wake"]>>(
+        async ({ previewId, runtimeGeneration, tokenGeneration }) => {
+          // Simulate the runtime having started and applied the selected source in Core.
+          await db
+            .prepare(
+              `UPDATE project_previews SET state='ready', applied_connection_id=target_connection_id,
+               applied_generation=target_generation, applied_sequence=target_sequence,
+               applied_commit=target_commit, applied_database='{"enabled":false,"migrations":[]}',
+               row_version=row_version+1, updated_at=?4
+               WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3
+               AND retirement='none' AND target_sequence IS NOT NULL`,
+            )
+            .bind(
+              previewId,
+              runtimeGeneration,
+              tokenGeneration,
+              storedTimestamp(clock.now().toISOString()),
+            )
+            .run();
+        },
+      ),
       sourceChanged: vi.fn(async () => {}),
     };
     const extended = createD1ExtendedPorts({
       bindings: {
         PREVIEW_API_RUNTIME: store.previews,
         PREVIEW_EXECUTION: execution,
+        MANAGED_SOURCE_RUNTIME: store.managedSource,
         SOURCE_INSPECTOR: source,
         ENVIRONMENT_SECRET_KEY_BASE64: Buffer.alloc(32, 0x43).toString("base64"),
         ENVIRONMENT_SECRET_KEY_VERSION: "1",
@@ -310,6 +322,11 @@ it("runs the public preview lifecycle through real Core, generated clients and l
     };
     const opened = await tool("open");
     expect(opened.result.isError).not.toBe(true);
+    expect(JSON.parse(opened.result.content?.[0]?.text ?? "null")).toMatchObject({
+      status: "ready",
+      applied_source: { sequence: 1, commit_sha: head },
+      ready_to_show: true,
+    });
     const initial = await cli.preview("get", { projectId: p.projectId, environment: "prod" });
     expect(initial.source).toMatchObject({ sequence: 1, commit_sha: head });
     expect((await tool("get")).result.isError).not.toBe(true);

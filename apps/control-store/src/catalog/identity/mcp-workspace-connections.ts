@@ -33,9 +33,8 @@ export async function listOrganizationMcpConnections(context: CatalogContext, ra
 }
 
 /**
- * Disconnects the consent behind one grant from this workspace only, and only for this workspace: the account
- * keeps its other workspaces. Answers `pending` while a provider use of the consent still drains, like the account
- * disconnect; null when the workspace has no such grant.
+ * Fences the consent behind one grant in this workspace immediately. Answers `pending` while a provider use of
+ * the consent still drains, like the account disconnect, or null when the workspace has no such grant.
  */
 export async function revokeOrganizationMcpConnection(context: CatalogContext, raw: unknown) {
   const i = orgScope.extend({ connectionId, now: instant }).parse(raw),
@@ -52,19 +51,12 @@ export async function revokeOrganizationMcpConnection(context: CatalogContext, r
     clientId: grant.client_id,
     consentHash: grant.consent_hash,
   };
-  try {
-    await db
-      .prepare(
-        "INSERT INTO mcp_client_revocations(organization_id,user_id,client_id,consent_hash,revoked_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
-      )
-      .bind(i.organizationId, consent.userId, consent.clientId, consent.consentHash, i.now)
-      .run();
-  } catch (error) {
-    // A recovery that uses this consent refuses the tombstone until it finishes: the caller retries.
-    if (error instanceof Error && error.message.includes("mcp_connection_recovery_use_active"))
-      return { state: "pending" as const };
-    throw error;
-  }
+  await db
+    .prepare(
+      "INSERT INTO mcp_client_revocations(organization_id,user_id,client_id,consent_hash,revoked_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+    )
+    .bind(i.organizationId, consent.userId, consent.clientId, consent.consentHash, i.now)
+    .run();
   return {
     state:
       (await consentUseActive(db, consent)) === null ? ("revoked" as const) : ("pending" as const),

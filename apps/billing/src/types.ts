@@ -35,6 +35,7 @@ export interface BillingCheckoutObservation
 }
 
 export interface BillingPaidInvoice {
+  initialSubscriptionInvoice: boolean;
   accountId: string;
   mode: "test" | "live";
   customerId: string;

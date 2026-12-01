@@ -1522,6 +1522,9 @@ describe("product command workflow", () => {
 
   it("completes deletion only after the durable tombstone delay, final removal, and post-delete 404s", async () => {
     const dependencies = ports();
+    vi.mocked(dependencies.wfp.cleanupInventory)
+      .mockResolvedValueOnce({ status: "jobs_pending" })
+      .mockResolvedValueOnce({ status: "pending" });
     const stepNames: string[] = [];
     const durableStep: ProductWorkflowStepPort = {
       do: async (name, _config, run) => {
@@ -1533,11 +1536,14 @@ describe("product command workflow", () => {
     await expect(
       runProductCommandWorkflow(command("ProjectDeletionRequestedV1"), durableStep, dependencies),
     ).resolves.toEqual({ status: "succeeded", persistence: "applied" });
+    expect(durableStep.sleep).toHaveBeenCalledWith("wait-for-job-retirement-1", "1 minute");
     expect(stepNames).toEqual([
       "remove-project-function-schedules",
       "publish-deletion-tombstone",
       "retain-deletion-tombstone",
       "cleanup-run-inventory",
+      "observe-job-retirement-1",
+      "cleanup-run-inventory-1",
       "observe-sustained-route-404",
       "finalize-deletion-tombstone",
       "persist-product-command-completion",

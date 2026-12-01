@@ -76,6 +76,8 @@ export const KNOWN_METERS = Object.freeze({
   "mail.sent": { unit: "recipient", window: "instant" },
   "mail.received": { unit: "message", window: "instant" },
   "ai.cost": { unit: "usd_micro", window: "instant", refusesUnpriced: true },
+  "container-job.basic.duration": { unit: "millisecond", window: "instant", refusesUnpriced: true },
+  "container-job.build.duration": { unit: "millisecond", window: "instant", refusesUnpriced: true },
   "browser.duration": { unit: "millisecond", window: "instant", refusesUnpriced: true },
 });
 
@@ -199,6 +201,17 @@ export function parseRateCard(text) {
   probePricing(card, effectiveMs);
   for (const rate of rates) {
     unitIsKnown(rate);
+    if (
+      (rate.meter === "container-job.basic.duration" ||
+        rate.meter === "container-job.build.duration") &&
+      (rate.provider_cost_micros === null ||
+        BigInt(rate.provider_cost_micros) <= 0n ||
+        BigInt(rate.credit_micros) * 7n !== BigInt(rate.provider_cost_micros) * 2300n)
+    )
+      fail(
+        "CREDIT_PRICES_RATE_INVALID",
+        "Container job profiles use the published provider-cost conversion",
+      );
     if (
       rate.meter === "browser.duration" &&
       (rate.provider_cost_micros === null ||

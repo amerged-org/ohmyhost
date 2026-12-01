@@ -13,6 +13,13 @@ import { disconnectGrant, refreshGrant, type GrantLifecycleCore } from "./grant-
 import { reconcileConnections, type MaintenanceCore } from "./maintenance.js";
 import { listConnectionCatalog, observeMutation } from "./management.js";
 import { runMakeAction, type ExecutionCore, type MakeActionRequest } from "./make-action.js";
+import {
+  createMakeCredentialRequest,
+  getMakeCredentialRequest,
+  type MakeCredentialRequestCore,
+  type MakeCredentialRequestInput,
+  type MakeCredentialRequestLookup,
+} from "./make-credential-requests.js";
 import type {
   MutationAuthority,
   CatalogRequest,
@@ -32,9 +39,11 @@ export interface BrokerEnvironment {
   MAKE_OAUTH_ENABLED?: string;
   MAKE_DISCOVERY_ENABLED?: string;
   MAKE_EXECUTION_ENABLED?: string;
+  MAKE_CREDENTIAL_REQUESTS_ENABLED?: string;
   CONNECTION_CORE?: CoreConnectionPort &
     GrantLifecycleCore &
     Partial<ExecutionCore> &
+    Partial<MakeCredentialRequestCore> &
     import("./management.js").CatalogCore;
   CONNECTION_AUTHORITY?: OriginObserver & {
     rateLimitConnectionRequest(input: { clientAddress: string | null }): Promise<boolean>;
@@ -202,6 +211,40 @@ export class ConnectionBrokerManagementService
       registration: makeRegistration(environment).registration,
       refresh: refreshFor(this.env),
     });
+  }
+  private async credentialRequestDependencies(): Promise<
+    Parameters<typeof createMakeCredentialRequest>[1]
+  > {
+    const environment = this.env.PLATFORM_ENVIRONMENT;
+    const core = this.env.CONNECTION_CORE;
+    const observer = this.env.CONNECTION_AUTHORITY;
+    const vaultKey = this.env.GRANT_KEY;
+    if (
+      this.env.MAKE_CREDENTIAL_REQUESTS_ENABLED !== "true" ||
+      (environment !== "development" && environment !== "production") ||
+      !observer ||
+      !vaultKey ||
+      !core?.readMakeCredentialRequest ||
+      !core.admitMakeCredentialRequest ||
+      !core.finishMakeCredentialRequest ||
+      (await this.catalogReadiness({ provider: "make" })).state !== "available"
+    )
+      throw new Error("connection_provider_unavailable");
+    return {
+      environment,
+      core: core as MakeCredentialRequestCore,
+      observer,
+      key: Uint8Array.from(atob(vaultKey), (character) => character.charCodeAt(0)),
+      registration: makeRegistration(environment).registration,
+      refresh: refreshFor(this.env),
+      fetcher: fetch,
+    };
+  }
+  async createMakeCredentialRequest(input: MakeCredentialRequestInput) {
+    return createMakeCredentialRequest(input, await this.credentialRequestDependencies());
+  }
+  async getMakeCredentialRequest(input: MakeCredentialRequestLookup) {
+    return getMakeCredentialRequest(input, await this.credentialRequestDependencies());
   }
   async disconnectConnectionGrant(input: {
     organizationId: string;

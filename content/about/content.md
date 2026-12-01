@@ -11,7 +11,7 @@ teams can build and operate applications through the same platform.
 
 ohmyho.st is hosting for vibe-coded apps, operated by your coding agent. You keep working in Claude Code, Cursor or Codex. The agent installs the ohmyho.st CLI and MCP server, you sign in once in the browser, and from then on it plans, deploys, checks usage and exports through 62 MCP tools. Expensive or destructive actions come in pairs, so you see the plan before anything happens: deployment_plan then deployment_create, promotion_plan then promotion_execute, rollback_plan then rollback_execute, delete_plan then delete_execute. Secrets never pass through the chat: secret_set_command returns a stdin-only CLI command, and the value goes from your terminal to the platform without touching the conversation.
 
-What it hosts: Next.js, Vite with React, and TanStack Start, deployed from a GitHub repository you authorize. GitHub is the only deployment source. Every project gets a Dev and a Prod environment on a three-word hostname under check.omh.st. A domain you own is a Paid capability and uses credits. Transactional mail sends from a verified subdomain of your own domain, also Paid, metered per recipient.
+What it hosts: Next.js, Vite with React, and TanStack Start, deployed from a GitHub repository you authorize. GitHub is the only deployment source. Free and Paid include a private live preview and live site hosting. Paid workspaces can also deploy a Dev site for testing. A domain you own is a Paid capability and uses credits. Transactional mail sends from a verified subdomain of your own domain, also Paid, metered per recipient.
 
 What it is not:
 

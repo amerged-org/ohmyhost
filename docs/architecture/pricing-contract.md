@@ -64,30 +64,32 @@ Changing a price changes this table in the same commit as the published card: th
 
 Customer prices represented by the immutable rate cards. The AI row is prepared for the owner-approved `ai-orq-2026-11-v1` publication and prospective activation in this release; do not publish the generated public price table before that card is published. The PGCF card requires prospective activation. The `neon.*` rows are persisted meter identifiers of immutable historical cards and apply to historical usage only: Neon usage ended at the retirement gate and Neon is no longer polled. Historical SES and Route 53 charges keep their original rate cards; no current path charges them. "Credits" is the customer price for the listed quantity.
 
-| Meter                      | Quantity                                    | Provider list cost (USD) |     Credits | Rate card                        |
-| -------------------------- | ------------------------------------------- | -----------------------: | ----------: | -------------------------------- |
-| `pgcf.memory.active`       | 256 MiB for one awake hour                  |              unallocated |          10 | `pgcf-memory-2026-10-26-v1`      |
-| `build.sandbox.standard-3` | 60 build seconds                            |                0.0036672 |    1.204938 | `build-sandbox-standard-3-v1`    |
-| `wfp.requests`             | 1,000,000 requests                          |                     0.30 |   98.571429 | `usage-2026-09-07-v1`            |
-| `wfp.cpu`                  | 1,000,000 CPU-ms                            |                     0.02 |    6.571429 | `usage-2026-09-07-v1`            |
-| `neon.compute.scale`       | 1 CU-hour                                   |                    0.222 |   72.942857 | `usage-2026-09-07-v1`            |
-| `neon.compute.performance` | 1 CU-hour                                   |                    0.222 |   91.178571 | `neon-performance-2026-09-12-v1` |
-| `neon.storage.root`        | 1 GB-month                                  |                     0.35 |         115 | `usage-2026-09-07-v1`            |
-| `neon.storage.child`       | 1 GB-month                                  |                     0.35 |         115 | `usage-2026-09-07-v1`            |
-| `neon.history`             | 1 GB-month                                  |                     0.20 |   65.714286 | `usage-2026-09-07-v1`            |
-| `neon.snapshot`            | 1 GB-month                                  |                     0.09 |   29.571429 | `usage-2026-09-07-v1`            |
-| `neon.transfer.public`     | 1 GB                                        |                     0.10 |   32.857143 | `usage-2026-09-07-v1`            |
-| `neon.transfer.private`    | 1 GB                                        |                     0.01 |    3.285714 | `usage-2026-09-07-v1`            |
-| `neon.branches`            | 1 branch-month (744 h)                      |                     1.50 |  492.857143 | `usage-2026-09-07-v1`            |
-| `r2.storage.standard`      | 1 GB for 30 days (daily peak)               |                    0.015 |    4.928571 | `r2-standard-2026-09-09-v1`      |
-| `r2.class_a`               | 1,000,000 operations                        |                     4.50 | 1478.571429 | `r2-standard-2026-09-09-v1`      |
-| `r2.class_b`               | 1,000,000 operations                        |                     0.36 |  118.285714 | `r2-standard-2026-09-09-v1`      |
-| `ai.cost`                  | 10,000 USD micro-units of recorded orq cost |                     0.01 |    1.390895 | `ai-orq-2026-11-v1`              |
-| `browser.duration`         | 1,000 browser milliseconds                  |                 0.000025 |       0.005 | `browser-pdf-2026-11-14-v1`      |
-| `mail.sent`                | 1 sent recipient                            |                   0.0009 |        0.18 | `resend-2026-09-22-v1`           |
-| `mail.received`            | 1 received message                          |                   0.0009 |        0.18 | `resend-2026-09-22-v1`           |
-| `wfp.script`               | 1 deployed script for a 744-hour month      |                     0.02 |    6.571429 | `resources-2026-09-17-v1`        |
-| `domain.custom_hostname`   | 1 paid custom hostname for a 744-hour month |                     0.10 |   32.857143 | `resources-2026-09-17-v1`        |
+| Meter                          | Quantity                                    | Provider list cost (USD) |     Credits | Rate card                        |
+| ------------------------------ | ------------------------------------------- | -----------------------: | ----------: | -------------------------------- |
+| `pgcf.memory.active`           | 256 MiB for one awake hour                  |              unallocated |          10 | `pgcf-memory-2026-10-26-v1`      |
+| `build.sandbox.standard-3`     | 60 build seconds                            |                0.0036672 |    1.204938 | `build-sandbox-standard-3-v1`    |
+| `wfp.requests`                 | 1,000,000 requests                          |                     0.30 |   98.571429 | `usage-2026-09-07-v1`            |
+| `wfp.cpu`                      | 1,000,000 CPU-ms                            |                     0.02 |    6.571429 | `usage-2026-09-07-v1`            |
+| `neon.compute.scale`           | 1 CU-hour                                   |                    0.222 |   72.942857 | `usage-2026-09-07-v1`            |
+| `neon.compute.performance`     | 1 CU-hour                                   |                    0.222 |   91.178571 | `neon-performance-2026-09-12-v1` |
+| `neon.storage.root`            | 1 GB-month                                  |                     0.35 |         115 | `usage-2026-09-07-v1`            |
+| `neon.storage.child`           | 1 GB-month                                  |                     0.35 |         115 | `usage-2026-09-07-v1`            |
+| `neon.history`                 | 1 GB-month                                  |                     0.20 |   65.714286 | `usage-2026-09-07-v1`            |
+| `neon.snapshot`                | 1 GB-month                                  |                     0.09 |   29.571429 | `usage-2026-09-07-v1`            |
+| `neon.transfer.public`         | 1 GB                                        |                     0.10 |   32.857143 | `usage-2026-09-07-v1`            |
+| `neon.transfer.private`        | 1 GB                                        |                     0.01 |    3.285714 | `usage-2026-09-07-v1`            |
+| `neon.branches`                | 1 branch-month (744 h)                      |                     1.50 |  492.857143 | `usage-2026-09-07-v1`            |
+| `r2.storage.standard`          | 1 GB for 30 days (daily peak)               |                    0.015 |    4.928571 | `r2-standard-2026-09-09-v1`      |
+| `r2.class_a`                   | 1,000,000 operations                        |                     4.50 | 1478.571429 | `r2-standard-2026-09-09-v1`      |
+| `r2.class_b`                   | 1,000,000 operations                        |                     0.36 |  118.285714 | `r2-standard-2026-09-09-v1`      |
+| `ai.cost`                      | 10,000 USD micro-units of recorded orq cost |                     0.01 |    1.390895 | `ai-orq-2026-11-v1`              |
+| `container-job.basic.duration` | 60,000 Basic job milliseconds               |                0.0004668 |    0.153378 | `container-jobs-2026-11-v1`      |
+| `container-job.build.duration` | 480,000 Standard-3 build milliseconds       |                0.0293376 |    9.639498 | `container-jobs-2026-11-v1`      |
+| `browser.duration`             | 1,000 browser milliseconds                  |                 0.000025 |       0.005 | `browser-pdf-2026-11-14-v1`      |
+| `mail.sent`                    | 1 sent recipient                            |                   0.0009 |        0.18 | `resend-2026-09-22-v1`           |
+| `mail.received`                | 1 received message                          |                   0.0009 |        0.18 | `resend-2026-09-22-v1`           |
+| `wfp.script`                   | 1 deployed script for a 744-hour month      |                     0.02 |    6.571429 | `resources-2026-09-17-v1`        |
+| `domain.custom_hostname`       | 1 paid custom hostname for a 744-hour month |                     0.10 |   32.857143 | `resources-2026-09-17-v1`        |
 
 - The Performance database profile is priced at 1.25 times the standard rate per measured CU-second. With its doubled compute size this is 2.5 times Paid-standard compute per equal active minute.
 - Customer functions and crons have no dedicated meter. Each run is one `wfp.requests` unit plus its `wfp.cpu`.
@@ -111,6 +113,12 @@ The owner-selected W41 preview rate uses `wall_ms × 21120 + cpu_ms × 20000` pi
 One VM run has one fixed provider label and a rolling credit hold. A physical stop records trusted Worker wall duration and releases the hold immediately; it does not invent a CPU value. The private usage reporter reads Cloudflare `containersUsageAdaptiveGroups` for the exact application, instance and run label. Missing rows stay pending. The first actual CPU observation charges the wall duration and cumulative CPU; later larger provider totals charge only their positive CPU difference. Duplicate/equal/lower observations add no charge. Provider analytics observations are revisable and are not represented as final invoices. Source: [preview usage](../../apps/control-store/src/catalog/previews/usage.ts), [provider observations](../../apps/preview-runtime/src/usage-provider.ts), [D608](decisions/runtime-and-lifecycle.md#d608).
 
 At the start of a funded Preview run, the same fenced reservation batch also initializes missing project Mail key and reputation metadata when the selected environment already has a platform Mail key and an authorized Mail capability is ready. Existing key material and reputation, including a suspension, are never overwritten. A missing capability, key or cross-project key collision leaves this initialization unperformed; it does not change the Preview charge or authorize a Mail send. [Preview reservation](../../apps/control-store/src/catalog/previews/usage.ts), [existing-key initialization](../../apps/control-store/src/catalog/runtime-secrets/platform.ts).
+
+## Project container jobs
+
+Paid projects in both regions can fund short-lived jobs when the build or run meter is active in that platform environment. The [card source](../../content/pricing/container-jobs-v1.json) contains the retail basis for one Basic run and Standard-3 build profile. Each rate uses the ordinary provider-cost conversion and rounds up once to a whole microcredit. The basis assumes full CPU capacity. Cloudflare measures active CPU and provisions memory and disk. At the Basic rates a 12-second run costs 0.030676 credits. The Standard-3 builder costs 0.240988 credits for the same measured period. [Cloudflare container pricing](https://developers.cloudflare.com/containers/platform/pricing/)
+
+Version publication reserves up to eight minutes of builder time. The run quote expires after five minutes and reserves up to the version's declared runtime when accepted, with a platform ceiling of 60 seconds. Each accepted unit of work pins its rate. A rerun of a published version pays only for that run. Running, timed-out or customer-failed work consumes measured runtime up to the reserved maximum. Cancellation charges at most the time elapsed at acceptance of cancellation. Queue time, infrastructure failures, unmeasured work, registry forwarding and platform cleanup carry zero job charge. The profile includes bounded temporary I/O. Files deliberately retained as ordinary project storage follow the storage tariff. [Core accounting](billing-and-pricing.md#project-container-job-settlement)
 
 ## Browser PDF
 

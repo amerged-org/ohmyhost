@@ -5,9 +5,11 @@ import { createCoreSchedulerPersistence } from "../../functions-scheduler/src/pe
 import { planDueRuns } from "../../functions-scheduler/src/scheduler.js";
 import type { ScheduledDispatchPort } from "../../functions-scheduler/src/dispatch.js";
 import type { D1Database } from "../src/d1-types.js";
+import { bucketOf, SharedCoreRouter } from "../src/router.js";
 import { createControlStore } from "../src/store.js";
 import { newUlid } from "../src/catalog/common.js";
 import { functionScheduleStatements } from "../src/catalog/gateway/function-schedules.js";
+import { claimScheduledFunctionRuns } from "../src/catalog/functions-scheduler.js";
 import { runChargeOrg, setProjectBudget } from "../src/catalog/credit/index.js";
 import { createTestControl, losingNthResponse } from "./support/control-d1.js";
 import { gatewayFixture } from "./gateway/gateway-fixture.js";
@@ -244,8 +246,8 @@ it("keeps whole-batch rollback and exclusive claims, refuses ambiguous attempts 
       });
     const openRun = () =>
       c.core.prepare("SELECT attempt,state FROM function_runs WHERE cron='0 4 * * *'").all();
-    // The serving decision is read before the claim is written: a lost decision fails closed, nothing is leased.
-    await expect(tickLosing(2)).rejects.toThrow("Network connection lost");
+    // A lost serving decision leaves the run due and nothing is leased.
+    await tickLosing(2);
     expect(dispatched).toBe(0);
     expect((await openRun()).results).toEqual([{ attempt: 0, state: "due" }]);
     // The lost reply of the claim write itself is an unknown outcome, which never decides another lease.
@@ -262,32 +264,6 @@ it("keeps whole-batch rollback and exclusive claims, refuses ambiguous attempts 
       "store_outcome_unknown",
     );
     expect(await port.insertDueRuns({ runs: [uncertainRun], now })).toBe(0);
-    const beforeFence = (await c.core.prepare("SELECT * FROM function_runs ORDER BY run_id").all())
-      .results;
-    await c.core
-      .prepare(
-        "INSERT INTO bucket_fences(bucket,state,move_id,fenced_at) VALUES(0,'moving',?1,'2026-10-29T00:00:00.000000Z')",
-      )
-      .bind(newUlid())
-      .run();
-    for (const action of [
-      () => port.insertDueRuns({ runs: [due(r, "2026-10-29T08:00:00.000Z")], now }),
-      () => port.claimRuns({ now: "2026-10-29T08:00:00.000Z", limit: 10 }),
-      () =>
-        port.finishRun({
-          runId: first.runId,
-          attempt: 1,
-          outcome: "succeeded",
-          statusCode: 204,
-          now,
-        }),
-      () => port.purgeFinishedRuns({ before: "2026-11-29T00:00:00.000Z" }),
-    ])
-      await expect(action()).rejects.toThrow();
-    expect(
-      (await c.core.prepare("SELECT * FROM function_runs ORDER BY run_id").all()).results,
-    ).toEqual(beforeFence);
-    await c.core.prepare("DELETE FROM bucket_fences").run();
     // Imported rows may hold array-valued origins whose contents the executor cannot use. A decoding
     // failure must also roll back the expired-attempt finalization of the same claim batch.
     const malformed = due(r, "2026-10-29T05:00:00.000Z", "15 4 * * *");
@@ -376,6 +352,84 @@ async function addProject(db: D1Database, organizationId: string) {
   ]);
   return { organizationId, projectId, environmentId };
 }
+
+it("keeps one fenced tenant's schedules and runs frozen while another tenant progresses", async () => {
+  const c = await createTestControl();
+  try {
+    const a = await gatewayFixture(c);
+    const b = await gatewayFixture(c);
+    const bucket = await bucketOf(a.scope.organizationId);
+    expect(await bucketOf(b.scope.organizationId)).not.toBe(bucket);
+    for (const fixture of [a, b])
+      await fixture.db.batch(functionScheduleStatements(fixture.db, scheduled(fixture)));
+    const port = createCoreSchedulerPersistence(a.store.functionsScheduler);
+    const time = "2026-10-29T03:00:00.000Z";
+    const active = due(a, time, "0 3 * * *");
+    const waiting = due(a, time, "1 3 * * *");
+    const live = due(b, time, "0 3 * * *");
+    expect(await port.insertDueRuns({ runs: [active], now })).toBe(1);
+    expect(await port.claimRuns({ now: time, limit: 1 })).toMatchObject([{ runId: active.runId }]);
+    expect(await port.insertDueRuns({ runs: [waiting], now })).toBe(1);
+    await c.core
+      .prepare(
+        "INSERT INTO bucket_fences(bucket,state,move_id,fenced_at) VALUES(?1,'moving',?2,'2026-10-29T00:00:00.000000Z')",
+      )
+      .bind(bucket, newUlid())
+      .run();
+
+    expect(await port.readSchedules()).toMatchObject([{ organizationId: b.scope.organizationId }]);
+    expect(await port.insertDueRuns({ runs: [due(a, time, "2 3 * * *"), live], now })).toBe(1);
+    expect(await port.claimRuns({ now: time, limit: 10 })).toMatchObject([{ runId: live.runId }]);
+    const finish = { attempt: 1, outcome: "succeeded" as const, statusCode: 204, now: time };
+    expect(await port.finishRun({ ...finish, runId: active.runId })).toBeNull();
+    expect(await port.finishRun({ ...finish, runId: live.runId })).toBe("succeeded");
+    expect(await port.purgeFinishedRuns({ before: "2026-11-01T00:00:00.000Z" })).toBe(1);
+    expect(
+      (await c.core.prepare("SELECT run_id, state FROM function_runs ORDER BY state").all())
+        .results,
+    ).toEqual([
+      { run_id: waiting.runId, state: "due" },
+      { run_id: active.runId, state: "running" },
+    ]);
+  } finally {
+    await c.dispose();
+  }
+}, 120_000);
+
+it("leaves runs with an unreadable runtime decision eligible while claiming healthy runs", async () => {
+  const c = await createTestControl();
+  try {
+    const unavailable = await gatewayFixture(c);
+    const healthy = await gatewayFixture(c);
+    const time = "2026-10-29T03:00:00.000Z";
+    const blocked = [due(unavailable, time), due(unavailable, time, "1 4 * * *")];
+    const live = due(healthy, time);
+    const port = createCoreSchedulerPersistence(healthy.store.functionsScheduler);
+    expect(await port.insertDueRuns({ runs: [...blocked, live], now })).toBe(3);
+
+    const router = new SharedCoreRouter(c.core);
+    const route = router.routeOrganization.bind(router);
+    const routeOrganization = vi
+      .spyOn(router, "routeOrganization")
+      .mockImplementation(async (organizationId) => {
+        const resolved = await route(organizationId);
+        return organizationId === unavailable.scope.organizationId
+          ? { ...resolved, db: losingNthResponse(resolved.db, 1) }
+          : resolved;
+      });
+    expect(
+      await claimScheduledFunctionRuns({ directory: c.core, router }, { now: time, limit: 10 }),
+    ).toMatchObject([{ runId: live.runId, attempt: 1 }]);
+    expect(routeOrganization).toHaveBeenCalledTimes(2);
+    await expect(port.claimRuns({ now: time, limit: 10 })).resolves.toEqual(
+      expect.arrayContaining(
+        blocked.map(({ runId }) => expect.objectContaining({ runId, attempt: 1 })),
+      ),
+    );
+  } finally {
+    await c.dispose();
+  }
+}, 120_000);
 
 it("shares one tick's claim between organizations instead of serving the oldest backlog first", async () => {
   const c = await createTestControl();

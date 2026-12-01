@@ -1,10 +1,15 @@
 import { FRAMEWORK_ADMISSION_CONFORMANCE_CORPUS } from "@ohmyhost/contracts/framework-admission-corpus";
 import type { SourceArchiveProvider, SourceArchiveReceipt } from "@ohmyhost/platform";
 import { describe, expect, it, vi } from "vitest";
-import { GithubProviderInputError, GithubProviderTransportError } from "@ohmyhost/provider-github";
+import {
+  createGitHubSourceArchiveProvider,
+  GithubProviderInputError,
+  GithubProviderTransportError,
+} from "@ohmyhost/provider-github";
 
 import {
   createSourceFetcher,
+  normalizeSourceFetcherFailure,
   SourceFetcherCommitNotFoundError,
   SourceFetcherWorkersIncompatibleError,
   SourceFetcherFrameworkConversionRequiredError,
@@ -18,9 +23,11 @@ import {
   nextEdgeEntries,
   sourceEntries,
   tanStackEdgeEntries,
+  viteCompanionEntries,
   viteEntries,
 } from "./tar-fixture.js";
 import type { ArchiveObjectReceipt, BuildArchiveSink } from "../src/build-archive-sink.js";
+import { MigrationBundleInvalidError } from "../src/migration-bundle.js";
 
 const ULIDS = {
   organization: "01J00000000000000000000000",
@@ -117,6 +124,248 @@ const config = {
 };
 
 describe("source fetcher", () => {
+  it("plans a large GitHub archive in the remaining source window and types fixed refusals", async () => {
+    const {
+      knownArchiveSha256: _known,
+      expectedSourceSha256: _expected,
+      region: _region,
+      ...inspection
+    } = request();
+    void _known;
+    void _expected;
+    void _region;
+    const body = new Uint8Array(4096);
+    const archive = await gzipTar(
+      viteEntries(
+        Array.from({ length: 6_000 }, (_, index) => ({
+          path: `fixture/public/asset-${index}.bin`,
+          content: body,
+        })),
+      ),
+    );
+    const overFileLimit = await gzipTar(
+      viteEntries([
+        { path: "fixture/public/big.bin", content: new Uint8Array(5 * 1024 * 1024 + 1) },
+      ]),
+    );
+    const unsupported = await gzipTar(viteEntries([{ path: "fixture/public/link", type: 50 }]));
+    const start = Date.parse("2026-08-19T20:00:00.000Z");
+    let now = start;
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const fetcher = createSourceFetcher({
+      config,
+      now: () => new Date(now),
+      providerFactory: ({ resolver }) =>
+        createGitHubSourceArchiveProvider({
+          repositoryGrantResolver: resolver,
+          appJwtIssuer: { issue: async () => "fixture.jwt" },
+          clock: { now: () => new Date(now) },
+          fetch,
+          userAgent: "ohmyhost-test",
+          requestTimeoutMs: 10_000,
+        }),
+      sinkFactory: vi.fn(),
+      repositoryLinkValidator: vi.fn(),
+    });
+    const timeouts = vi.spyOn(AbortSignal, "timeout");
+    const providerArchive = (response: Response, transferMs = 0, redirectStatus = 302) => {
+      now = start;
+      fetch
+        .mockReset()
+        .mockResolvedValueOnce(
+          Response.json(
+            {
+              token: "fixture-token",
+              expires_at: "2026-08-19T20:59:59.000Z",
+              repository_selection: "selected",
+              repositories: [{ id: inspection.grant.repositoryId }],
+              permissions: { contents: "read" },
+            },
+            { status: 201 },
+          ),
+        )
+        .mockResolvedValueOnce(new Response(inspection.commitSha))
+        .mockImplementationOnce(async () => {
+          now += 2_000;
+          return new Response(null, {
+            status: redirectStatus,
+            headers: {
+              Location: `https://codeload.github.com/${inspection.repository.owner}/${inspection.repository.name}/legacy.tar.gz/${inspection.commitSha}`,
+            },
+          });
+        })
+        .mockImplementationOnce(async () => {
+          const budget = timeouts.mock.lastCall?.[0] ?? 0;
+          now += Math.min(budget, transferMs);
+          if (transferMs >= budget) throw new DOMException("Archive timed out", "TimeoutError");
+          return response;
+        });
+    };
+    try {
+      providerArchive(new Response(new Uint8Array(archive)), 15_000);
+      await expect(fetcher.inspectExact(inspection, start + 26_000)).resolves.toMatchObject({
+        resolvedCommitSha: inspection.commitSha,
+        byteLength: archive.byteLength,
+        frameworkPlan: { adapter: "vite-static" },
+      });
+      expect(timeouts.mock.calls.slice(0, 4)).toEqual([[10_000], [10_000], [10_000], [24_000]]);
+
+      for (const [response, code] of [
+        [
+          new Response(null, {
+            headers: { "Content-Length": String(config.maximumArchiveBytes + 1) },
+          }),
+          "source_archive_too_large",
+        ],
+        [new Response(new Uint8Array(overFileLimit)), "source_archive_too_large"],
+        [new Response(archive.slice(0, -8)), "source_fetch_transport_failed"],
+      ] as const) {
+        providerArchive(response);
+        await expect(fetcher.inspectExact(inspection)).rejects.toMatchObject({ code });
+      }
+
+      providerArchive(new Response(null), 0, 301);
+      await expect(fetcher.inspectExact(inspection)).rejects.toMatchObject({
+        code: "github_source_access_denied",
+      });
+      expect(fetch).toHaveBeenCalledTimes(3);
+
+      providerArchive(new Response(new Uint8Array(unsupported)));
+      const originalAbort = WritableStreamDefaultWriter.prototype.abort;
+      const cleanup = vi
+        .spyOn(WritableStreamDefaultWriter.prototype, "abort")
+        .mockImplementationOnce(async function (
+          this: WritableStreamDefaultWriter,
+          reason: unknown,
+        ) {
+          await originalAbort.call(this, reason);
+          throw new Error("pipe cleanup failed");
+        });
+      try {
+        await expect(fetcher.inspectExact(inspection)).rejects.toMatchObject({
+          code: "source_archive_unsupported",
+        });
+        expect(cleanup).toHaveBeenCalledOnce();
+      } finally {
+        cleanup.mockRestore();
+      }
+
+      for (const [response, code] of [
+        [new Response(null, { status: 404 }), "github_source_access_denied"],
+        [
+          new Response(null, { status: 403, headers: { "Retry-After": "10" } }),
+          "source_fetch_transport_failed",
+        ],
+        [new Response(null, { status: 401 }), "source_fetch_transport_failed"],
+        [
+          Response.json({ message: "Resource not accessible by integration" }, { status: 403 }),
+          "github_source_access_denied",
+        ],
+        [
+          Response.json({ message: "You have exceeded a secondary rate limit." }, { status: 403 }),
+          "source_fetch_transport_failed",
+        ],
+        [
+          Response.json(
+            {
+              message:
+                "There is at least one repository that does not exist or is not accessible to the parent installation.",
+            },
+            { status: 422 },
+          ),
+          "github_source_access_denied",
+        ],
+        [new Response(null, { status: 422 }), "source_fetch_contract_invalid"],
+      ] as const) {
+        now = start;
+        fetch.mockReset().mockResolvedValueOnce(response);
+        await expect(fetcher.inspectExact(inspection)).rejects.toMatchObject({ code });
+      }
+
+      for (const [response, code] of [
+        [
+          Response.json(
+            { message: `No commit found for SHA: ${inspection.commitSha}` },
+            { status: 422 },
+          ),
+          "source_commit_not_found",
+        ],
+        [
+          new Response(null, { status: 422, headers: { "Retry-After": "10" } }),
+          "source_fetch_transport_failed",
+        ],
+        [
+          Response.json(
+            { message: "Validation failed, or the endpoint has been spammed." },
+            { status: 422 },
+          ),
+          "source_fetch_contract_invalid",
+        ],
+      ] as const) {
+        now = start;
+        fetch
+          .mockReset()
+          .mockResolvedValueOnce(
+            Response.json(
+              {
+                token: "fixture-token",
+                expires_at: "2026-08-19T20:59:59.000Z",
+                repository_selection: "selected",
+                repositories: [{ id: inspection.grant.repositoryId }],
+                permissions: { contents: "read" },
+              },
+              { status: 201 },
+            ),
+          )
+          .mockResolvedValueOnce(response);
+        await expect(fetcher.inspectExact(inspection)).rejects.toMatchObject({ code });
+        expect(fetch).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      timeouts.mockRestore();
+    }
+  });
+
+  it("bounds concurrent plan downloads and releases capacity after inspection fails", async () => {
+    const { knownArchiveSha256, expectedSourceSha256, region, ...inspection } = request();
+    void knownArchiveSha256;
+    void expectedSourceSha256;
+    void region;
+    const entered = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const acquireExact = vi.fn<SourceArchiveProvider["acquireExact"]>(async (input, sink) => {
+      const writer = await sink.begin(input.identity);
+      await writer.write(new Uint8Array([31, 139]));
+      entered.resolve(undefined);
+      await release.promise;
+      return writer.commit({ archiveFormat: "tar.gz", byteLength: 2, sha256: DIGEST });
+    });
+    const makeFetcher = () =>
+      createSourceFetcher({
+        config,
+        now: () => new Date("2026-08-19T20:00:00.000Z"),
+        providerFactory: () => ({ acquireExact }),
+        sinkFactory: vi.fn(),
+        repositoryLinkValidator: vi.fn(),
+      });
+    const first = makeFetcher().inspectExact(inspection);
+    const firstFailure = first.catch((error: unknown) => error);
+    await entered.promise;
+    try {
+      await expect(makeFetcher().inspectExact(inspection)).rejects.toMatchObject({
+        code: "source_fetch_transport_failed",
+      });
+      expect(acquireExact).toHaveBeenCalledOnce();
+    } finally {
+      release.resolve(undefined);
+      expect(await firstFailure).toMatchObject({ code: "source_fetch_transport_failed" });
+    }
+    await expect(makeFetcher().inspectExact(inspection)).rejects.toMatchObject({
+      code: "source_fetch_transport_failed",
+    });
+    expect(acquireExact).toHaveBeenCalledTimes(2);
+  });
+
   it("binds the approved one-repository grant and returns only an immutable receipt", async () => {
     const observed = request();
     const provider: SourceArchiveProvider = {
@@ -642,8 +891,10 @@ describe("source fetcher", () => {
         adapter: "nextjs",
         requirement: "nextjs-adapter",
         diagnostic: {
-          code: "source_syntax_invalid",
+          code: "source_syntax_error",
           path: applicationRoot === "." ? "app/page.tsx" : "packages/site/app/page.tsx",
+          line: 1,
+          column: 46,
         },
       });
       expect(JSON.stringify(failure)).not.toContain("do-not-return-this");
@@ -678,6 +929,43 @@ describe("source fetcher", () => {
       diagnostic: incident.diagnostic,
     });
     expect(`${JSON.stringify(refusal)}${String(refusal)}`).not.toContain("do-not-return-this");
+  });
+
+  it("reads migration replacement effects from a bounded replay of the same GitHub commit", async () => {
+    const { knownArchiveSha256, expectedSourceSha256, region, ...inspection } = request();
+    void knownArchiveSha256;
+    void expectedSourceSha256;
+    void region;
+    const archive = await gzipTar(
+      viteCompanionEntries([
+        {
+          path: "fixture/migrations/20261124090000_replace.sql",
+          content:
+            "CREATE OR REPLACE FUNCTION public.touch(id integer) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n",
+        },
+      ]),
+    );
+    const acquireExact = vi.fn<SourceArchiveProvider["acquireExact"]>(async (input, sink) => {
+      const writer = await sink.begin(input.identity);
+      await writer.write(archive);
+      return writer.commit({
+        archiveFormat: "tar.gz",
+        byteLength: archive.byteLength,
+        sha256: DIGEST,
+      });
+    });
+    const fetcher = createSourceFetcher({
+      config,
+      now: () => new Date("2026-08-19T20:00:00.000Z"),
+      providerFactory: () => ({ acquireExact }),
+      sinkFactory: vi.fn(),
+      repositoryLinkValidator: vi.fn(),
+    });
+    await expect(fetcher.inspectExact(inspection)).resolves.toMatchObject({
+      migrationEffects: [expect.stringContaining("replaces function public.touch")],
+    });
+    expect(acquireExact).toHaveBeenCalledTimes(2);
+    expect(acquireExact.mock.calls[1]?.[0]).toEqual(acquireExact.mock.calls[0]?.[0]);
   });
 
   it("returns a stable nonretryable migration naming requirement before provider build", async () => {
@@ -733,6 +1021,13 @@ describe("source fetcher", () => {
     await expect(fetcher.inspectExact(inspection)).rejects.toBeInstanceOf(
       SourceFetcherMigrationFilenameNoncanonicalError,
     );
+    // An unreadable migration file crosses the boundary as a typed refusal naming the file.
+    expect(
+      normalizeSourceFetcherFailure(new MigrationBundleInvalidError("20261123093000_a.sql")),
+    ).toMatchObject({
+      code: "source_migration_invalid",
+      path: "20261123093000_a.sql",
+    });
     sourceArchive = await gzipTar(
       viteEntries().map((entry) =>
         entry.path === "fixture/ohmyhost.yaml"

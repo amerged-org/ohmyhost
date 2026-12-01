@@ -25,7 +25,7 @@
       "binding": "WFP_DISPATCH",
       "namespace": "ohmyho-poc-private-fullstack",
       "outbound": {
-        "service": "ohmyho-wfp-egress-v3-poc-private-fullstack",
+        "service": "ohmyho-wfp-egress-v5-poc-private-fullstack",
         "parameters": ["EGRESS_CONTEXT"],
       },
     },
@@ -70,5 +70,6 @@
     },
   ],
   // WFP_API_TOKEN is a Worker secret: the Workers for Platforms API token of this namespace.
+  // JOB_APP_TOKEN_SECRET is a Worker secret: HMAC key for deployment-scoped jobs gateway tokens.
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 }

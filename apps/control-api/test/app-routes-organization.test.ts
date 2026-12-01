@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { BillingServiceError, type BillingManagementPort } from "../src/billing.js";
+import { createD1GithubOrganizationConnection } from "../src/d1-github.js";
+import { D1_PRODUCT_SURFACE_METHODS } from "../src/d1-product-surface.js";
 import { createControlApi, IdempotencyKeyReusedError } from "../src/index.js";
-import type { ControlApiDependencies } from "../src/index.js";
+import type { AuthenticatedPrincipal, ControlApiDependencies } from "../src/index.js";
 import type { OrganizationMcpConnectionsPort } from "../src/organization-mcp-connections.js";
 import {
   GithubConnectionRequiredError,
@@ -63,6 +65,58 @@ function billingPort(overrides: Partial<BillingManagementPort> = {}): BillingMan
     ...overrides,
   };
 }
+
+it("returns valid workspaces when a workspace ID is malformed or a credit read fails", async () => {
+  const readAccount = vi.fn(async (id: string) => {
+    if (id === ORGANIZATION_ID) throw new Error("Credit read unavailable");
+    return creditAccountBody(id);
+  });
+  const principal = {
+    ...PRINCIPAL,
+    organizationIds: [ORGANIZATION_ID, FOREIGN_ORGANIZATION_ID],
+  };
+  const app = createControlApi(
+    routeDependencies({
+      authentication: { authenticate: async () => principal },
+      currentIdentity: {
+        read: async () => ({
+          email: "user@example.test",
+          organizations: [
+            ...principal.organizationIds.map((id) => ({ id, name: "Workspace " + id })),
+            { id: "malformed", name: "Invalid workspace" },
+          ],
+        }),
+      },
+      credits: {
+        readAccount: readAccount as never,
+        readOrganization: vi.fn(),
+        readUsage: vi.fn(),
+        readBudget: vi.fn(),
+        setBudget: vi.fn(),
+      },
+    }),
+  );
+  const response = await app.request(`${API}/v1/me`, { headers: BEARER });
+  expect(response.status).toBe(200);
+  const identity = await response.json();
+  expect(identity).toMatchObject({
+    actor_id: principal.actorId,
+    organization_ids: principal.organizationIds,
+    organizations: [
+      { id: ORGANIZATION_ID, name: "Workspace " + ORGANIZATION_ID },
+      {
+        id: FOREIGN_ORGANIZATION_ID,
+        name: "Workspace " + FOREIGN_ORGANIZATION_ID,
+        plan: "free",
+        remaining_credits_micros: "5000000",
+      },
+    ],
+  });
+  expect(identity.organizations[0]).toEqual({
+    id: ORGANIZATION_ID,
+    name: "Workspace " + ORGANIZATION_ID,
+  });
+});
 
 describe("organization billing routes", () => {
   const base = `${API}/v1/organizations/${ORGANIZATION_ID}/billing`;
@@ -240,6 +294,9 @@ describe("organization billing routes", () => {
     const billing = billingPort({
       getRecharge: fail as never,
       createCheckout: fail as never,
+      getCheckout: async () => {
+        throw new BillingServiceError(503);
+      },
     });
     const app = createControlApi(routeDependencies({ billing }));
     const recharge = () => app.request(`${base}/recharge`, { headers: BEARER });
@@ -278,6 +335,13 @@ describe("organization billing routes", () => {
     const text = await unexpected.text();
     expect(unexpected.status).toBe(503);
     expect(text).not.toContain("stripe-private-canary");
+
+    const checkoutStatus = await app.request(`${base}/checkouts/${CHECKOUT_ID}`, {
+      headers: BEARER,
+    });
+    expect(checkoutStatus.status).toBe(503);
+    expect(checkoutStatus.headers.get("Retry-After")).toBeNull();
+    expect(await checkoutStatus.json()).not.toHaveProperty("retry_after_seconds");
   });
 
   it("applies authentication, scope, rate limit and permission checks before the port", async () => {
@@ -446,7 +510,8 @@ describe("organization credit reports", () => {
     const missing = await get(store, "credits");
     expect(missing.status).toBe(503);
     expect(await missing.json()).toMatchObject({
-      detail: "Credit report is temporarily unavailable.",
+      detail: "Credit report is temporarily unavailable. Nothing was changed.",
+      retry_after_seconds: 5,
     });
     const thrown = await get(
       report({
@@ -631,7 +696,7 @@ describe("organization GitHub connection routes", () => {
     expect(check).toHaveBeenLastCalledWith({
       principal: PRINCIPAL.authorizationPrincipal,
       resource: { kind: "organization", organizationId: ORGANIZATION_ID },
-      action: "sources:link",
+      action: "integrations:manage",
     });
 
     const denied = createControlApi(
@@ -644,11 +709,105 @@ describe("organization GitHub connection routes", () => {
     expect(github.disconnect).toHaveBeenCalledTimes(1);
   });
 
+  it("lets a revalidated Connect Owner disconnect GitHub in their own workspace", async () => {
+    const owner = {
+      ...PRINCIPAL,
+      credentialId: "workos_connect:client_test:app_consent_test",
+      connectUser: {
+        issuer: "https://connect.example.test",
+        audience: [`${API}/mcp`],
+        clientId: "client_test",
+        userId: "user_1",
+        workosOrganizationId: "org_1",
+        consentId: "app_consent_test",
+        tokenId: null,
+        tokenExpiresAt: Date.parse(NOW) / 1000 + 300,
+      },
+    } satisfies AuthenticatedPrincipal;
+    const authorizeOrganizationAction = vi.fn<() => Promise<"allow" | "deny">>(async () => "allow");
+    const revokeGithubConnection = vi.fn(async () => ({ ...connection, revoked_at: NOW }));
+    const github = createD1GithubOrganizationConnection({
+      runtime: { readGithubConnection: async () => connection, revokeGithubConnection } as never,
+      product: Object.fromEntries(
+        D1_PRODUCT_SURFACE_METHODS.map((method) => [method, vi.fn()]),
+      ) as never,
+      control: { authorizeOrganizationAction },
+      callbackUri: `${API}/v1/github/oauth/callback`,
+      clock: { now: () => new Date(NOW) },
+      ids: { next: () => ORGANIZATION_ID },
+      cipher: {} as never,
+      sessionStatus: { isActive: async () => true },
+      source: {} as never,
+    });
+    const remoteAuthorization = vi.fn(async () => true);
+    const disconnect = (
+      caller: AuthenticatedPrincipal,
+      organizationId = ORGANIZATION_ID,
+      current = caller,
+    ) =>
+      createControlApi(
+        routeDependencies({
+          internalAuthentication: { resolve: async () => caller, revalidate: async () => current },
+          authorization: {
+            check: async ({ principal }) =>
+              principal.subjectId === owner.authorizationPrincipal.subjectId ? "allow" : "deny",
+          },
+          remoteAuthorization,
+          githubOrganizationConnection: github,
+        }),
+      ).request(`${API}/v1/organizations/${organizationId}/github`, { method: "DELETE" });
+    const wrongUser = { ...owner.connectUser, userId: "user_member" };
+    expect((await disconnect(owner, FOREIGN_ORGANIZATION_ID)).status).toBe(404);
+    expect(
+      (
+        await disconnect({
+          ...owner,
+          authorizationPrincipal: { kind: "user", subjectId: "user:user_member" },
+          connectUser: wrongUser,
+        })
+      ).status,
+    ).toBe(404);
+    expect((await disconnect({ ...owner, connectUser: wrongUser })).status).toBe(403);
+    authorizeOrganizationAction.mockResolvedValueOnce("deny");
+    expect((await disconnect(owner)).status).toBe(403);
+    expect(revokeGithubConnection).not.toHaveBeenCalled();
+    authorizeOrganizationAction.mockReset().mockResolvedValue("allow");
+
+    const revoked = await disconnect(owner, ORGANIZATION_ID, { ...owner, organizationIds: [] });
+    expect(revoked.status).toBe(404);
+    expect(await revoked.json()).toMatchObject({ code: "resource_not_found" });
+    expect(revokeGithubConnection).not.toHaveBeenCalled();
+
+    remoteAuthorization.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const denied = await disconnect(owner);
+    expect(denied.status).toBe(404);
+    expect(remoteAuthorization).toHaveBeenLastCalledWith(
+      owner,
+      { kind: "organization", organizationId: ORGANIZATION_ID },
+      "integrations:manage",
+    );
+    expect(revokeGithubConnection).not.toHaveBeenCalled();
+
+    const response = await disconnect(owner);
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toEqual({
+      status: "revoked",
+      connection: { ...connection, revoked_at: NOW },
+    });
+    expect(authorizeOrganizationAction).toHaveBeenCalledWith({
+      organizationId: ORGANIZATION_ID,
+      principalId: owner.actorId,
+      action: "sources:link",
+    });
+    expect(revokeGithubConnection).toHaveBeenCalledOnce();
+  });
+
   it("is unavailable without the connection port and refuses malformed requests", async () => {
     const missing = await createControlApi(routeDependencies()).request(base, { headers: BEARER });
     expect(missing.status).toBe(503);
     expect(await missing.json()).toMatchObject({
-      detail: "GitHub connection is unavailable.",
+      detail: "GitHub connection is unavailable. Nothing was changed.",
+      retry_after_seconds: 5,
       retryable: true,
     });
 
@@ -1185,6 +1344,8 @@ describe("GET /v1/github/oauth/callback", () => {
       expect(json.status).toBe(status);
       expect(JSON.parse(text)).toMatchObject({ code });
       expect(text).not.toContain("github-private-canary");
+      expect(text).not.toContain("Nothing was changed.");
+      expect(json.headers.get("Retry-After")).toBeNull();
       const browser = await call(app, "state=opaque&code=authcode", { Accept: "text/html" });
       expect(browser.status).toBe(303);
       expect(browser.headers.get("Location")).toBe(`/github/authorization-failed?reason=${reason}`);

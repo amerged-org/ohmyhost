@@ -200,16 +200,37 @@ export async function prepareContainerRelease({
   const account = await request("/containers/me");
   if (account.external_account_id !== accountId)
     throw new Error("Container account readback does not match the release account");
-  const bootstrapAllowed =
-    allowContainerBootstrap === true &&
+  const previewBootstrap =
     ["ohmyho-live-preview-poc-private-fullstack", "ohmyho-live-preview-production"].includes(
       configuration.name,
     ) &&
     configuration.containers.length === 1 &&
     configuration.containers[0].class_name === "PreviewSandbox" &&
     configuration.containers[0].scheduling_policy === "durable_object";
+  const publisherBootstrap =
+    ["ohmyho-job-publisher-poc-private-fullstack", "ohmyho-job-publisher-production"].includes(
+      configuration.name,
+    ) &&
+    accountId === "00000000000000000000000000000001" &&
+    configuration.containers.length === 2 &&
+    [
+      ["JobBuild", "builder"],
+      ["JobImagePublisher", "publisher"],
+    ].every(([className, binding]) =>
+      configuration.containers.some(
+        (c) =>
+          c.class_name === className &&
+          c.name === configuration.name + "-" + binding &&
+          c.scheduling_policy === "durable_object" &&
+          isDeepStrictEqual(Object.keys(c.images ?? {}), [binding]),
+      ),
+    );
+  const bootstrapAllowed =
+    allowContainerBootstrap === true && (previewBootstrap || publisherBootstrap);
   if (allowContainerBootstrap && !bootstrapAllowed)
-    throw new Error("Container bootstrap is outside the closed Preview profile");
+    throw new Error(
+      "Container bootstrap is outside the closed Preview profile or Job Publisher profile",
+    );
   const settings = await request(
     `/workers/scripts/${encodeURIComponent(configuration.name)}/settings`,
     "GET",

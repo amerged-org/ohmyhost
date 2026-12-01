@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { URL, fileURLToPath } from "node:url";
-import { mkdtemp, chmod, rm } from "node:fs/promises";
+import { mkdtemp, chmod, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
@@ -11,6 +11,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { testPostgresEnvironment } from "../../scripts/test-postgres-path.mjs";
+import {
+  clonePostgresTemplateData,
+  ensureMigratedPostgresTemplate,
+  fastPostgresStartOptions,
+  fastPostgresTempRoot,
+} from "../../scripts/test-postgres-template.mjs";
 import {
   capture,
   openCapture,
@@ -70,7 +76,10 @@ export async function originalControlFixture(label) {
     pool,
     client,
     local;
-  const directory = await mkdtemp(join(tmpdir(), `omh-control-${label}-`)),
+  const useTemplate = environment.OHMYHOST_PG_TEMPLATE !== "0";
+  const baseTemp = useTemplate ? fastPostgresTempRoot(environment) : tmpdir();
+  await mkdir(baseTemp, { recursive: true });
+  const directory = await mkdtemp(join(baseTemp, `omh-control-${label}-`)),
     data = join(directory, "pg"),
     key = randomBytes(32);
   await chmod(directory, 0o700);
@@ -86,36 +95,80 @@ export async function originalControlFixture(label) {
     await rm(directory, { recursive: true, force: true });
   };
   try {
-    const server = createServer();
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = server.address().port;
-    await new Promise((resolve) => server.close(resolve));
-    await execute("initdb", ["-D", data, "-A", "trust", "-U", "postgres"], { env: environment });
-    await execute(
-      "pg_ctl",
-      [
-        "-D",
-        data,
-        "-l",
-        join(directory, "pg.log"),
-        "-o",
-        `-F -p ${port} -h 127.0.0.1 -k ''`,
-        "-w",
-        "start",
-      ],
-      { env: environment },
-    );
-    started = true;
-    const uri = `postgresql://postgres@127.0.0.1:${port}/postgres`;
-    await runner({
-      databaseUrl: uri,
-      dir: join(repositoryRoot, "packages/database/migrations"),
-      direction: "up",
-      migrationsTable: "control_db_migrations",
-      schema: "public",
-      migrationsSchema: "public",
-      log: () => {},
-    });
+    const reservePort = async () => {
+      const server = createServer();
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const reserved = server.address().port;
+      await new Promise((resolve) => server.close(resolve));
+      return reserved;
+    };
+    let port;
+    let uri;
+    if (useTemplate) {
+      const templateData = await ensureMigratedPostgresTemplate({
+        schema: "public",
+        migrationsDir: join(repositoryRoot, "packages/database/migrations"),
+        initdbArgs: ["-A", "trust", "-U", "postgres"],
+        migrateSchema: async (templateUri) => {
+          await runner({
+            databaseUrl: templateUri,
+            dir: join(repositoryRoot, "packages/database/migrations"),
+            direction: "up",
+            migrationsTable: "control_db_migrations",
+            schema: "public",
+            migrationsSchema: "public",
+            log: () => {},
+          });
+        },
+        env: environment,
+      });
+      clonePostgresTemplateData(templateData, data);
+      port = await reservePort();
+      uri = `postgresql://postgres@127.0.0.1:${port}/postgres`;
+      await execute(
+        "pg_ctl",
+        [
+          "-D",
+          data,
+          "-l",
+          join(directory, "pg.log"),
+          "-o",
+          fastPostgresStartOptions(port),
+          "-w",
+          "start",
+        ],
+        { env: environment },
+      );
+      started = true;
+    } else {
+      await execute("initdb", ["-D", data, "-A", "trust", "-U", "postgres"], { env: environment });
+      port = await reservePort();
+      uri = `postgresql://postgres@127.0.0.1:${port}/postgres`;
+      await execute(
+        "pg_ctl",
+        [
+          "-D",
+          data,
+          "-l",
+          join(directory, "pg.log"),
+          "-o",
+          fastPostgresStartOptions(port),
+          "-w",
+          "start",
+        ],
+        { env: environment },
+      );
+      started = true;
+      await runner({
+        databaseUrl: uri,
+        dir: join(repositoryRoot, "packages/database/migrations"),
+        direction: "up",
+        migrationsTable: "control_db_migrations",
+        schema: "public",
+        migrationsSchema: "public",
+        log: () => {},
+      });
+    }
     pool = new Pool({ connectionString: uri, max: 2 });
     client = new Client({ connectionString: uri });
     await client.connect();

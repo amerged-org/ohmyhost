@@ -109,6 +109,8 @@ export interface MailResendIngressRuntime
 delegate(MailResendIngressRuntime, storeFor, mailResendIngressSurface);
 
 const accountMetadataSurface = {
+  claimFirstPaidConversion: "accountMetadata.claimFirstPaidConversion",
+  claimInitialSignupConversion: "accountMetadata.claimInitialSignupConversion",
   readCurrentIdentityMappings: "accountMetadata.readCurrentIdentityMappings",
   readAccountProfileFacts: "accountMetadata.readAccountProfileFacts",
   recordAccountSignupSource: "accountMetadata.recordAccountSignupSource",
@@ -163,6 +165,7 @@ const cloudflareDomainSurface = {
   finishGrantUse: "cloudflareDomain.finishGrantUse",
   releaseGrantUse: "cloudflareDomain.releaseGrantUse",
   claimAuthorization: "cloudflareDomain.claimAuthorization",
+  readAuthorization: "cloudflareDomain.readAuthorization",
   consumeAuthorization: "cloudflareDomain.consumeAuthorization",
   putGrant: "cloudflareDomain.putGrant",
   readGrant: "cloudflareDomain.readGrant",
@@ -265,6 +268,46 @@ const aiGatewaySurface = {
 export class AiGatewayRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
 export interface AiGatewayRuntime extends Delegated<ControlStore, typeof aiGatewaySurface> {}
 delegate(AiGatewayRuntime, storeFor, aiGatewaySurface);
+
+const retirementSurface = {
+  settleFencedBuild: "containerJobRetirement.settleFencedBuild",
+  pendingVersions: "containerJobRetirement.pendingVersions",
+  claimVersion: "containerJobRetirement.claimVersion",
+  recordIdentity: "containerJobRetirement.recordIdentity",
+  completeVersion: "containerJobRetirement.completeVersion",
+} as const satisfies Surface<ControlStore>;
+export class ContainerJobRetirementRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface ContainerJobRetirementRuntime
+  extends Delegated<ControlStore, typeof retirementSurface> {}
+delegate(ContainerJobRetirementRuntime, storeFor, retirementSurface);
+
+const containerJobsSurface = {
+  publishVersion: "containerJobs.publishVersion",
+  getVersion: "containerJobs.getVersion",
+  quoteRun: "containerJobs.quoteRun",
+  startRun: "containerJobs.startRun",
+  getRun: "containerJobs.getRun",
+  cancelRun: "containerJobs.cancelRun",
+} as const;
+export class ContainerJobsRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface ContainerJobsRuntime
+  extends Delegated<ControlStore, typeof containerJobsSurface> {}
+delegate(ContainerJobsRuntime, storeFor, containerJobsSurface);
+
+const containerJobsExecutorSurface = {
+  claimBuild: "containerJobsExecutor.claimBuild",
+  readBuildSource: "containerJobsExecutor.readBuildSource",
+  finishBuild: "containerJobsExecutor.finishBuild",
+  claimAttempt: "containerJobsExecutor.claimAttempt",
+  markRunning: "containerJobsExecutor.markRunning",
+  getAttempt: "containerJobsExecutor.getAttempt",
+  finishAttempt: "containerJobsExecutor.finishAttempt",
+  listDispatches: "containerJobsExecutor.listDispatches",
+} as const;
+export class ContainerJobsExecutorRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface ContainerJobsExecutorRuntime
+  extends Delegated<ControlStore, typeof containerJobsExecutorSurface> {}
+delegate(ContainerJobsExecutorRuntime, storeFor, containerJobsExecutorSurface);
 
 const browserGatewaySurface = {
   authorizeKey: "browserGateway.authorizeKey",
@@ -394,6 +437,12 @@ const controlSurface = {
   mutateEnvironmentSecret: "secrets.mutateEnvironmentSecret",
   listEnvironmentSecrets: "secrets.listEnvironmentSecrets",
   authorizeProviderEnvironmentSecret: "secrets.authorizeProviderEnvironmentSecret",
+  // The protected secret form of a signed-in CLI or user API token.
+  createSecretInputRequest: "secretInputRequests.createSecretInputRequest",
+  readSecretInputRequest: "secretInputRequests.readSecretInputRequest",
+  consumeSecretInputRequest: "secretInputRequests.consumeSecretInputRequest",
+  completeSecretInputRequest: "secretInputRequests.completeSecretInputRequest",
+  readSecretInputRequestStatus: "secretInputRequests.readSecretInputRequestStatus",
   // Context I: project domains (the Cloudflare platform hostnames).
   claimCloudflareProjectDomainsOperation: "domains.claimCloudflareProjectDomainsOperation",
   putCloudflareProjectDomains: "domains.putCloudflareProjectDomains",
@@ -489,6 +538,9 @@ const connectionBrokerSurface = {
   readMakeActionBinding: "connections.readMakeActionBinding",
   admitMakeActionExecution: "connections.admitMakeActionExecution",
   finishMakeActionExecution: "connections.finishMakeActionExecution",
+  readMakeCredentialRequest: "connections.readMakeCredentialRequest",
+  admitMakeCredentialRequest: "connections.admitMakeCredentialRequest",
+  finishMakeCredentialRequest: "connections.finishMakeCredentialRequest",
   retainConnectionRefreshOrphan: "connections.retainConnectionRefreshOrphan",
   readConnectionRefreshOrphan: "connections.readConnectionRefreshOrphan",
   claimConnectionRefreshOrphanRevocation: "connections.claimConnectionRefreshOrphanRevocation",
@@ -631,7 +683,11 @@ const workosSurface = {
   readCreditWarningScope: "identity.readCreditWarningScope",
   isCreditWarningOwner: "identity.isCreditWarningOwner",
   isSignupFeedbackClaim: "identity.isSignupFeedbackClaim",
+  readWorkosSignupSweep: "identity.readWorkosSignupSweep",
+  advanceWorkosSignupSweep: "identity.advanceWorkosSignupSweep",
+  recordWorkosSignupRetry: "identity.recordWorkosSignupRetry",
   prepareWorkosOnboarding: "identity.prepareWorkosOnboarding",
+  isPendingWorkosOnboardingMembership: "identity.isPendingWorkosOnboardingMembership",
   claimWorkosOnboardingOrganization: "identity.claimWorkosOnboardingOrganization",
   recordWorkosOnboardingOrganization: "identity.recordWorkosOnboardingOrganization",
   claimWorkosOnboardingMembership: "identity.claimWorkosOnboardingMembership",
@@ -959,6 +1015,7 @@ export interface RuntimeProbeRuntime extends Delegated<ControlStore, typeof runt
 delegate(RuntimeProbeRuntime, storeFor, runtimeProbeSurface);
 
 const billingSurface = {
+  recordPaidCheckoutActor: "stripeBilling.recordPaidCheckoutActor",
   prepareStripeCustomer: "stripeBilling.prepareStripeCustomer",
   confirmStripeCustomer: "stripeBilling.confirmStripeCustomer",
   renewStripeCustomerIntent: "stripeBilling.renewStripeCustomerIntent",
@@ -1032,11 +1089,25 @@ const productApiPreviewSurface = {
   listProjectPendingSources: "previews.listProjectPendingSources",
   prepare: ["previews.prepare", "execution"],
   get: ["previews.get", "execution"],
+  readDatabaseState: "previews.readDatabaseState",
   ensure: ["previews.ensure", "execution"],
   rotate: ["previews.rotate", "execution"],
   confirmRotation: ["previews.confirmRotation", "execution"],
   destroy: ["previews.destroy", "execution"],
   confirmDestroy: ["previews.confirmDestroy", "execution"],
+  createGuestDraft: ["previews.createGuestDraft", "execution"],
+  resolveGuestDraftByEdit: ["previews.resolveGuestDraftByEdit", "execution"],
+  readGuestDraftByClaim: ["previews.readGuestDraftByClaim", "execution"],
+  reserveGuestDraftClaim: ["previews.reserveGuestDraftClaim", "execution"],
+  completeGuestDraftClaim: ["previews.completeGuestDraftClaim", "execution"],
+  expireGuestDrafts: ["previews.expireGuestDrafts", "execution"],
+  listGuestDraftsDueForArchive: ["previews.listGuestDraftsDueForArchive", "execution"],
+  archiveGuestDraft: ["previews.archiveGuestDraft", "execution"],
+  expireArchivedGuestDrafts: ["previews.expireArchivedGuestDrafts", "execution"],
+  markGuestDraftDatabaseActive: ["previews.markGuestDraftDatabaseActive", "execution"],
+  retireGuestDraftDatabase: ["previews.retireGuestDraftDatabase", "execution"],
+  listPendingGuestDraftCleanups: ["previews.listPendingGuestDraftCleanups", "execution"],
+  markGuestDraftCleaned: ["previews.markGuestDraftCleaned", "execution"],
 } as const satisfies Surface<ControlStore>;
 /** Customer control API alone receives encrypted capability custody. */
 export class ProductApiPreviewRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
@@ -1063,6 +1134,7 @@ const projectPreviewSurface = {
   readSource: ["previews.readSource", "execution"],
   recordState: ["previews.recordState", "execution"],
   recordStopped: ["previews.recordStopped", "execution"],
+  recordFailure: ["previews.recordFailure", "execution"],
   recordAppliedSource: ["previews.recordAppliedSource", "execution"],
   recordBackup: ["previews.recordBackup", "execution"],
   listBackupCleanup: ["previews.listBackupCleanup", "execution"],
@@ -1190,6 +1262,7 @@ delegate(ManagedSourceRuntime, storeFor, managedSourceSurface);
 const productApiSurface = {
   readApiProductOperation: "productApi.readApiProductOperation",
   readApiProductScope: "productApi.readApiProductScope",
+  resolveLocalRuntimeScope: "productApi.resolveLocalRuntimeScope",
   readApiProductDeployment: "productApi.readApiProductDeployment",
   readApiProductDeployments: "productApi.readApiProductDeployments",
   readApiProductProject: "productApi.readApiProductProject",
@@ -1300,6 +1373,46 @@ const storageDataSurface = {
 export class StorageDataRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
 export interface StorageDataRuntime extends Delegated<ControlStore, typeof storageDataSurface> {}
 delegate(StorageDataRuntime, storeFor, storageDataSurface);
+
+const jobFileSurface = {
+  requestUpload: "jobFiles.requestUpload",
+  requestDownload: "jobFiles.requestDownload",
+  redeemGrant: "jobFiles.redeemGrant",
+  completeUpload: "jobFiles.completeUpload",
+  reserveOutput: "jobFiles.reserveOutput",
+  completeOutput: "jobFiles.completeOutput",
+  resolveAttemptFile: "jobFiles.resolveAttemptFile",
+  expiredFiles: "jobFiles.expiredFiles",
+  retireFile: "jobFiles.retireFile",
+} as const satisfies Surface<ControlStore>;
+export class JobFileStoreRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface JobFileStoreRuntime extends Delegated<ControlStore, typeof jobFileSurface> {}
+delegate(JobFileStoreRuntime, storeFor, jobFileSurface);
+const jobInputLookupSurface = {
+  resolveAttemptFile: "jobFiles.resolveAttemptFile",
+} as const satisfies Surface<ControlStore>;
+export class JobInputLookupRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface JobInputLookupRuntime
+  extends Delegated<ControlStore, typeof jobInputLookupSurface> {}
+delegate(JobInputLookupRuntime, storeFor, jobInputLookupSurface);
+const jobAppSurface = {
+  quoteRun: "containerJobs.quoteRun",
+  startRun: "containerJobs.startRun",
+  getRun: "containerJobs.getRun",
+  cancelRun: "containerJobs.cancelRun",
+  requestUpload: "jobFiles.requestUpload",
+  requestDownload: "jobFiles.requestDownload",
+} as const satisfies Surface<ControlStore>;
+export class JobAppRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface JobAppRuntime extends Delegated<ControlStore, typeof jobAppSurface> {}
+delegate(JobAppRuntime, storeFor, jobAppSurface);
+const jobBuildSourceSurface = {
+  readBuildSource: "containerJobsExecutor.readBuildSource",
+} as const satisfies Surface<ControlStore>;
+export class JobBuildSourceRuntime extends WorkerEntrypoint<ControlStoreBindings> {}
+export interface JobBuildSourceRuntime
+  extends Delegated<ControlStore, typeof jobBuildSourceSurface> {}
+delegate(JobBuildSourceRuntime, storeFor, jobBuildSourceSurface);
 
 const publicCreditSurface = {
   readCreditAccount: "publicCredits.readCreditAccount",
@@ -1461,6 +1574,11 @@ const databaseProductSurface = {
   releaseProductComputeUse: "productDatabase.releaseComputeUse",
   readDueProductCompute: "productDatabase.readDueCompute",
   acknowledgeProductComputeOutbox: "productDatabase.acknowledgeComputeOutbox",
+  replayProductMigration: "productDatabase.replayMigration",
+  acceptProductMigration: "productDatabase.acceptMigration",
+  claimProductMigration: "productDatabase.claimMigration",
+  completeProductMigration: "productDatabase.completeMigration",
+  readDueProductMigrations: "productDatabase.readDueMigrations",
   issueProductDatabaseAccess: "productDatabase.issueAccess",
   readProductDatabaseAccess: "productDatabase.readAccess",
   readProductDatabaseAccessForIssuance: "productDatabase.readAccessForIssuance",

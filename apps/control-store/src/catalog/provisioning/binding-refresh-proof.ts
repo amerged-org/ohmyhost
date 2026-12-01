@@ -177,6 +177,7 @@ export function bindingRefreshStatements(
       `NOT EXISTS(SELECT 1 FROM project_database_writes competing WHERE competing.project_id=?2 AND competing.completed_at IS NULL)`,
       `NOT EXISTS(SELECT 1 FROM project_database_compute_changes competing WHERE competing.project_id=?2 AND competing.completed_at IS NULL)`,
       `NOT EXISTS(SELECT 1 FROM pgcf_database_compute_changes competing WHERE competing.project_id=?2 AND competing.completed_at IS NULL)`,
+      `NOT EXISTS(SELECT 1 FROM pgcf_database_migrations competing WHERE competing.project_id=?2 AND competing.completed_at IS NULL)`,
       `NOT EXISTS(SELECT 1 FROM pgcf_database_entitlement_actions competing WHERE competing.project_id=?2 AND competing.state IN('reserved','dispatched','pending'))`,
     ],
   )}`;

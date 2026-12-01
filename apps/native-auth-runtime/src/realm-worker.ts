@@ -21,6 +21,8 @@ import {
   createNativePasswordRateLimiter,
   nativeSessionRateAddress,
   nativeSessionRateIdentity,
+  readNativeSessionCookie,
+  verifyNativeSessionCookie,
 } from "./rate-limit.js";
 import { createNativeSocialHandler } from "./social-handler.js";
 import { boundNativeRequest } from "./request-limits.js";
@@ -708,12 +710,14 @@ export class NativeAuthEnvironment extends DurableObject<RealmBindings> {
       new URL(request.url).origin !== authority.realm.canonicalOrigin
     )
       throw new Error("auth_unavailable");
-    const registryStarted = startNativeLatency(latency);
-    let registration;
-    try {
-      registration = initialRegistration ?? (await this.#registry.resolve(ids, deadline.at));
-    } finally {
-      endNativeLatency(latency, "registryMs", registryStarted);
+    let registration = initialRegistration;
+    if (!registration) {
+      const registryStarted = startNativeLatency(latency);
+      try {
+        registration = await this.#registry.resolve(ids, deadline.at);
+      } finally {
+        endNativeLatency(latency, "registryMs", registryStarted);
+      }
     }
     if (registration.receipt.organizationId !== authority.organizationId)
       throw new Error("auth_unavailable");
@@ -802,17 +806,25 @@ export class NativeAuthEnvironment extends DurableObject<RealmBindings> {
       };
     };
     const cipher = nativeCustody(this.env);
-    const limiter = createNativePasswordRateLimiter({
-      pool,
-      secret: registration.secret,
-      trustedClientIdentity: async (incoming) =>
-        internalSession ? nativeSessionRateIdentity(incoming) : client.clientAddress,
-      ...(latency === undefined ? {} : { latency }),
-    });
     const engineSecret =
       "preview" in scope
         ? nativePreviewSecret(registration.secret, scope.preview)
         : registration.secret;
+    const limiter = createNativePasswordRateLimiter({
+      pool,
+      secret: registration.secret,
+      ...("preview" in scope
+        ? { session: { secret: engineSecret, previewId: scope.preview.previewId } }
+        : {}),
+      trustedClientIdentity: async (incoming) =>
+        internalSession
+          ? nativeSessionRateIdentity(
+              incoming,
+              "preview" in scope ? scope.preview.previewId : undefined,
+            )
+          : client.clientAddress,
+      ...(latency === undefined ? {} : { latency }),
+    });
     if (new URL(request.url).pathname === "/api/auth/v1/accept-invitation") {
       if (
         request.method !== "POST" ||
@@ -1143,16 +1155,10 @@ export class NativeAuthEnvironment extends DurableObject<RealmBindings> {
     latency?: NativeLatencyProfile,
   ): Promise<NativeAuthSession | null> {
     if (typeof cookie !== "string" || cookie.length > 16384) throw new Error("auth_unavailable");
-    // Without the native session token there is nothing to check: refuse before any authority or limiter work.
-    // The prefix is the one the engine emits (__Secure- today, __Host- after the cookie change); a bare name is accepted too.
-    const sessionCookie =
-      "preview" in scope
-        ? new RegExp(
-            `(?:^|;\\s*)__Host-omh_native_preview_${readNativePreviewIdentity(scope.preview).previewId}\\.session_token=`,
-            "u",
-          )
-        : /(?:^|;\s*)(?:__Host-|__Secure-)?omh_native\.session_token=/u;
-    if (!sessionCookie.test(cookie)) return null;
+    const previewId =
+      "preview" in scope ? readNativePreviewIdentity(scope.preview).previewId : undefined;
+    const sessionCookie = readNativeSessionCookie(cookie, previewId);
+    if (!sessionCookie?.name.startsWith("__Host-")) return null;
 
     const useAtomic = !("preview" in scope) && atomicEnabled(this.env);
     const authorityStarted = startNativeLatency(latency);
@@ -1191,11 +1197,37 @@ export class NativeAuthEnvironment extends DurableObject<RealmBindings> {
     } finally {
       endNativeLatency(latency, "initialAuthorityMs", authorityStarted);
     }
-    if (!runtimeIdentityMatches(authority, scope)) throw new Error("auth_unavailable");
+    if (
+      !authority.enabled ||
+      !authority.sourceCapable ||
+      !authority.paidAllowed ||
+      !authority.runtimeAllowed ||
+      !runtimeIdentityMatches(authority, scope)
+    )
+      throw new Error("auth_unavailable");
+    let registration = initialRegistration;
+    if (!registration) {
+      const registryStarted = startNativeLatency(latency);
+      try {
+        registration = await this.#registry.resolve(
+          { projectId: scope.projectId, environmentId: scope.environmentId },
+          deadline.at,
+        );
+      } finally {
+        endNativeLatency(latency, "registryMs", registryStarted);
+      }
+    }
+    if (registration.receipt.organizationId !== authority.organizationId)
+      throw new Error("auth_unavailable");
+    const secret =
+      "preview" in scope
+        ? nativePreviewSecret(registration.secret, scope.preview)
+        : registration.secret;
+    if (!verifyNativeSessionCookie(sessionCookie, secret)) return null;
     const response = await this.#fetchPublic(
       new Request(
         `${authority.realm.canonicalOrigin}/api/auth/v1/get-session?disableRefresh=true`,
-        { headers: { cookie, "cf-connecting-ip": nativeSessionRateAddress(cookie) } },
+        { headers: { cookie, "cf-connecting-ip": nativeSessionRateAddress(cookie, previewId) } },
       ),
       { ...authority.realm, ...scope },
       { clientAddress: "private-server" },
@@ -1203,7 +1235,7 @@ export class NativeAuthEnvironment extends DurableObject<RealmBindings> {
       authority,
       true,
       latency,
-      initialRegistration,
+      registration,
       useAtomic,
     );
     if (!response.ok) throw new Error("auth_unavailable");

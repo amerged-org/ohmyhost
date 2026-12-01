@@ -205,13 +205,13 @@ function pooledClient(pool: Pool, configuration: ClientConfig): ProjectDatabaseC
       if (closed) return;
       closed = true;
       if (!client) return;
-      // A tenant query can change the session's timeouts or settings; the next lease of this pooled session must start
-      // from the platform defaults, so RESET ALL runs before the session returns. A session that cannot be reset is destroyed.
+      // Clear session settings, temporary objects, and prepared statements before handing the
+      // backend to another lease. Destroy sessions whose cleanup fails.
       client.on("error", ignorePoolShutdown);
       for (const listener of listeners) client.removeListener("error", listener);
       let reusable = true;
       try {
-        await client.query("RESET ALL");
+        await client.query("DISCARD ALL");
       } catch {
         reusable = false;
       } finally {

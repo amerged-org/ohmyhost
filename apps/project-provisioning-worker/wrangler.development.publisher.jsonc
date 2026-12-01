@@ -11,16 +11,27 @@
   "vars": {
     "RUNTIME_CONFIGURATION_STATE": "configured",
   },
-  "queues": {
-    "producers": [
-      {
-        "binding": "PROJECT_PROVISIONING_QUEUE",
-        "queue": "ohmyho-project-provisioning-poc-private-fullstack",
-      },
-    ],
-  },
+  "workflows": [
+    {
+      "name": "ohmyho-project-provisioning-v1-poc-private-fullstack",
+      "binding": "PROJECT_PROVISIONING_WORKFLOW",
+      "class_name": "ProjectProvisioningWorkflow",
+      "script_name": "ohmyho-project-provisioning-workflow-poc-private-fullstack",
+    },
+    {
+      "name": "ohmyho-deployment-workflow-v1-poc-private-fullstack",
+      "binding": "DEPLOYMENT_WORKFLOW",
+      "class_name": "DeploymentWorkflow",
+      "script_name": "ohmyho-deployment-workflow-poc-private-fullstack",
+    },
+  ],
   "triggers": { "crons": ["*/1 * * * *"] },
   "services": [
+    {
+      "binding": "MANAGED_SOURCE_PROCESSOR",
+      "service": "ohmyho-control-api-poc-private-fullstack",
+      "entrypoint": "ManagedSourceProcessor",
+    },
     {
       "binding": "PROJECT_DISPATCH_RUNTIME",
       "service": "ohmyho-control-store-poc-private-fullstack",

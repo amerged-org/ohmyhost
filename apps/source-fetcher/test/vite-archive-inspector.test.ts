@@ -1,15 +1,20 @@
 import { createHash, webcrypto } from "node:crypto";
 
+import { parseOhmyhostConfigYaml } from "@ohmyhost/contracts";
 import { APPLICATION_ROOT_CONFORMANCE_CORPUS } from "@ohmyhost/contracts/application-root";
 import {
   FrameworkAdmissionError,
+  hasConfigurationFields,
   rootFrameworkConversionDiagnostic,
 } from "@ohmyhost/contracts/framework-admission";
+import { renderConfigurationExample } from "@ohmyhost/contracts/framework-source-rules";
 import { FRAMEWORK_ADMISSION_CONFORMANCE_CORPUS } from "@ohmyhost/contracts/framework-admission-corpus";
 import { NextWorkersIncompatibleError } from "@ohmyhost/adapter-next";
 import { serializeNewProductionFrameworkPlanPreimage } from "@ohmyhost/platform";
 import { describe, expect, it } from "vitest";
 import * as typescript from "typescript";
+import { readMigrationBundle } from "../src/migration-bundle.js";
+import { ArchiveIntegrityError } from "../src/vite-archive-inspector.js";
 
 import {
   FrameworkConversionRequiredError,
@@ -151,18 +156,32 @@ describe("bounded Vite tarball inspection", () => {
     }
   });
 
-  it("preserves source byte limits and UTF-8 validation for selected nested entry modules and imports", async () => {
+  it("preserves 1 MiB source byte limits with typed diagnostics and UTF-8 validation for selected nested entry modules and imports", async () => {
     for (const fixture of httpModuleEntries()) {
       for (const applicationRoot of [".", "apps/customer"]) {
+        const medium = fixture.entries.map((entry) =>
+          entry.path === "fixture/src/server/answer.mjs"
+            ? { ...entry, content: `${entry.content}\n/*${"x".repeat(540 * 1024)}*/` }
+            : entry,
+        );
+        await expect(
+          inspectFrameworkArchive(await gzipTar(httpModuleAtRoot(medium, applicationRoot))),
+        ).resolves.toBeDefined();
+
         for (const path of [fixture.modulePath, "src/server/answer.mjs"]) {
           const oversized = fixture.entries.map((entry) =>
             entry.path === `fixture/${path}`
-              ? { ...entry, content: `/*${"x".repeat(256 * 1024)}*/` }
+              ? { ...entry, content: `/*${"x".repeat(1024 * 1024)}*/` }
               : entry,
           );
           await expect(
             inspectFrameworkArchive(await gzipTar(httpModuleAtRoot(oversized, applicationRoot))),
-          ).rejects.toBeInstanceOf(FrameworkConversionRequiredError);
+          ).rejects.toMatchObject({
+            diagnostic: {
+              code: "runtime_source_file_too_large",
+              path: `${applicationRoot === "." ? "" : `${applicationRoot}/`}${path}`,
+            },
+          });
         }
         const invalidUtf8 = fixture.entries.map((entry) =>
           entry.path.endsWith("answer.mjs") ? { ...entry, content: new Uint8Array([0xff]) } : entry,
@@ -364,12 +383,15 @@ describe("bounded Vite tarball inspection", () => {
         await gzipTar(
           fixtures.map((entry) =>
             entry.path.endsWith("db.ts")
-              ? { ...entry, content: `export default "${"x".repeat(262_144)}";` }
+              ? { ...entry, content: `export default "${"x".repeat(1_048_576)}";` }
               : entry,
           ),
         ),
       ),
-    ).rejects.toMatchObject({ code: "framework_conversion_required", diagnostic: null });
+    ).rejects.toMatchObject({
+      code: "framework_conversion_required",
+      diagnostic: { code: "runtime_source_file_too_large", path: "src/server/db.ts" },
+    });
   });
 
   it("identifies a missing repository config without trusting a nested config", async () => {
@@ -449,9 +471,13 @@ describe("bounded Vite tarball inspection", () => {
         );
         expect(failure).toBeInstanceOf(FrameworkConversionRequiredError);
         // The application-relative finding of the shared rules, named from the repository root.
-        expect((failure as FrameworkConversionRequiredError).diagnostic).toEqual(
-          rootFrameworkConversionDiagnostic(diagnostic, applicationRoot),
-        );
+        const expected = rootFrameworkConversionDiagnostic(diagnostic, applicationRoot);
+        const actual = (failure as FrameworkConversionRequiredError).diagnostic;
+        if (expected?.code === "repository_configuration_invalid") {
+          expect(actual).toMatchObject(expected);
+        } else {
+          expect(actual).toEqual(expected);
+        }
       }
     },
   );
@@ -1100,6 +1126,31 @@ describe("bounded Vite tarball inspection", () => {
     });
   });
 
+  it("lists the replacements of the configured migration directory for a plan and flags an oversized inventory", async () => {
+    const replace = `CREATE OR REPLACE FUNCTION public.touch(id integer) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n`;
+    const entries = viteCompanionEntries([
+      { path: "fixture/migrations/20261124090000_replace.sql", content: replace },
+    ]);
+    for (const source of [entries, nestedApplicationEntries(entries)]) {
+      const archive = await gzipTar(source);
+      expect(await inspectFrameworkArchive(archive)).not.toHaveProperty("migrationEffects");
+      expect(await inspectFrameworkArchive(archive, undefined, true)).toMatchObject({
+        migrationEffects: [
+          "Migration candidate replaces function public.touch(id integer) (must be created by an earlier migration).",
+        ],
+      });
+    }
+    const oversized = viteCompanionEntries([
+      {
+        path: "fixture/migrations/20261124090000_large.sql",
+        content: `-- ${"x".repeat(256 * 1024)}\n`,
+      },
+    ]);
+    expect(await inspectFrameworkArchive(await gzipTar(oversized), undefined, true)).toMatchObject({
+      migrationEffects: [expect.stringContaining("Review the migration inventory.")],
+    });
+  });
+
   it("plans disabled database capabilities without admitting their unused migration inventory", async () => {
     const entries = viteCompanionEntries([
       { path: "fixture/migrations/001_unused.sql", content: "DROP TABLE public.unused;\n" },
@@ -1157,6 +1208,52 @@ describe("bounded Vite tarball inspection", () => {
     await expect(inspectFrameworkArchive(archive)).rejects.toBeInstanceOf(
       MigrationFilenameNoncanonicalError,
     );
+
+    // The same version with canonical names yields its files in order, with the digest form the ledger stores.
+    const sql = "create table public.items(id uuid primary key);\n";
+    const canonical = (content: string) =>
+      gzipTar(
+        viteCompanionEntries([
+          { path: "fixture/migrations/", type: 53 },
+          { path: "fixture/migrations/20261123094500_second.sql", content },
+          { path: "fixture/migrations/20261123093000_first.sql", content },
+        ]),
+      );
+    expect(await readMigrationBundle(await canonical(sql))).toMatchObject({
+      databaseEnabled: true,
+      auth: { provider: "better-auth" },
+      migrations: [
+        {
+          path: "20261123093000_first.sql",
+          size: sql.length,
+          digest: `sha256:${createHash("sha256").update(sql).digest("hex")}`,
+        },
+        { path: "20261123094500_second.sql" },
+      ],
+    });
+    // What a build refuses is refused here: carriage returns, and a version without a database has no files.
+    await expect(readMigrationBundle(await canonical("select 1;\r\n"))).rejects.toMatchObject({
+      code: "migration_sql_not_admitted",
+      path: "20261123093000_first.sql",
+    });
+    const disabled = viteCompanionEntries([
+      { path: "fixture/migrations/20261123093000_first.sql", content: sql },
+    ]).map((entry) =>
+      entry.path === "fixture/ohmyhost.yaml" && typeof entry.content === "string"
+        ? {
+            ...entry,
+            content: entry.content
+              .replace("database:\n  enabled: true\n", "database:\n  enabled: false\n")
+              .replace("provider: better-auth", "provider: none")
+              .replace("mail:\n  enabled: true\n", "mail:\n  enabled: false\n"),
+          }
+        : entry,
+    );
+    expect(await readMigrationBundle(await gzipTar(disabled))).toEqual({
+      databaseEnabled: false,
+      auth: { provider: "none" },
+      migrations: [],
+    });
   });
 
   it("selects the production TanStack Start adapter from bounded package evidence", async () => {
@@ -1395,6 +1492,71 @@ describe("bounded Vite tarball inspection", () => {
     await expect(inspectFrameworkArchive(archive)).rejects.toBeInstanceOf(
       NextWorkersIncompatibleError,
     );
+  });
+
+  it("returns all invalid YAML fields and a valid framework and package-manager example", async () => {
+    const entries = replaceEntry(
+      viteEntries(),
+      "fixture/ohmyhost.yaml",
+      "version: 2\nproject: private_customer_value\nbuild:\n  install: 7\n  command: pnpm run build\n  output: dist\nruntime:\n  mode: private_customer_value\n  healthcheck: /health?private_customer_value=yes\n",
+    );
+    const refusal = await inspectFrameworkArchive(await gzipTar(entries)).catch(
+      (error: unknown) => error,
+    );
+    expect(refusal).toMatchObject({
+      diagnostic: {
+        code: "repository_configuration_invalid",
+        path: "ohmyhost.yaml",
+        fields: expect.arrayContaining([
+          { path: "/version", expected: "1" },
+          { path: "/project", expected: expect.any(String) },
+          { path: "/build/install", expected: "string" },
+          { path: "/runtime/mode", expected: '"static", "edge", "functions", or "auto"' },
+          {
+            path: "/runtime/healthcheck",
+            expected: "a root-relative path without a query, fragment or dot segments",
+          },
+        ]),
+        example: { framework: "vite-static", package_manager: "pnpm", runtime: "static" },
+      },
+    });
+    if (
+      !(refusal instanceof FrameworkConversionRequiredError) ||
+      !hasConfigurationFields(refusal.diagnostic) ||
+      refusal.diagnostic.example === null
+    )
+      throw new Error("Archive did not return a configuration example");
+    expect(
+      parseOhmyhostConfigYaml(renderConfigurationExample(refusal.diagnostic.example)),
+    ).toMatchObject({
+      runtime: { mode: "static" },
+      build: {
+        install: "pnpm install --frozen-lockfile --ignore-scripts",
+        command: "pnpm run build",
+        output: "dist",
+      },
+    });
+    expect(JSON.stringify(refusal)).not.toContain("private_customer_value");
+  });
+
+  it("returns repository-relative, one-based syntax coordinates without a source excerpt", async () => {
+    const entries = replaceEntry(
+      nextEdgeEntries(),
+      "fixture/src/app/page.tsx",
+      "export default function Page() {\n  const private_customer_value = ;\n}\n",
+    );
+    const refusal = await inspectFrameworkArchive(
+      await gzipTar(nestedApplicationEntries(entries)),
+    ).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({
+      diagnostic: {
+        code: "source_syntax_error",
+        path: "site/src/app/page.tsx",
+        line: 2,
+        column: 34,
+      },
+    });
+    expect(JSON.stringify(refusal)).not.toContain("private_customer_value");
   });
 
   it("rejects the withdrawn container mode and standalone output before plan persistence", async () => {
@@ -1719,7 +1881,7 @@ describe("bounded Vite tarball inspection", () => {
       }
     }
     await expect(inspectViteArchive(new Uint8Array([1, 2, 3]))).rejects.toBeInstanceOf(
-      ViteArchiveInspectionError,
+      ArchiveIntegrityError,
     );
     // Customer bytes that are not UTF-8, or a package.json that selects no framework, are refused
     // by the rule that reads that file; outside the selected application they are not read.
@@ -1829,13 +1991,14 @@ describe("bounded Vite tarball inspection", () => {
       nextEdgeEntries([
         {
           path: "fixture/src/app/data.ts",
-          content: `export const data = "${"x".repeat(300 * 1024)}";\n`,
+          content: `export const data = "${"x".repeat(1024 * 1024 + 16)}";\n`,
         },
       ]),
     );
-    await expect(inspectFrameworkArchive(archive)).rejects.toBeInstanceOf(
-      FrameworkConversionRequiredError,
-    );
+    await expect(inspectFrameworkArchive(archive)).rejects.toMatchObject({
+      code: "framework_conversion_required",
+      diagnostic: { code: "runtime_source_file_too_large", path: "src/app/data.ts" },
+    });
   });
 
   it("inspects a reachable helper after more than 2000 unrelated source files", async () => {
@@ -1859,6 +2022,23 @@ describe("bounded Vite tarball inspection", () => {
       { path: "fixture/src/lib/answer.ts", content: "export const answer = 42;\n" },
       ...page,
     ]);
+    await expect(inspectFrameworkArchive(archive)).resolves.toMatchObject({
+      frameworkPlan: { adapter: "nextjs", runtime: "edge" },
+    });
+  });
+
+  it("plans a Next.js app whose route folders hold colocated test files", async () => {
+    // A test beside a page is no runtime source: the archive reader and the Next adapter must
+    // agree, or the adapter asks for a body the reader never retained.
+    const archive = await gzipTar(
+      nextEdgeEntries([
+        {
+          path: "fixture/src/app/page.test.tsx",
+          content: 'import { execSync } from "node:child_process";\nexecSync("true");\n',
+        },
+        { path: "fixture/src/app/__tests__/route.ts", content: "export {};\n" },
+      ]),
+    );
     await expect(inspectFrameworkArchive(archive)).resolves.toMatchObject({
       frameworkPlan: { adapter: "nextjs", runtime: "edge" },
     });

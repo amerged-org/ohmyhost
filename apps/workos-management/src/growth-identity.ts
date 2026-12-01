@@ -1,8 +1,6 @@
 import { readJson } from "./workos-readonly-transport.js";
 
-const TYPES = [
-  "user.created",
-  "user.deleted",
+export const SUCCESSFUL_AUTHENTICATION_EVENTS = [
   "authentication.magic_auth_succeeded",
   "authentication.oauth_succeeded",
   "authentication.password_succeeded",
@@ -10,6 +8,7 @@ const TYPES = [
   "authentication.sso_succeeded",
   "authentication.mfa_succeeded",
 ];
+const TYPES = ["user.created", "user.deleted", ...SUCCESSFUL_AUTHENTICATION_EVENTS];
 const id = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{1,200}$/u.test(value);
 const record = (value: unknown): Record<string, unknown> => {

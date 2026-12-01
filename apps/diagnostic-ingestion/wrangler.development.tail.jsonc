@@ -1,6 +1,7 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "ohmyho-diagnostic-tail-poc-private-fullstack",
+  "account_id": "00000000000000000000000000000001",
   "main": "src/tail-main.ts",
   "compatibility_date": "2026-08-25",
   "compatibility_flags": ["nodejs_compat"],

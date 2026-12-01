@@ -1,4 +1,14 @@
 import {
+  isNormalizedRuntimeDiagnosticRoute,
+  isRuntimeDiagnosticStatusCode,
+  isRuntimeLimitDiagnosticRoute,
+  isRuntimeLogExcerpt,
+  normalizeDiagnosticDurationMs,
+  normalizeDiagnosticExceptionClass,
+  normalizeDiagnosticRequestId,
+  RUNTIME_LIMIT_DIAGNOSTIC_CODES,
+} from "@ohmyhost/contracts/wfp-dispatch";
+import {
   DEPLOYMENT_DIAGNOSTIC_CATALOG,
   type DeploymentDiagnosticCode,
   type DiagnosticSource,
@@ -14,7 +24,17 @@ const markerKeys = [
   "schemaVersion",
   "source",
 ];
+const optionalDetailKeys = [
+  "route",
+  "statusCode",
+  "requestId",
+  "durationMs",
+  "exceptionClass",
+] as const;
 const signedMarkerKeys = [...markerKeys, "markerSignature"].sort();
+const payloadKeys = [...markerKeys, "catalogMessage"];
+const RUNTIME_DETAIL_CODES = new Set<string>(["RUNTIME_FAILED", "RUNTIME_EXCEPTION"]);
+const excerptKeys = ["excerpt", "excerptTruncated"] as const;
 export interface DiagnosticPayload {
   readonly schemaVersion: "ohmyhost.diagnostic/v1";
   readonly diagnosticId: string;
@@ -26,6 +46,13 @@ export interface DiagnosticPayload {
   readonly code: string;
   readonly catalogMessage: string;
   readonly occurredAt: string;
+  readonly route?: string;
+  readonly statusCode?: number;
+  readonly requestId?: string;
+  readonly durationMs?: number;
+  readonly exceptionClass?: string;
+  readonly excerpt?: string;
+  readonly excerptTruncated?: boolean;
 }
 export interface QueueEnvelope {
   readonly schemaVersion: "ohmyhost.diagnostic-queue/v1";
@@ -33,17 +60,21 @@ export interface QueueEnvelope {
   readonly payload: DiagnosticPayload;
   readonly signature: string;
 }
+interface DispatchCorrelation {
+  readonly scriptName: string;
+  readonly nonce: string;
+}
 export function parseMarker(value: unknown): DiagnosticPayload | null {
   const parsed = value;
   if (
     !record(parsed) ||
-    Object.keys(parsed).sort().join() !== markerKeys.join() ||
+    !hasMarkerKeys(parsed, markerKeys) ||
     parsed["schemaVersion"] !== "ohmyhost.diagnostic-marker/v1"
   )
     return null;
   const code = parsed["code"] as DeploymentDiagnosticCode;
   const catalogMessage = DEPLOYMENT_DIAGNOSTIC_CATALOG[code];
-  if (catalogMessage === undefined) return null;
+  if (!Object.hasOwn(DEPLOYMENT_DIAGNOSTIC_CATALOG, code) || !validDetails(parsed)) return null;
   const payload = {
     ...parsed,
     catalogMessage,
@@ -71,14 +102,16 @@ export function parseMarker(value: unknown): DiagnosticPayload | null {
 export async function verifyMarker(
   value: unknown,
   keyBase64: string,
-): Promise<DiagnosticPayload | null> {
+): Promise<{ payload: DiagnosticPayload; dispatch: DispatchCorrelation | undefined } | null> {
+  if (!record(value)) return null;
+  const { dispatch, ...fields } = value;
   if (
-    !record(value) ||
-    Object.keys(value).sort().join() !== signedMarkerKeys.join() ||
-    typeof value["markerSignature"] !== "string"
+    !hasMarkerKeys(fields, signedMarkerKeys) ||
+    typeof fields["markerSignature"] !== "string" ||
+    fields["code"] === "CPU_LIMIT_EXCEEDED"
   )
     return null;
-  const unsigned = {
+  const unsigned: Record<string, unknown> = {
     schemaVersion: value["schemaVersion"],
     diagnosticId: value["diagnosticId"],
     organizationId: value["organizationId"],
@@ -89,11 +122,30 @@ export async function verifyMarker(
     code: value["code"],
     occurredAt: value["occurredAt"],
   };
+  for (const key of optionalDetailKeys) {
+    if (Object.hasOwn(value, key)) unsigned[key] = value[key];
+  }
   const payload = parseMarker(unsigned);
   if (payload === null) return null;
+  let correlation: DispatchCorrelation | undefined;
+  if (Object.hasOwn(value, "dispatch")) {
+    if (
+      payload.source !== "runtime" ||
+      (payload.code !== "RUNTIME_RESOURCE_LIMIT_EXCEEDED" &&
+        !RUNTIME_DETAIL_CODES.has(payload.code)) ||
+      !record(dispatch) ||
+      Object.keys(dispatch).length !== 2 ||
+      typeof dispatch["scriptName"] !== "string" ||
+      !/^[a-z0-9_-]{1,128}$/u.test(dispatch["scriptName"]) ||
+      typeof dispatch["nonce"] !== "string" ||
+      !/^[a-f0-9]{32}$/u.test(dispatch["nonce"])
+    )
+      return null;
+    correlation = { scriptName: dispatch["scriptName"], nonce: dispatch["nonce"] };
+  }
   let signature: Uint8Array;
   try {
-    signature = Uint8Array.from(Buffer.from(value["markerSignature"], "base64url"));
+    signature = Uint8Array.from(Buffer.from(fields["markerSignature"], "base64url"));
   } catch {
     return null;
   }
@@ -110,9 +162,11 @@ export async function verifyMarker(
     "HMAC",
     key,
     signatureBytes,
-    new TextEncoder().encode(JSON.stringify(unsigned)),
+    new TextEncoder().encode(
+      JSON.stringify(correlation === undefined ? unsigned : { ...unsigned, dispatch: correlation }),
+    ),
   ))
-    ? payload
+    ? { payload, dispatch: correlation }
     : null;
 }
 export async function signEnvelope(
@@ -180,6 +234,13 @@ export interface DiagnosticPersistence {
     code: string;
     catalogMessage: string;
     occurredAt: string;
+    route?: string;
+    statusCode?: number;
+    requestId?: string;
+    durationMs?: number;
+    exceptionClass?: string;
+    excerpt?: string;
+    excerptTruncated?: boolean;
     recordedAt: string;
   }): Promise<unknown>;
 }
@@ -207,6 +268,17 @@ export function createConsumer(
           code: payload.code,
           catalogMessage: payload.catalogMessage,
           occurredAt: payload.occurredAt,
+          ...(payload.route === undefined ? {} : { route: payload.route }),
+          ...(payload.statusCode === undefined ? {} : { statusCode: payload.statusCode }),
+          ...(payload.requestId === undefined ? {} : { requestId: payload.requestId }),
+          ...(payload.durationMs === undefined ? {} : { durationMs: payload.durationMs }),
+          ...(payload.exceptionClass === undefined
+            ? {}
+            : { exceptionClass: payload.exceptionClass }),
+          ...(payload.excerpt === undefined ? {} : { excerpt: payload.excerpt }),
+          ...(payload.excerptTruncated === undefined
+            ? {}
+            : { excerptTruncated: payload.excerptTruncated }),
         };
         await persistence.recordDiagnostic({ ...input, recordedAt: new Date().toISOString() });
         message.ack();
@@ -222,13 +294,22 @@ function record(value: unknown): value is Record<string, unknown> {
 function validatePayload(value: unknown): DiagnosticPayload | null {
   if (
     !record(value) ||
-    Object.keys(value).sort().join() !==
-      "catalogMessage,code,deploymentId,diagnosticId,environmentId,occurredAt,organizationId,projectId,schemaVersion,source" ||
+    !hasMarkerKeys(value, payloadKeys, [...optionalDetailKeys, ...excerptKeys]) ||
+    !validDetails(value) ||
     value["schemaVersion"] !== "ohmyhost.diagnostic/v1"
   )
     return null;
   const code = value["code"] as DeploymentDiagnosticCode;
-  if (DEPLOYMENT_DIAGNOSTIC_CATALOG[code] !== value["catalogMessage"]) return null;
+  if (
+    !Object.hasOwn(DEPLOYMENT_DIAGNOSTIC_CATALOG, code) ||
+    DEPLOYMENT_DIAGNOSTIC_CATALOG[code] !== value["catalogMessage"] ||
+    (excerptKeys.some((key) => Object.hasOwn(value, key)) &&
+      (value["source"] !== "runtime" ||
+        !RUNTIME_DETAIL_CODES.has(code) ||
+        !isRuntimeLogExcerpt(value["excerpt"]) ||
+        typeof value["excerptTruncated"] !== "boolean"))
+  )
+    return null;
   try {
     for (const key of [
       "diagnosticId",
@@ -249,6 +330,64 @@ function validatePayload(value: unknown): DiagnosticPayload | null {
   }
   return value as unknown as DiagnosticPayload;
 }
+function hasMarkerKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = optionalDetailKeys,
+): boolean {
+  const keys = Object.keys(value);
+  const optionalCount = optional.reduce(
+    (count, key) => count + Number(Object.hasOwn(value, key)),
+    0,
+  );
+  return (
+    keys.length === required.length + optionalCount &&
+    required.every((key) => Object.hasOwn(value, key))
+  );
+}
+
+function validDetails(value: Record<string, unknown>): boolean {
+  const isLimit = RUNTIME_LIMIT_DIAGNOSTIC_CODES.some((code) => code === value["code"]);
+  const isRuntimeDetail =
+    value["source"] === "runtime" && RUNTIME_DETAIL_CODES.has(String(value["code"]));
+  if (Object.hasOwn(value, "route")) {
+    if (isLimit && value["source"] === "runtime") {
+      if (!isRuntimeLimitDiagnosticRoute(value["route"])) return false;
+    } else if (isRuntimeDetail) {
+      if (!isNormalizedRuntimeDiagnosticRoute(value["route"])) return false;
+    } else {
+      return false;
+    }
+  }
+  if (
+    Object.hasOwn(value, "statusCode") &&
+    (!isRuntimeDetail || !isRuntimeDiagnosticStatusCode(value["statusCode"]))
+  )
+    return false;
+  if (
+    Object.hasOwn(value, "requestId") &&
+    (!isRuntimeDetail ||
+      typeof value["requestId"] !== "string" ||
+      normalizeDiagnosticRequestId(value["requestId"]) !== value["requestId"])
+  )
+    return false;
+  if (
+    Object.hasOwn(value, "durationMs") &&
+    (!isRuntimeDetail ||
+      typeof value["durationMs"] !== "number" ||
+      normalizeDiagnosticDurationMs(value["durationMs"]) !== value["durationMs"])
+  )
+    return false;
+  if (
+    Object.hasOwn(value, "exceptionClass") &&
+    (!isRuntimeDetail ||
+      typeof value["exceptionClass"] !== "string" ||
+      normalizeDiagnosticExceptionClass(value["exceptionClass"]) !== value["exceptionClass"])
+  )
+    return false;
+  return true;
+}
+
 function asUlid(value: string): never {
   if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value)) throw new TypeError("Invalid diagnostic ULID");
   return value as never;

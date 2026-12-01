@@ -26,6 +26,21 @@
   },
   "services": [
     {
+      "binding": "CONTAINER_JOBS_RUNTIME",
+      "service": "ohmyho-control-store-poc-private-fullstack",
+      "entrypoint": "ContainerJobsRuntime",
+    },
+    {
+      "binding": "CONTAINER_JOB_DISPATCH",
+      "service": "ohmyho-job-publisher-poc-private-fullstack",
+      "entrypoint": "JobDispatchRuntime",
+    },
+    {
+      "binding": "CONTAINER_JOB_TRANSFERS",
+      "service": "ohmyho-job-publisher-poc-private-fullstack",
+      "entrypoint": "JobTransferRuntime",
+    },
+    {
       "binding": "CONNECTION_CONTROL",
       "service": "ohmyho-control-store-poc-private-fullstack",
       "entrypoint": "ConnectionControlRuntime",
@@ -216,6 +231,41 @@
       "service": "ohmyho-credit-service-poc-private-fullstack",
       "entrypoint": "CreditServiceRuntime",
     },
+    {
+      "binding": "LOCAL_DATABASE_US",
+      "service": "ohmyho-project-database-development-us",
+      "entrypoint": "ProjectDatabaseLocalBridge",
+    },
+    {
+      "binding": "LOCAL_DATABASE_EU",
+      "service": "ohmyho-project-database-development-eu",
+      "entrypoint": "ProjectDatabaseLocalBridge",
+    },
+    {
+      "binding": "LOCAL_STORAGE_BRIDGE",
+      "service": "ohmyho-storage-gateway-poc-private-fullstack",
+      "entrypoint": "StorageLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_MAIL_BRIDGE",
+      "service": "ohmyho-mail-gateway-poc-private-fullstack",
+      "entrypoint": "MailLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_AI_BRIDGE",
+      "service": "ohmyho-ai-gateway-poc-private-fullstack",
+      "entrypoint": "AiLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_BROWSER_BRIDGE",
+      "service": "ohmyho-browser-gateway-poc-private-fullstack",
+      "entrypoint": "BrowserLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_JOBS_BRIDGE",
+      "service": "ohmyho-job-publisher-poc-private-fullstack",
+      "entrypoint": "JobsLocalBridgeEntrypoint",
+    },
   ],
   "ratelimits": [
     {
@@ -233,7 +283,8 @@
     },
   ],
   "routes": [{ "pattern": "dev.app.ohmyho.st", "custom_domain": true }],
-  "tail_consumers": [{ "service": "ohmyho-diagnostic-tail-poc-private-fullstack" }],
+  // Fetch invocation events can include private OAuth query strings.
+  "tail_consumers": [],
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,

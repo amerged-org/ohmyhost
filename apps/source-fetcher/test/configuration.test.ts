@@ -33,6 +33,11 @@ function expectPrivate(
     ...(environment === "poc-private-fullstack" || environment === "production"
       ? [
           {
+            binding: "JOB_BUILD_AUTHORITY",
+            service: `ohmyho-control-store-${environment}`,
+            entrypoint: "JobBuildSourceRuntime",
+          },
+          {
             binding: "PREVIEW_CONTROL",
             service: `ohmyho-control-store-${environment}`,
             entrypoint: "PreviewSourceRuntime",

@@ -4,6 +4,7 @@ import {
   fetchWithTimeout,
   invalidResponse,
   requireConfiguredUlid,
+  resolveGatewayUrl,
   throwGatewayRelayError,
   validateGatewayConnection,
   type GatewayConnection,
@@ -71,7 +72,7 @@ export function createMailAttachmentClient(
       if (signal.aborted) throw new CustomerRuntimeGatewayError("gateway_timeout", null, true);
       const response = await fetchWithTimeout(
         connection.fetch,
-        new Request(new URL("/v1/attachments/download", connection.endpoint), {
+        new Request(resolveGatewayUrl(connection.endpoint, "/v1/attachments/download"), {
           method: "POST",
           headers: {
             authorization: `Bearer ${connection.key}`,

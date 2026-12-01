@@ -98,11 +98,11 @@ export async function rewardReferrer(
   const target = await db
     .prepare(
       matched[1] === "ref"
-        ? "SELECT organization_id FROM organizations WHERE organization_id = ?1 AND state = 'active'"
+        ? "SELECT organization_id FROM organizations WHERE organization_id = ?1 AND state = 'active' AND organization_id <> '01000000000000000000000000'"
         : `SELECT p.organization_id AS organization_id FROM project_directory d
            JOIN projects p ON p.organization_id = d.organization_id AND p.project_id = d.project_id
            JOIN organizations o ON o.organization_id = p.organization_id
-           WHERE d.project_id = ?1 AND p.owner_state = 'active' AND o.state = 'active'`,
+           WHERE d.project_id = ?1 AND p.owner_state = 'active' AND o.state = 'active' AND o.organization_id <> '01000000000000000000000000'`,
     )
     .bind(id)
     .first<Target>();

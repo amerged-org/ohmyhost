@@ -1358,6 +1358,7 @@ const PLATFORM_PLAIN_TEXT_NAMES: ReadonlySet<string> = new Set([
   "OHMYHOST_CRONS",
   "OHMYHOST_ENVIRONMENT_ID",
   "OHMYHOST_IMMUTABLE_SCRIPT_NAME",
+  "OHMYHOST_JOBS_BASE_URL",
   "OHMYHOST_MAIL_GATEWAY_URL",
   "OHMYHOST_PROJECT_ID",
   "OHMYHOST_STORAGE_GATEWAY_URL",
@@ -1608,42 +1609,94 @@ function expectedStoredBinding(binding: unknown, namespace: string): StoredBindi
 const PART_HEADERS_PATTERN =
   /^Content-Disposition: form-data; name="([^"\r\n]+)"(?:; filename="\1")?\r\nContent-Type: [^\r\n]+$/u;
 
+function startsWithBytes(haystack: Uint8Array, needle: Uint8Array, offset: number): boolean {
+  if (offset < 0 || offset + needle.byteLength > haystack.byteLength) return false;
+  for (let i = 0; i < needle.byteLength; i += 1) {
+    if (haystack[offset + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, fromIndex: number): number {
+  const needleLength = needle.byteLength;
+  const first = needle[0];
+  if (first === undefined || needleLength > haystack.byteLength) return -1;
+  const lastStart = haystack.byteLength - needleLength;
+  for (
+    let pos = haystack.indexOf(first, Math.max(0, fromIndex));
+    pos !== -1 && pos <= lastStart;
+    pos = haystack.indexOf(first, pos + 1)
+  ) {
+    if (startsWithBytes(haystack, needle, pos)) return pos;
+  }
+  return -1;
+}
+
 /**
- * Reads the whole multipart body. The first part must be the only `metadata` part, and no byte
- * sequence inside a module may open another part: the platform bindings come from that part alone.
+ * Reads the whole multipart body without copying or decoding module payloads into full-body
+ * strings, keeping 25 MiB Next.js Worker verification within the 128 MiB isolate budget. The first
+ * part must be the only `metadata` part, and no byte sequence inside a module may open another
+ * part: the platform bindings come from that part alone.
  */
 function readMetadataPart(body: Uint8Array, contentType: string): unknown {
   const boundary = contentType.slice(contentType.indexOf("boundary=") + "boundary=".length);
-  const delimiter = `--${boundary}`;
-  // Latin-1 maps every byte to one character, so offsets and delimiter matches are byte-exact.
-  const text = Buffer.from(body).toString("latin1");
-  if (!text.startsWith(`${delimiter}\r\n`)) throw new CloudflareWfpInputError();
-  let metadata = "";
+  const encoder = new TextEncoder();
+  const delimiter = encoder.encode(`--${boundary}`);
+  const crlf = encoder.encode("\r\n");
+  const crlf2 = encoder.encode("\r\n\r\n");
+  const crlfDelimiter = encoder.encode(`\r\n--${boundary}`);
+  const closeSuffix = encoder.encode("--\r\n");
+  if (!startsWithBytes(body, delimiter, 0) || !startsWithBytes(body, crlf, delimiter.byteLength)) {
+    throw new CloudflareWfpInputError();
+  }
+  let metadataBytes: Uint8Array | null = null;
   let parts = 0;
-  let cursor = delimiter.length + 2;
+  let cursor = delimiter.byteLength + 2;
   for (;;) {
-    const headersEnd = text.indexOf("\r\n\r\n", cursor);
+    const headersEnd = indexOfBytes(body, crlf2, cursor);
     if (headersEnd < 0) throw new CloudflareWfpInputError();
-    const name = PART_HEADERS_PATTERN.exec(text.slice(cursor, headersEnd))?.[1];
+    const headerText = Buffer.from(
+      body.buffer,
+      body.byteOffset + cursor,
+      headersEnd - cursor,
+    ).toString("latin1");
+    const name = PART_HEADERS_PATTERN.exec(headerText)?.[1];
     const contentStart = headersEnd + 4;
-    const next = text.indexOf(`\r\n${delimiter}`, contentStart);
+    const next = indexOfBytes(body, crlfDelimiter, contentStart);
     if (name === undefined || next < 0) throw new CloudflareWfpInputError();
-    if (parts === 0 ? name !== "metadata" : name === "metadata")
+    if (parts === 0 ? name !== "metadata" : name === "metadata") {
       throw new CloudflareWfpInputError();
-    if (parts === 0) metadata = text.slice(contentStart, next);
+    }
+    if (parts === 0) metadataBytes = body.subarray(contentStart, next);
     parts += 1;
-    const end = next + 2 + delimiter.length;
-    if (text.startsWith("--\r\n", end)) {
-      if (end + 4 !== text.length) throw new CloudflareWfpInputError();
+    const end = next + 2 + delimiter.byteLength;
+    if (startsWithBytes(body, closeSuffix, end)) {
+      if (end + 4 !== body.byteLength) throw new CloudflareWfpInputError();
       break;
     }
-    if (!text.startsWith("\r\n", end)) throw new CloudflareWfpInputError();
+    if (!startsWithBytes(body, crlf, end)) throw new CloudflareWfpInputError();
     cursor = end + 2;
   }
   // Each delimiter occurrence is a part opening or the closing delimiter; any other one is refused.
-  if (text.split(delimiter).length - 1 !== parts + 1) throw new CloudflareWfpInputError();
+  let delimiterCount = 0;
+  for (
+    let pos = indexOfBytes(body, delimiter, 0);
+    pos !== -1;
+    pos = indexOfBytes(body, delimiter, pos + delimiter.byteLength)
+  ) {
+    delimiterCount += 1;
+  }
+  if (delimiterCount !== parts + 1 || metadataBytes === null) {
+    throw new CloudflareWfpInputError();
+  }
   try {
-    return JSON.parse(Buffer.from(metadata, "latin1").toString("utf8"));
+    return JSON.parse(
+      Buffer.from(
+        metadataBytes.buffer,
+        metadataBytes.byteOffset,
+        metadataBytes.byteLength,
+      ).toString("utf8"),
+    );
   } catch {
     throw new CloudflareWfpInputError();
   }
@@ -1710,6 +1763,13 @@ async function validateRuntimeSecretSyncInput(
   }
   const secrets = input.manifest.secrets.map((secret) => Object.freeze({ ...secret }));
   validateRuntimeSecretManifestEntries(secrets);
+  if (
+    secrets.some(
+      (secret) => secret.name === "OHMYHOST_JOBS_TOKEN" || secret.name === "OHMYHOST_JOBS_BASE_URL",
+    )
+  ) {
+    throw new CloudflareWfpInputError();
+  }
   await validateRuntimeSecretValues(secrets);
   const manifestDigest = await computeRuntimeSecretManifestDigest(secrets);
   if (manifestDigest !== input.manifest.digest) throw new CloudflareWfpInputError();
@@ -1893,6 +1953,7 @@ async function readRuntimeSecretBindings(
   if (!Array.isArray(result)) throw new CloudflareWfpContractError();
   const bindings = result
     .map(readRuntimeSecretBinding)
+    .filter((binding) => binding.name !== "OHMYHOST_JOBS_TOKEN")
     .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
   if (bindings.length > MAX_RUNTIME_SECRETS) throw new CloudflareWfpContractError();
   for (let index = 1; index < bindings.length; index += 1) {
@@ -1947,14 +2008,18 @@ async function requireRuntimeSecretBulkEnvelope(response: Response): Promise<voi
   const result = await requireSuccessfulSecretEnvelope(response);
   if (result === null) return;
   if (Array.isArray(result)) {
-    if (result.length > MAX_RUNTIME_SECRETS) throw new CloudflareWfpContractError();
-    for (const value of result) readRedactedBulkBinding(value);
+    const names = result.map(readRedactedBulkBinding);
+    if (names.filter((name) => name !== "OHMYHOST_JOBS_TOKEN").length > MAX_RUNTIME_SECRETS) {
+      throw new CloudflareWfpContractError();
+    }
     return;
   }
-  if (!isRecord(result) || Object.keys(result).length > MAX_RUNTIME_SECRETS) {
+  if (!isRecord(result)) throw new CloudflareWfpContractError();
+  const entries = Object.entries(result);
+  if (entries.filter(([name]) => name !== "OHMYHOST_JOBS_TOKEN").length > MAX_RUNTIME_SECRETS) {
     throw new CloudflareWfpContractError();
   }
-  for (const [name, value] of Object.entries(result)) {
+  for (const [name, value] of entries) {
     if (readRedactedBulkBinding(value) !== name) throw new CloudflareWfpContractError();
   }
 }

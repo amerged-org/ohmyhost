@@ -1,11 +1,33 @@
+import { isPrivateCloudflareDnsRequest } from "./cloudflare-dns-confirmation.js";
+import { readCloudflareRequesterIdentity } from "./current-identity.js";
 import { handleMakeActionExecution, type MakeActionBroker } from "./make-action-execution.js";
 import { redirectToPortalLogin } from "./portal-login-resume.js";
+import {
+  archiveExpiredGuestDrafts,
+  cleanupRetiredGuestDrafts,
+  createGuestPreviewPort,
+  type GuestDatabaseBinding,
+  type GuestPreviewPort,
+} from "./guest-preview.js";
+import { handleGuestClaimRequest } from "./guest-claim.js";
+
+/** Wraps a Cloudflare Workers RPC binding method without calling `.bind()` on the RPC proxy. */
+function rpcMethod<T extends object, K extends keyof T>(binding: T, method: K): NonNullable<T[K]> {
+  return ((...args: unknown[]) =>
+    (binding as Record<PropertyKey, (...inner: unknown[]) => unknown>)[method]?.(
+      ...args,
+    )) as NonNullable<T[K]>;
+}
 import { createHash } from "node:crypto";
 import {
   handleConnectionsPortalRequest,
   type ConnectionConfirmationLookup,
 } from "./connections-portal.js";
-import { createIntegrationManagement, type IntegrationPortalStore } from "./integrations.js";
+import {
+  createIntegrationManagement,
+  type IntegrationPortalStore,
+  type MakeCredentialRequestBroker,
+} from "./integrations.js";
 import { createIntegrationOriginObserver } from "./integration-origin-observer.js";
 import type { UsageLogRecord } from "@ohmyhost/contracts/usage-log";
 import { createUsageReporter, type UsageReporter } from "./usage-log.js";
@@ -25,6 +47,8 @@ import {
 import { createRegionalNativeAuthAdmin } from "./native-auth-regional.js";
 import { createNativeAuthProviderSecretResolver } from "./native-auth-provider-secrets.js";
 import { createD1ExtendedPorts, type D1ExtendedBindings } from "./d1-extended-ports.js";
+import { createD1ProductOperationReader } from "./d1-product-operation.js";
+import { createD1ProductSurfaceDataPort } from "./d1-product-surface.js";
 import { notifyPreviewSources, type PreviewExecutionBinding } from "./preview-surface.js";
 import type { ProductApiPreviewRuntime } from "@ohmyhost/contracts/previews";
 import { purgeD1PublicEntries } from "./d1-public-entry.js";
@@ -57,6 +81,7 @@ import {
 } from "./d1-environment-secrets.js";
 import { dispatchD1ProjectRecovery } from "./d1-recovery-dispatch.js";
 import { createD1AccountMetadataPorts } from "./d1-account-metadata.js";
+import { conversionPorts } from "./portal-conversions.js";
 import { beginD1RuntimeProbe, selectD1GatewayBindings } from "./d1-gateway-routing.js";
 import { createD1ProjectExports } from "./d1-project-exports.js";
 import {
@@ -80,6 +105,13 @@ import {
 } from "./project-database-write.js";
 import type { ProjectDatabaseAccessBinding } from "./project-database-access.js";
 import type { DatabaseComputeBinding } from "./database-compute.js";
+import {
+  createD1DatabaseMigrationPort,
+  dispatchD1DatabaseMigrations,
+  type DatabaseMigrationPlacement,
+  type DatabaseMigrationRuntime,
+  type DatabaseMigrationSource,
+} from "./database-migrations.js";
 import { GITHUB_AUTHORIZED_PATH, PORTAL_PATHS, renderPortalPage } from "./portal-page.js";
 import { handleBrowserLogin } from "./browser-login.js";
 import type { ProjectExportBinding } from "./project-exports.js";
@@ -113,7 +145,10 @@ import {
 import type { CloudflareDomainManagementBinding } from "./cloudflare-domain-management.js";
 import type { RateLimitPort, SafeErrorReporter } from "./contracts.js";
 import { createCurrentSessionRevocationPort } from "./session-revocation.js";
-import { createOrganizationOnboardingPort } from "./organization-onboarding.js";
+import {
+  createConnectInitialWorkspaceEnsurer,
+  createOrganizationOnboardingPort,
+} from "./organization-onboarding.js";
 import type { GithubAuthorizationBinding } from "./github-source-authorization.js";
 import type { GithubOrganizationBinding } from "./github-organization-connection.js";
 import { createEnvironmentSecretCipherKeyring } from "./environment-secret-cipher.js";
@@ -136,6 +171,11 @@ import {
 import { createWorkosBearerAuthenticator } from "./workos-authenticator.js";
 import { createWorkosUserApiKeyClient } from "./workos-user-api-keys.js";
 import {
+  createSecretFormRedemption,
+  createSecretInputRequests,
+  isSecretInputRequestRuntime,
+} from "./secret-input-requests.js";
+import {
   createWorkosSessionStatusClient,
   type WorkosSessionStatusBinding,
 } from "./workos-session-status.js";
@@ -150,7 +190,7 @@ import {
   createPortalSessionPrincipal,
   createPortalSessionTokenPolicies,
 } from "./portal-session-principal.js";
-import { createRemoteOhmyhostMcpHandler } from "./remote-mcp.js";
+import { createRemoteOhmyhostMcpHandler, REMOTE_SOURCE_CHANGES_WAIT_MS } from "./remote-mcp.js";
 import { handleMcpPortalRequest, type McpPortalRequestDependencies } from "./remote-mcp-access.js";
 import { createRemoteMcpComposition, discoverWorkosConnect } from "./remote-mcp-composition.js";
 import type { ManagedSourcePrivateBinding } from "./managed-source-composition.js";
@@ -170,6 +210,16 @@ interface CloudflareServiceBinding {
 }
 
 export interface ControlApiWorkerBindings {
+  readonly CONTAINER_JOBS_RUNTIME?: import("./container-jobs.js").ContainerJobServices["core"];
+  readonly CONTAINER_JOB_DISPATCH?: import("./container-jobs.js").ContainerJobServices["dispatch"];
+  readonly CONTAINER_JOB_TRANSFERS?: import("./container-jobs.js").ContainerJobServices["transfers"];
+  readonly LOCAL_DATABASE_US?: import("./local-runtime-bridge.js").LocalDatabaseBridgeBinding;
+  readonly LOCAL_DATABASE_EU?: import("./local-runtime-bridge.js").LocalDatabaseBridgeBinding;
+  readonly LOCAL_STORAGE_BRIDGE?: import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["storage"];
+  readonly LOCAL_MAIL_BRIDGE?: import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["mail"];
+  readonly LOCAL_AI_BRIDGE?: import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["ai"];
+  readonly LOCAL_BROWSER_BRIDGE?: import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["browser"];
+  readonly LOCAL_JOBS_BRIDGE?: import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["jobs"];
   readonly PREVIEW_API_RUNTIME?: ProductApiPreviewRuntime & {
     readGithubCandidates(input: { inboxEventId: string; claimId: string }): Promise<unknown>;
     acceptGithubSource(input: unknown): Promise<unknown>;
@@ -194,7 +244,7 @@ export interface ControlApiWorkerBindings {
   readonly SHARED_MAIL_RUNTIME?: unknown;
   readonly GITHUB_RUNTIME?: unknown;
   readonly MANAGED_SOURCE_RUNTIME?: unknown;
-  readonly DATABASE_PRODUCT_RUNTIME?: {
+  readonly DATABASE_PRODUCT_RUNTIME?: DatabaseMigrationRuntime & {
     acknowledgeProductComputeOutbox(input: unknown): Promise<boolean>;
     readDueProductCompute(
       input: unknown,
@@ -215,7 +265,7 @@ export interface ControlApiWorkerBindings {
   readonly AUTH_STATUS: WorkosSessionStatusBinding;
   readonly CONNECTION_CONTROL?: IntegrationPortalStore;
   readonly CONNECTION_BROKER?: ConnectionConfirmationLookup &
-    Partial<MakeActionBroker> & {
+    Partial<MakeActionBroker & MakeCredentialRequestBroker> & {
       providerReadiness(input: { provider: string }): Promise<{ state: string }>;
       catalogReadiness(input: { provider: string }): Promise<{ state: string }>;
       beginBrowser(input: unknown): Promise<{ url: string }>;
@@ -242,7 +292,8 @@ export interface ControlApiWorkerBindings {
   readonly SOURCE_INSPECTOR: SourceInspectorBinding &
     GithubAuthorizationBinding &
     GithubOrganizationBinding &
-    Partial<ManagedSourcePrivateBinding> & {
+    Partial<ManagedSourcePrivateBinding> &
+    Partial<DatabaseMigrationSource> & {
       resolvePreviewGithubHead?(input: {
         installationId: string;
         repositoryId: string;
@@ -259,7 +310,9 @@ export interface ControlApiWorkerBindings {
     DatabaseComputeBinding &
     ProjectDatabaseWriteBinding &
     ProjectDatabaseAccessBinding &
-    ProjectDatabaseEventsBinding & { maintainDatabaseProducts?(): Promise<unknown> };
+    ProjectDatabaseEventsBinding &
+    Partial<DatabaseMigrationPlacement> &
+    Partial<GuestDatabaseBinding> & { maintainDatabaseProducts?(): Promise<unknown> };
   readonly CLOUDFLARE_DOMAIN_MANAGEMENT: CloudflareDomainManagementBinding &
     Partial<SharedMailIdentityBinding>;
   readonly GROWTH_ANALYTICS?: GrowthCollector & {
@@ -413,12 +466,17 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
       internalTransport?: "portal",
     ): Promise<Response> {
       const url = new URL(request.url);
+      // Workers Logs attach the request URL to console events. These URLs can carry live capabilities.
+      const privateCloudflareUrl = isPrivateCloudflareDnsRequest(request);
+      const reporter = privateCloudflareUrl
+        ? { report: () => undefined }
+        : (dependencies.reporter ?? createSafeConsoleReporter());
       let growthHealth: GrowthHealthCounter | undefined;
       try {
         const namespace = rawBindings.GROWTH_HEALTH;
         if (namespace) growthHealth = namespace.get(namespace.idFromName("control-api"));
       } catch {
-        console.warn("growth health counter unavailable");
+        if (!privateCloudflareUrl) console.warn("growth health counter unavailable");
       }
       const reportGrowth = createGrowthReporter(
         rawBindings.GROWTH_ANALYTICS,
@@ -478,6 +536,7 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
             },
           });
         const login = await handleBrowserLogin(request, {
+          ...conversionPorts(rawBindings.ACCOUNT_METADATA_RUNTIME),
           origin: publicOrigin,
           billingEnabled: isServiceBinding(rawBindings.BILLING),
           sessionPassword: rawBindings.PORTAL_SESSION_PASSWORD ?? "",
@@ -544,11 +603,13 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
       const connectionPortalPath = ["/connections/authorize", "/connections/complete"].includes(
         url.pathname,
       );
+      const guestClaimPath = /^\/claim\/[A-Za-z0-9_-]{32,128}$/u.test(url.pathname);
       if (
         url.pathname !== "/v1" &&
         !url.pathname.startsWith("/v1/") &&
         !remotePath &&
-        !connectionPortalPath
+        !connectionPortalPath &&
+        !guestClaimPath
       )
         return notFound();
 
@@ -569,11 +630,11 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
         }
       }
 
-      if (connectionPortalPath) {
+      if (connectionPortalPath || guestClaimPath) {
         if (!isRateLimiter(rawBindings.CONTROL_API_RATE_LIMITER)) return unavailable();
         try {
           const limit = await rawBindings.CONTROL_API_RATE_LIMITER.limit({
-            key: `connection-portal:visitor:${rateLimitClientKey(request.headers.get("cf-connecting-ip") ?? undefined)}`,
+            key: `${guestClaimPath ? "guest-claim" : "connection-portal"}:visitor:${rateLimitClientKey(request.headers.get("cf-connecting-ip") ?? undefined)}`,
           });
           if (!limit.success)
             return new Response(null, {
@@ -621,14 +682,13 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
         /^\/v1\/projects\/[^/:]+\/database\/(?:webhooks|webhook-deliveries|schedules|watches|execution-usage|tables)(?:\/|$)/u.test(
           url.pathname,
         );
-      const databasePath = /^\/v1\/projects\/[^/:]+\/database\/(?:compute|access)$/u.test(
-        url.pathname,
-      )
-        ? projectRead || request.method === "POST"
-        : /^\/v1\/projects\/[^/:]+\/database\/(?:write|query)$/u.test(url.pathname)
-          ? request.method === "POST"
-          : /^\/v1\/projects\/[^/:]+\/database\/access\/[^/:]+$/u.test(url.pathname) &&
-            request.method === "DELETE";
+      const databasePath =
+        /^\/v1\/projects\/[^/:]+\/database\/(?:compute|access|migrations)$/u.test(url.pathname)
+          ? projectRead || request.method === "POST"
+          : /^\/v1\/projects\/[^/:]+\/database\/(?:write|query)$/u.test(url.pathname)
+            ? request.method === "POST"
+            : /^\/v1\/projects\/[^/:]+\/database\/access\/[^/:]+$/u.test(url.pathname) &&
+              request.method === "DELETE";
       const databaseReady =
         isD1DatabaseReadRuntime(rawBindings.CONTROL_RUNTIME) &&
         isProjectDatabaseDiagnosticsBinding(rawBindings.NEON_MANAGEMENT) &&
@@ -721,7 +781,8 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
           ),
         };
         const organizations = createD1WorkosOrganizationResolver(rawBindings.CONTROL_RUNTIME);
-        const sessionStatus = createWorkosSessionStatusClient(rawBindings.AUTH_STATUS);
+        const authStatus = rawBindings.AUTH_STATUS;
+        const sessionStatus = createWorkosSessionStatusClient(authStatus);
         const authentication = createWorkosBearerAuthenticator({
           apiKeys: createWorkosUserApiKeyClient(rawBindings.AUTH_STATUS),
           policies: createWorkosTokenPolicies(
@@ -796,6 +857,7 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
                   authorization: createD1ProjectAuthorization(runtime),
                   resolveOrganization: (id) =>
                     createD1WorkosOrganizationResolver(runtime).resolve(id),
+                  ensureInitialWorkspace: createConnectInitialWorkspaceEnsurer(authStatus),
                   dispatch: dispatchApi,
                 });
               })()
@@ -847,6 +909,23 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
                 handoffHash: digest(token),
                 principalId: principal.actorId,
               }),
+            hasWorkspaceGrant: async (organizationId, principalId) => {
+              if (!connectionStore.listConnectionGrantMetadata)
+                throw new Error("integration_metadata_unavailable");
+              const grants = await connectionStore.listConnectionGrantMetadata({
+                organizationId,
+                principalId,
+                workspaceOnly: true,
+              });
+              if (!Array.isArray(grants)) throw new Error("integration_metadata_unavailable");
+              return grants.some(
+                (grant: unknown) =>
+                  grant !== null &&
+                  typeof grant === "object" &&
+                  "state" in grant &&
+                  grant.state !== "disconnected",
+              );
+            },
             readiness: connectionReady,
             confirmation: broker,
             begin: (actor) =>
@@ -884,9 +963,9 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
                 readiness: connectionReady,
                 catalogReadiness: catalogReady,
                 resolveOrganization: (id) => organizations.resolve(id),
-                delegation: async (principal, organizationId) => {
+                delegation: async (principal, organizationId, project) => {
                   const proof = remote
-                    ? await remote.remoteIntegrationDelegation(principal, organizationId)
+                    ? await remote.remoteIntegrationDelegation(principal, organizationId, project)
                     : null;
                   return proof
                     ? {
@@ -948,6 +1027,14 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
                 }),
               }
             : {}),
+          ...(secretsReady && isSecretInputRequestRuntime(rawBindings.CONTROL_RUNTIME)
+            ? {
+                secretInputRequests: createSecretInputRequests({
+                  origin: publicOrigin,
+                  runtime: rawBindings.CONTROL_RUNTIME,
+                }),
+              }
+            : {}),
           ...(accountMetadata === undefined ? {} : { accountMetadata }),
           ...(databaseReady &&
           rawBindings.NEON_MANAGEMENT !== undefined &&
@@ -964,6 +1051,24 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
                     clock,
                   ),
                   projectDatabaseWrite: createProjectDatabaseWritePort(rawBindings.NEON_MANAGEMENT),
+                  ...(rawBindings.DATABASE_PRODUCT_RUNTIME !== undefined &&
+                  rawBindings.PRODUCT_API_RUNTIME !== undefined &&
+                  typeof rawBindings.SOURCE_INSPECTOR?.readMigrationBundle === "function"
+                    ? {
+                        databaseMigrations: createD1DatabaseMigrationPort({
+                          runtime: rawBindings.DATABASE_PRODUCT_RUNTIME,
+                          persistence: createD1ProductSurfaceDataPort(
+                            rawBindings.PRODUCT_API_RUNTIME,
+                          ),
+                          sourceReader: rawBindings.SOURCE_INSPECTOR as DatabaseMigrationSource,
+                          readOperation: createD1ProductOperationReader(
+                            rawBindings.PRODUCT_API_RUNTIME,
+                          ),
+                          clock,
+                          ids,
+                        }),
+                      }
+                    : {}),
                   ...(databaseEventsReady &&
                   isProjectDatabaseAdmissionRuntime(rawBindings.CONTROL_RUNTIME)
                     ? {
@@ -1001,6 +1106,80 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
               }
             : {}),
           extended: {
+            ...(rawBindings.PRODUCT_API_RUNTIME &&
+            typeof Reflect.get(rawBindings.PRODUCT_API_RUNTIME, "resolveLocalRuntimeScope") ===
+              "function" &&
+            typeof rawBindings.ENVIRONMENT_SECRET_KEY_BASE64 === "string" &&
+            rawBindings.ENVIRONMENT_SECRET_KEY_BASE64.length > 0
+              ? {
+                  localRuntimeBridge: {
+                    publicOrigin,
+                    ticketSigningKeyBase64: rawBindings.ENVIRONMENT_SECRET_KEY_BASE64,
+                    resolveScope: (input: {
+                      readonly organizationId: string;
+                      readonly projectId: string;
+                      readonly environment?: "dev" | "prod";
+                    }) =>
+                      (
+                        rawBindings.PRODUCT_API_RUNTIME as unknown as {
+                          resolveLocalRuntimeScope(
+                            arg: typeof input,
+                          ): Promise<
+                            import("./local-runtime-bridge.js").LocalRuntimeScopeRecord | null
+                          >;
+                        }
+                      ).resolveLocalRuntimeScope(input),
+                    ...(rawBindings.LOCAL_DATABASE_US
+                      ? { databaseUs: rawBindings.LOCAL_DATABASE_US }
+                      : {}),
+                    ...(rawBindings.LOCAL_DATABASE_EU
+                      ? { databaseEu: rawBindings.LOCAL_DATABASE_EU }
+                      : {}),
+                    ...(rawBindings.LOCAL_STORAGE_BRIDGE
+                      ? { storage: rawBindings.LOCAL_STORAGE_BRIDGE }
+                      : {}),
+                    ...(rawBindings.LOCAL_MAIL_BRIDGE
+                      ? { mail: rawBindings.LOCAL_MAIL_BRIDGE }
+                      : {}),
+                    ...(rawBindings.LOCAL_AI_BRIDGE ? { ai: rawBindings.LOCAL_AI_BRIDGE } : {}),
+                    ...(rawBindings.LOCAL_BROWSER_BRIDGE
+                      ? { browser: rawBindings.LOCAL_BROWSER_BRIDGE }
+                      : {}),
+                    ...(rawBindings.LOCAL_JOBS_BRIDGE
+                      ? { jobs: rawBindings.LOCAL_JOBS_BRIDGE }
+                      : {}),
+                    ...(rawBindings.NATIVE_AUTH_ADMIN_US
+                      ? {
+                          nativeAuthUs: rawBindings.NATIVE_AUTH_ADMIN_US as unknown as NonNullable<
+                            import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["nativeAuthUs"]
+                          >,
+                        }
+                      : {}),
+                    ...(rawBindings.NATIVE_AUTH_ADMIN_EU
+                      ? {
+                          nativeAuthEu: rawBindings.NATIVE_AUTH_ADMIN_EU as unknown as NonNullable<
+                            import("./local-runtime-bridge.js").LocalRuntimeBridgeServices["nativeAuthEu"]
+                          >,
+                        }
+                      : {}),
+                  },
+                }
+              : {}),
+            ...(rawBindings.CONTAINER_JOBS_RUNTIME &&
+            rawBindings.CONTAINER_JOB_DISPATCH &&
+            rawBindings.CONTAINER_JOB_TRANSFERS
+              ? {
+                  containerJobs: {
+                    core: rawBindings.CONTAINER_JOBS_RUNTIME,
+                    dispatch: rawBindings.CONTAINER_JOB_DISPATCH,
+                    transfers: rawBindings.CONTAINER_JOB_TRANSFERS,
+                    transferOrigin:
+                      publicOrigin === CONTROL_API_PRODUCTION_ORIGIN
+                        ? "https://job-files.ohmyho.st"
+                        : "https://job-files.dev.ohmyho.st",
+                  },
+                }
+              : {}),
             ...(integrationManagement ? { integrations: integrationManagement } : {}),
             usageLog,
             growthProductResult: ({ accountId, organizationId, status }) =>
@@ -1063,6 +1242,8 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
               : {}),
             providerReconciliation: d1Ports.providerReconciliation,
             cloudflareDomains: d1Ports.cloudflareDomains,
+            cloudflareRequesterIdentity: (principalId, workosOrganizationId) =>
+              readCloudflareRequesterIdentity(authStatus, principalId, workosOrganizationId),
             ...(rawBindings.MAIL_DELIVERY && rawBindings.MAIL_DOMAIN_OBSERVER?.configureMailDomain
               ? {
                   managedMail: createManagedMailPort(
@@ -1092,8 +1273,107 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
           platform: publicOrigin === CONTROL_API_PRODUCTION_ORIGIN ? "production" : "development",
           applicationId: `control-api-${controlApiNamespace(publicOrigin)}`,
           rateLimits: createCloudflareRateLimitPort(rawBindings.CONTROL_API_RATE_LIMITER),
-          reporter: dependencies.reporter ?? createSafeConsoleReporter(),
+          reporter,
         });
+        const previewApiRuntime = rawBindings.PREVIEW_API_RUNTIME;
+        const sourceInspector = rawBindings.SOURCE_INSPECTOR;
+        const guestSourceBinding =
+          sourceInspector !== undefined &&
+          typeof sourceInspector.managedGit === "function" &&
+          typeof sourceInspector.managedBlob === "function"
+            ? {
+                managedGit: rpcMethod(sourceInspector, "managedGit"),
+                managedBlob: rpcMethod(sourceInspector, "managedBlob"),
+              }
+            : undefined;
+        const neonBinding = rawBindings.NEON_MANAGEMENT;
+        const guestDatabase: GuestDatabaseBinding | undefined =
+          neonBinding !== undefined &&
+          typeof neonBinding.exportGuestDatabase === "function" &&
+          typeof neonBinding.importGuestDatabase === "function" &&
+          typeof neonBinding.deleteGuestDatabase === "function"
+            ? {
+                exportGuestDatabase: rpcMethod(neonBinding, "exportGuestDatabase"),
+                importGuestDatabase: rpcMethod(neonBinding, "importGuestDatabase"),
+                deleteGuestDatabase: rpcMethod(neonBinding, "deleteGuestDatabase"),
+              }
+            : undefined;
+        const guestDbMigrations =
+          rawBindings.DATABASE_PRODUCT_RUNTIME !== undefined &&
+          rawBindings.PRODUCT_API_RUNTIME !== undefined &&
+          neonBinding !== undefined &&
+          typeof neonBinding.placeProject === "function" &&
+          typeof neonBinding.migrateProject === "function" &&
+          sourceInspector !== undefined &&
+          typeof sourceInspector.readMigrationBundle === "function"
+            ? {
+                runtime: rawBindings.DATABASE_PRODUCT_RUNTIME,
+                placement: neonBinding as DatabaseMigrationPlacement,
+                persistence: createD1ProductSurfaceDataPort(rawBindings.PRODUCT_API_RUNTIME),
+                sourceReader: sourceInspector as DatabaseMigrationSource,
+                readOperation: createD1ProductOperationReader(rawBindings.PRODUCT_API_RUNTIME),
+                clock,
+                ids,
+              }
+            : undefined;
+        const guestPreview: GuestPreviewPort | undefined =
+          previewApiRuntime !== undefined &&
+          rawBindings.PREVIEW_EXECUTION !== undefined &&
+          rawBindings.MANAGED_SOURCE_RUNTIME !== undefined &&
+          rawBindings.MANAGED_ARTIFACTS_NAMESPACE_US !== undefined &&
+          rawBindings.MANAGED_ARTIFACTS_NAMESPACE_EU !== undefined &&
+          sourceInspector !== undefined
+            ? createGuestPreviewPort({
+                origin: publicOrigin,
+                core: previewApiRuntime,
+                previews: d1Ports.previews,
+                previewExecution: rawBindings.PREVIEW_EXECUTION,
+                managedSources: d1Ports.managedSources,
+                ...(guestSourceBinding === undefined ? {} : { sourceBinding: guestSourceBinding }),
+                ...(guestDatabase === undefined ? {} : { guestDatabase }),
+                ...(guestDbMigrations === undefined
+                  ? {}
+                  : { databaseMigrations: guestDbMigrations }),
+                ...(isRateLimiter(rawBindings.PUBLIC_ENTRY_RATE_LIMITER)
+                  ? { createLimiter: rawBindings.PUBLIC_ENTRY_RATE_LIMITER }
+                  : {}),
+                ...(isRateLimiter(rawBindings.CONTROL_API_RATE_LIMITER)
+                  ? { networkLimiter: rawBindings.CONTROL_API_RATE_LIMITER }
+                  : {}),
+                ids,
+              })
+            : undefined;
+        if (guestClaimPath) {
+          if (!guestPreview || !rawBindings.PORTAL_SESSION_PASSWORD) return unavailable();
+          const claimResponse = await handleGuestClaimRequest(request, {
+            origin: publicOrigin,
+            sessionPassword: rawBindings.PORTAL_SESSION_PASSWORD,
+            guestPreview,
+            workos: {
+              origin: publicOrigin,
+              clientId: rawBindings.WORKOS_CLIENT_ID,
+              crypto: globalThis.crypto,
+              providerFetch: dependencies.fetcher,
+            },
+            now: () => clock.now(),
+            ...(rawBindings.BROWSER_LOGIN_ENABLED === "true"
+              ? {
+                  resumeAfterLogin: (claimUrl: URL) =>
+                    redirectToPortalLogin(
+                      claimUrl,
+                      rawBindings.PORTAL_SESSION_PASSWORD ?? "",
+                      clock.now().getTime(),
+                    ),
+                }
+              : {}),
+            apiFetch: (apiRequest) => this.fetch(apiRequest, rawBindings, context, "portal"),
+            ...(typeof context?.waitUntil === "function"
+              ? { waitUntil: context.waitUntil.bind(context) }
+              : {}),
+          });
+          if (claimResponse) return claimResponse;
+          return notFound();
+        }
         if (remote !== undefined)
           return await dispatchRemoteMcpRequest({
             request,
@@ -1111,12 +1391,24 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
               crypto: globalThis.crypto,
               providerFetch: dependencies.fetcher,
             },
+            ...(guestPreview === undefined ? {} : { guestPreview }),
             ...(runtime === undefined ? {} : { projects: runtime }),
+            ...(isSecretInputRequestRuntime(runtime)
+              ? {
+                  secretRequests: createSecretFormRedemption({
+                    runtime,
+                    sessionStatus,
+                    apiKeyStatus: createWorkosUserApiKeyClient(rawBindings.AUTH_STATUS),
+                    resolveOrganization: (id) => organizations.resolve(id),
+                    now: () => clock.now(),
+                  }),
+                }
+              : {}),
           });
         return await dispatchApi(request);
       } catch (error) {
         // A missing binding or a broken port is an operator problem that must not hide behind a plain 503.
-        reportComposeFailure(dependencies.reporter ?? createSafeConsoleReporter(), error);
+        reportComposeFailure(reporter, error);
         return unavailable();
       }
     },
@@ -1163,7 +1455,26 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
             clock,
             ids,
           });
-          return { maintenance, compute };
+          // A migration job is its own unit: its attempts never hide the compute and maintenance answers above.
+          const migrations = await (async () => {
+            if (
+              typeof binding.placeProject !== "function" ||
+              typeof binding.migrateProject !== "function" ||
+              typeof runtime.readDueProductMigrations !== "function" ||
+              rawBindings.PRODUCT_API_RUNTIME === undefined ||
+              typeof rawBindings.SOURCE_INSPECTOR?.readMigrationBundle !== "function"
+            )
+              return { status: "unavailable" as const };
+            return dispatchD1DatabaseMigrations({
+              runtime,
+              placement: binding as DatabaseMigrationPlacement,
+              persistence: createD1ProductSurfaceDataPort(rawBindings.PRODUCT_API_RUNTIME),
+              sourceReader: rawBindings.SOURCE_INSPECTOR as DatabaseMigrationSource,
+              clock,
+              ids,
+            });
+          })().catch(() => ({ status: "unavailable" as const }));
+          return { maintenance, compute, migrations };
         })(),
       ]);
       // The Billing Worker owns the Stripe settlement batches on the Core; the public-entry purge is its own capability.
@@ -1190,13 +1501,82 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
       // Withdrawing installation events (uninstall, suspension, removed repositories) revoke grants; one per tick.
       const installations = (async () =>
         createD1GithubInstallationEventConsumer({ bindings: rawBindings, clock, ids }).pollOne())();
-      const [webhooks, recharge, retention, push, installation] = await Promise.allSettled([
-        syncBillingWebhookBatch(rawBindings.BILLING as never),
-        syncBillingRechargeBatch(rawBindings.BILLING as never),
-        purgeD1PublicEntries(rawBindings.PUBLIC_ENTRY_RETENTION_RUNTIME as never, clock.now()),
-        pushes,
-        installations,
-      ]);
+      // Archive 24h-elapsed loginless guest drafts to R2 (30d claim retention), expire 30d-old archives,
+      // and delete due Managed Git repos, R2 staging blobs, unclaimed PGCF DBs, and claimed/expired R2 archives.
+      const guestDraftExpiry = (async () => {
+        const previewApi = rawBindings.PREVIEW_API_RUNTIME;
+        const inspector = rawBindings.SOURCE_INSPECTOR;
+        const neon = rawBindings.NEON_MANAGEMENT;
+        const scheduledGuestDb: GuestDatabaseBinding | undefined =
+          neon !== undefined &&
+          typeof neon.exportGuestDatabase === "function" &&
+          typeof neon.deleteGuestDatabase === "function"
+            ? {
+                exportGuestDatabase: rpcMethod(neon, "exportGuestDatabase"),
+                deleteGuestDatabase: rpcMethod(neon, "deleteGuestDatabase"),
+              }
+            : undefined;
+        let archived = 0;
+        if (
+          previewApi !== undefined &&
+          inspector !== undefined &&
+          typeof inspector.managedBlob === "function" &&
+          rawBindings.MANAGED_SOURCE_RUNTIME !== undefined &&
+          rawBindings.MANAGED_ARTIFACTS_NAMESPACE_US !== undefined &&
+          rawBindings.MANAGED_ARTIFACTS_NAMESPACE_EU !== undefined
+        ) {
+          const origin = parseControlApiPublicOrigin(rawBindings.CONTROL_API_PUBLIC_ORIGIN);
+          if (origin !== null) {
+            const ports = createD1ExtendedPorts({
+              bindings: rawBindings as unknown as D1ExtendedBindings,
+              publicOrigin: origin,
+              clock,
+              ids,
+            });
+            archived = (
+              await archiveExpiredGuestDrafts({
+                core: previewApi,
+                managedSources: ports.managedSources,
+                sourceBinding: { managedBlob: rpcMethod(inspector, "managedBlob") },
+                ...(scheduledGuestDb ? { guestDatabase: scheduledGuestDb } : {}),
+                ids,
+                limit: 10,
+              })
+            ).archived;
+          }
+        }
+        const expiredArchived =
+          typeof previewApi?.expireArchivedGuestDrafts === "function"
+            ? (await previewApi.expireArchivedGuestDrafts({ limit: 50 })).expired
+            : 0;
+        const cleaned =
+          previewApi !== undefined &&
+          inspector !== undefined &&
+          typeof inspector.managedGit === "function" &&
+          typeof inspector.managedBlob === "function"
+            ? (
+                await cleanupRetiredGuestDrafts({
+                  core: previewApi,
+                  sourceBinding: {
+                    managedGit: rpcMethod(inspector, "managedGit"),
+                    managedBlob: rpcMethod(inspector, "managedBlob"),
+                  },
+                  ...(scheduledGuestDb ? { guestDatabase: scheduledGuestDb } : {}),
+                  limit: 25,
+                })
+              ).cleaned
+            : 0;
+        return { archived, expiredArchived, cleaned };
+      })();
+      const [webhooks, recharge, retention, push, installation, guestDrafts] =
+        await Promise.allSettled([
+          syncBillingWebhookBatch(rawBindings.BILLING as never),
+          syncBillingRechargeBatch(rawBindings.BILLING as never),
+          purgeD1PublicEntries(rawBindings.PUBLIC_ENTRY_RETENTION_RUNTIME as never, clock.now()),
+          pushes,
+          installations,
+          guestDraftExpiry,
+        ]);
       const settlement = {
         webhooks: webhooks.status === "fulfilled" ? webhooks.value : { status: "unavailable" },
         recharge: recharge.status === "fulfilled" ? recharge.value : { status: "unavailable" },
@@ -1207,6 +1587,8 @@ export function createControlApiWorkerEntrypoint(dependencies: WorkerEntrypointD
         githubAutoDeploy: push.status === "fulfilled" ? push.value : { status: "unavailable" },
         githubInstallations:
           installation.status === "fulfilled" ? installation.value : { status: "unavailable" },
+        guestDrafts:
+          guestDrafts.status === "fulfilled" ? guestDrafts.value : { status: "unavailable" },
       };
       if (recovery.status === "rejected" && products.status === "rejected")
         return { ok: false, error: "unavailable" };
@@ -1476,6 +1858,7 @@ function createSafeConsoleReporter(): SafeErrorReporter {
           request_id: input.requestId,
           code: input.code,
           route: input.route,
+          ...(input.cause === undefined ? {} : { cause: input.cause }),
         }),
       );
     },
@@ -1506,10 +1889,9 @@ export interface ManagedSourceProcessorBindings {
   readonly SOURCE_INSPECTOR: ManagedSourcePrivateBinding;
   readonly MANAGED_ARTIFACTS_NAMESPACE_US?: string;
   readonly MANAGED_ARTIFACTS_NAMESPACE_EU?: string;
-  readonly OPERATION_PUBLISHER: { wake(): Promise<void> };
 }
 
-/** Durable queue consumer for sealed snapshots over the Core capability bindings. */
+/** Executes sealed snapshots over the Core capability bindings for the publisher and legacy deliveries. */
 export class ManagedSourceProcessor extends WorkerEntrypoint<ManagedSourceProcessorBindings> {
   #processor() {
     const runtime = this.env.MANAGED_SOURCE_RUNTIME,
@@ -1533,7 +1915,8 @@ export class ManagedSourceProcessor extends WorkerEntrypoint<ManagedSourceProces
         us: this.env.MANAGED_ARTIFACTS_NAMESPACE_US,
         eu: this.env.MANAGED_ARTIFACTS_NAMESPACE_EU,
       },
-      wake: wakePublisher(this.env),
+      // The parent publisher acknowledges only after the child is durably sealed and attached.
+      // The current drain or the next scheduled tick picks it up without a nested publisher RPC.
       notifyPreviewSource: (scope) =>
         notifyPreviewSources(this.env.PREVIEW_API_RUNTIME, this.env.PREVIEW_EXECUTION, scope),
       delegations: createD1McpDelegations(control).store,
@@ -1852,11 +2235,6 @@ export {
   GatewayRoutingManagementService,
 } from "./gateway-routing-worker.js";
 
-/** Calls the publisher on its RPC binding; a bound copy would reach it as the method "wake.bind". */
-function wakePublisher(env: ManagedSourceProcessorBindings): () => Promise<void> {
-  return () => env.OPERATION_PUBLISHER.wake();
-}
-
 function isProjectDatabaseAdmissionRuntime(
   value: unknown,
 ): value is ProjectDatabaseAdmissionRuntime {
@@ -1899,7 +2277,9 @@ async function dispatchRemoteMcpRequest(input: {
   limiter: CloudflareRateLimitBinding;
   issuer: string;
   workos: WorkosTokenExchange;
+  guestPreview?: GuestPreviewPort;
   projects?: NonNullable<McpPortalRequestDependencies["projects"]>;
+  secretRequests?: NonNullable<McpPortalRequestDependencies["secretRequests"]>;
 }): Promise<Response> {
   const { request, remote, clock } = input;
   const portal = await handleMcpPortalRequest(request, {
@@ -1912,6 +2292,8 @@ async function dispatchRemoteMcpRequest(input: {
       : {}),
     dispatch: remote.dispatch,
     dispatchHandoff: remote.dispatchHandoff,
+    dispatchSecretRequest: remote.dispatchSecretRequest,
+    ...(input.secretRequests === undefined ? {} : { secretRequests: input.secretRequests }),
     ...(input.projects === undefined ? {} : { projects: input.projects }),
     limiter: input.limiter,
     withHandoff: remote.withHandoff,
@@ -1954,6 +2336,8 @@ async function dispatchRemoteMcpRequest(input: {
     endpoint: `${input.origin}/mcp`,
     authorizationServers: [input.issuer],
     access: remote.access,
+    sourceChangesWaitMs: REMOTE_SOURCE_CHANGES_WAIT_MS,
+    ...(input.guestPreview === undefined ? {} : { guestPreview: input.guestPreview }),
     authenticate: async (token) => {
       const principal = await remote.authenticate(token);
       if (

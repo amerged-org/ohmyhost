@@ -10,6 +10,7 @@ import {
 } from "../common.js";
 import type { Command } from "../../run-command.js";
 import { assertOperationDelegationCurrent } from "../identity/operation-delegations.js";
+import { MIGRATION_UNFINISHED } from "../database/product-common.js";
 import { ProductWorkflowContextConflictError } from "./context.js";
 import { readWorkflowDelegation, workflowExecutionGuards } from "./authority.js";
 import { nativeDomainPreparationGuard } from "../identity/native-auth-domain-snapshot.js";
@@ -92,6 +93,7 @@ export async function claimProductProviderMutation(
       sourceReplay: boolean;
       promotion: boolean;
       foreignClaim: boolean;
+      migrating: boolean;
       delegation: Awaited<ReturnType<typeof readWorkflowDelegation>>;
     },
     "created" | "existing"
@@ -101,7 +103,7 @@ export async function claimProductProviderMutation(
     retryOn: ["operation_conflict"],
     naturalKeyTables: ["product_provider_mutation_claims", "operation_events", "audit_events"],
     read: async (reader) => {
-      const [scope, claim, replay, promotion, foreign] = await reader.batch([
+      const [scope, claim, replay, promotion, foreign, migrating] = await reader.batch([
         reader.prepare(AUTHORIZED).bind(...values),
         reader
           .prepare(
@@ -119,6 +121,9 @@ export async function claimProductProviderMutation(
             "SELECT 1 FROM product_provider_mutation_claims WHERE claim_id=?1 AND NOT(organization_id=?2 AND project_id=?3)",
           )
           .bind(input.claimId, input.organizationId, input.projectId),
+        reader
+          .prepare(`SELECT 1 FROM(SELECT 1) WHERE ${MIGRATION_UNFINISHED("?1")}`)
+          .bind(input.projectId),
       ]);
       return {
         authorized: scope?.results[0] as unknown as Authorized | undefined,
@@ -126,12 +131,15 @@ export async function claimProductProviderMutation(
         sourceReplay: (replay?.results.length ?? 0) !== 0,
         promotion: (promotion?.results.length ?? 0) === 1,
         foreignClaim: (foreign?.results.length ?? 0) !== 0,
+        migrating: (migrating?.results.length ?? 0) !== 0,
         delegation: await readWorkflowDelegation(reader, input),
       };
     },
     decide: (s) => {
       const accepted = s.authorized;
       if (s.foreignClaim) return { reject: error("Another product provider mutation is active") };
+      if (s.migrating)
+        return { reject: error("A database migration job of the project is active") };
       if (s.sourceReplay) return { reject: error("SourceLink Workflow replay is active") };
       if (!s.promotion)
         return { reject: error("Promotion source or target is no longer claimable") };
@@ -166,6 +174,8 @@ export async function claimProductProviderMutation(
           : []),
         ...workflowExecutionGuards(db, input, s.delegation),
         guard(db, "operation_conflict", `NOT EXISTS(${AUTHORIZED})`, values),
+        // A database migration job holds the project's provider until it ends; the claim of a queued deployment waits.
+        guard(db, "operation_conflict", MIGRATION_UNFINISHED("?2"), values.slice(0, 2)),
         guard(db, "operation_conflict", `EXISTS(${SOURCE_REPLAY})`, values.slice(0, 2)),
         guard(
           db,

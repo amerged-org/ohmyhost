@@ -76,6 +76,29 @@ it("persists only the exact measurement, rearms on a Core outage and clears it a
     expect(data.get("measurement")).toEqual(input);
     expect(alarm).toBeGreaterThan(Date.now() + 19_000);
     expect(abort).toHaveBeenCalledWith("browser settlement timeout", { retryAlarm: false });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      settle.mockResolvedValueOnce({ settled: false, reason: "unknown_reservation" });
+      await resumed.alarm();
+      expect(data.size).toBe(0);
+      expect(alarm).toBeNull();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("unknown_reservation"));
+
+      settle.mockResolvedValue({ settled: false, reason: "unavailable" });
+      await resumed.record(input);
+      await resumed.alarm();
+      const firstRetry = alarm;
+      await resumed.alarm();
+      expect(alarm).toBeGreaterThan(Number(firstRetry));
+      const count = settle.mock.calls.length;
+      vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1_000);
+      await resumed.alarm();
+      expect(settle).toHaveBeenCalledTimes(count);
+      expect(data.size).toBe(0);
+      expect(alarm).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
   } finally {
     vi.useRealTimers();
   }

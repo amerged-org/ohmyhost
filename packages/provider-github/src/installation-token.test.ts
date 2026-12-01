@@ -128,17 +128,23 @@ describe("GitHub installation token", () => {
   });
 
   it("classifies provider authentication without leaking the JWT", async () => {
-    const fetch = vi.fn(async () => new Response("denied", { status: 401 }));
-    const failure = await requestGithubInstallationToken({
-      appJwt: APP_JWT,
-      installationId: 123,
-      repositoryId: 987_654,
-      now: NOW,
-      userAgent: "test",
-      fetch,
-    }).catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(GithubProviderAuthenticationError);
-    expect(String(failure)).not.toContain(APP_JWT);
+    for (const [status, body] of [
+      [401, "denied"],
+      [403, "<html>private provider detail</html>"],
+    ] as const) {
+      const failure = await requestGithubInstallationToken({
+        appJwt: APP_JWT,
+        installationId: 123,
+        repositoryId: 987_654,
+        now: NOW,
+        userAgent: "test",
+        fetch: vi.fn(async () => new Response(body, { status })),
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(GithubProviderAuthenticationError);
+      expect(failure).toMatchObject({ code: "github_authentication_failed" });
+      expect(String(failure)).not.toContain(APP_JWT);
+      expect(String(failure)).not.toContain(body);
+    }
   });
 
   it("classifies primary and secondary rate limits", async () => {

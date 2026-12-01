@@ -127,14 +127,14 @@ describe("config framework adapter", () => {
     });
     const detection = await missingProject.detect(repository);
     await expect(missingProject.plan({ repository, detection })).rejects.toThrow(
-      "ohmyhost.yaml is invalid: / must have required property 'project'",
+      "ohmyhost.yaml is invalid. /project: a required field",
     );
 
     const unknownField = createConfigFrameworkAdapter({
       loadConfig: async () => ({ ...STATIC_CONFIG, unexpected: true }),
     });
     await expect(unknownField.plan({ repository, detection })).rejects.toThrow(
-      "ohmyhost.yaml is invalid: / must NOT have additional properties",
+      "ohmyhost.yaml is invalid. $: remove this field",
     );
 
     const valid = createConfigFrameworkAdapter({ loadConfig: async () => STATIC_CONFIG });

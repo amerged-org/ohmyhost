@@ -173,6 +173,28 @@ describe("productApi reads", () => {
         rig.billingEpochId,
       )
       .run();
+    const operationScope = { organizationId: rig.organizationId, operationId: request.operationId };
+    await control.core
+      .prepare(
+        "UPDATE product_workflow_runs SET reconciliation_code='PROVIDER_OBSERVATION_UNCERTAIN',intermediate_evidence=?3 WHERE organization_id=?1 AND operation_id=?2",
+      )
+      .bind(
+        rig.organizationId,
+        request.operationId,
+        JSON.stringify({
+          providerReconciliationHint: { phase: "build", currentProviderTag: "private" },
+        }),
+      )
+      .run();
+    const observed = await api.readApiProductOperation({
+      ...operationScope,
+      includeObservationStep: true,
+    });
+    expect(observed).toMatchObject({ providerObservationStep: "verifying_build" });
+    expect(JSON.stringify(observed)).not.toContain("currentProviderTag");
+    expect(await api.readApiProductOperation(operationScope)).not.toHaveProperty(
+      "providerObservationStep",
+    );
     expect((await api.readApiProductStatus(scope))?.latestOperation?.reconciliation).toEqual({
       state: "required",
       attempt_id: null,

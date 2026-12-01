@@ -32,6 +32,7 @@ const eventActions: Record<string, AuthorizationAction> = {
   ProjectProvisioningRequested: "projects:create",
   ProjectRecoveryRequestedV1: "projects:write",
   ProjectDatabaseComputeChangeRequestedV1: "projects:write",
+  ProjectDatabaseMigrationRequestedV1: "deployments:create",
   DeploymentRequestedV1: "deployments:create",
   DeploymentPromotionRequestedV1: "projects:promote",
   DeploymentRollbackRequestedV1: "projects:rollback",
@@ -59,13 +60,9 @@ export function restrictionAllows(
   const projectBound =
     scope.projectId !== undefined
       ? cap.projectIds === undefined || cap.projectIds.includes(scope.projectId)
-      : !(
-          cap.projectIds !== undefined &&
-          (scope.action === "projects:create" ||
-            scope.action === "sources:link" ||
-            scope.action === "integrations:read" ||
-            scope.action === "integrations:manage")
-        );
+      : cap.projectIds === undefined ||
+        scope.action === "projects:read" ||
+        scope.action === "audit:read";
   const mailBound =
     scope.mailDomainId !== undefined
       ? cap.mailDomainIds === undefined || cap.mailDomainIds.includes(scope.mailDomainId)

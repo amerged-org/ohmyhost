@@ -154,6 +154,8 @@ const promotion = z.strictObject({
   sourceRevisionId: id,
   sourceArtifactId: id,
   sourceArtifactDigest: digest,
+  // Control can be deployed before Core starts returning the additional planning metadata.
+  sourcePlanRisks: z.array(z.string()).default([]),
   expectedSourceHeadVersion: counter,
   targetEnvironmentId: id,
   expectedTargetHeadVersion: counter,
@@ -243,6 +245,8 @@ export async function productCoreCall<T>(call: () => Promise<T>): Promise<T> {
       throw new DeploymentPersistenceConflictError("Idempotency key was reused");
     if (reason === "deployment_persistence_conflict")
       throw new DeploymentPersistenceConflictError("Core product persistence conflict");
+    if (reason === "deployment_source_changed")
+      throw new ProductSurfaceConflictError("deployment_source_changed");
     if (reason === "mail_domain_required") throw new DeploymentMailDomainRequiredError();
     if (reason === "project_domain_delete_required") throw new ProjectDomainDeletionRequiredError();
     if (reason === "project_r2_bucket_conflict") throw new ProjectR2BucketConflictError();
@@ -253,9 +257,13 @@ export async function productCoreCall<T>(call: () => Promise<T>): Promise<T> {
         "data_change_in_progress",
         "rollback_target_data_changed",
         "native_domain_sync_pending",
+        "native_auth_launch_unavailable",
         "database_limit_reached",
+        "database_migrate_paid_required",
+        "database_migrate_publication_required",
         "development_environment_missing",
         "auto_deploy_source_unavailable",
+        "source_switch_unsupported",
         "cutover_pending",
         "project_operation_in_progress",
       ].includes(reason)
@@ -267,9 +275,13 @@ export async function productCoreCall<T>(call: () => Promise<T>): Promise<T> {
           | "data_change_in_progress"
           | "rollback_target_data_changed"
           | "native_domain_sync_pending"
+          | "native_auth_launch_unavailable"
           | "database_limit_reached"
+          | "database_migrate_paid_required"
+          | "database_migrate_publication_required"
           | "development_environment_missing"
           | "auto_deploy_source_unavailable"
+          | "source_switch_unsupported"
           | "cutover_pending"
           | "project_operation_in_progress",
       );
@@ -513,6 +525,7 @@ export function createD1ProductSurfacePort(input: {
   readonly ids: UlidFactory;
   readonly sourceInspector: SourceInspectorBinding;
   readonly dataChanges: ProjectDataChangesPort;
+  readonly platform?: "development" | "production";
 }): ProductSurfacePort {
   return createProductSurfacePort({
     ...input,

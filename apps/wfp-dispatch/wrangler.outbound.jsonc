@@ -1,6 +1,6 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
-  "name": "ohmyho-wfp-egress-v3-poc-private-fullstack",
+  "name": "ohmyho-wfp-egress-v5-poc-private-fullstack",
   "account_id": "00000000000000000000000000000001",
   "main": "src/outbound-main.ts",
   "compatibility_date": "2026-08-21",

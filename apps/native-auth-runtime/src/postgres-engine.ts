@@ -1,7 +1,12 @@
 import { betterAuth } from "better-auth";
 import { type Pool, type PoolConfig } from "pg";
 import { isNativeAuthRedirectPath, type NativeAuthSession } from "@ohmyhost/contracts/native-auth";
-import { createNativeAuthEngineOptions, type NativeAuthEngineConfiguration } from "./engine.js";
+import {
+  createNativeAuthEngineOptions,
+  stripNativeSessionTokens,
+  type NativeAuthEngineConfiguration,
+} from "./engine.js";
+import { nativeApplicationFallbackPath } from "./application-redirect.js";
 
 /** Supplied only by the private credential registry for a single realm role. */
 export interface NativeAuthPostgresConfiguration
@@ -69,6 +74,8 @@ export function createNativeAuthPostgresEngine(
   return Object.freeze({
     async handle(request: Request): Promise<Response> {
       const requestUrl = new URL(request.url);
+      const path = requestUrl.pathname;
+      let engineRequest = request;
       for (const key of ["callbackURL", "redirectTo", "errorCallbackURL", "newUserCallbackURL"]) {
         if (
           requestUrl.searchParams.getAll(key).length > 1 ||
@@ -91,35 +98,29 @@ export function createNativeAuthPostgresEngine(
             ]) {
               if (!redirectAllowed(record[key])) return new Response(null, { status: 400 });
             }
+            if (
+              (path === "/api/auth/v1/sign-up/email" ||
+                path === "/api/auth/v1/send-verification-email") &&
+              !record["callbackURL"]
+            ) {
+              record["callbackURL"] = nativeApplicationFallbackPath(allowedPaths);
+              const headers = new Headers(request.headers);
+              headers.delete("content-length");
+              engineRequest = new Request(request, { headers, body: JSON.stringify(record) });
+            }
           }
         } catch {
           return new Response(null, { status: 400 });
         }
       }
-      const response = await policy.handle(request, () => auth.handler(request));
-      const path = new URL(request.url).pathname;
-      if (path !== "/api/auth/v1/sign-in/email" && path !== "/api/auth/v1/get-session")
-        return response;
-      if (!response.headers.get("content-type")?.includes("application/json")) return response;
-      const body: unknown = await response.json();
-      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
-        const record = body as Record<string, unknown>;
-        delete record["token"];
-        if (
-          typeof record["session"] === "object" &&
-          record["session"] !== null &&
-          !Array.isArray(record["session"])
-        ) {
-          delete (record["session"] as Record<string, unknown>)["token"];
-        }
-      }
-      const headers = new Headers(response.headers);
-      headers.delete("content-length");
-      return new Response(JSON.stringify(body), {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
+      const response = await policy.handle(request, () => auth.handler(engineRequest));
+      return [
+        "/api/auth/v1/sign-in/email",
+        "/api/auth/v1/get-session",
+        "/api/auth/v1/change-password",
+      ].includes(path)
+        ? stripNativeSessionTokens(response)
+        : response;
     },
     async validateSession(cookie: string): Promise<NativeAuthSession | null> {
       const result = await auth.api.getSession({

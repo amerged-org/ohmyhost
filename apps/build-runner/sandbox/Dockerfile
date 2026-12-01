@@ -21,9 +21,9 @@ RUN node /opt/ohmyho/open-next-patch.mjs /opt/ohmyhost-platform/lib/node_modules
 
 RUN useradd --create-home --uid 10001 --shell /bin/bash ohmyho-build
 
-# The three parsers build-runtime.mjs imports, at the versions the repository tests it with.
+# The parsers build-runtime.mjs imports, at the versions the repository tests it with.
 WORKDIR /opt/ohmyho
-RUN npm install --prefix /opt/ohmyho --ignore-scripts --no-audit --no-fund acorn@8.18.0 es-module-lexer@1.7.0 @babel/parser@7.29.8 \
+RUN npm install --prefix /opt/ohmyho --ignore-scripts --no-audit --no-fund acorn@8.18.0 es-module-lexer@1.7.0 @babel/parser@7.29.8 jsonc-parser@3.3.1 smol-toml@1.9.0 yaml@2.8.3 \
   && npm cache clean --force
 # Exactly the static import closure of agent.mjs. The build UID must be able to read it.
 COPY --chmod=0644 apps/build-runner/sandbox/build-runtime.mjs apps/build-runner/sandbox/agent.mjs apps/build-runner/sandbox/next-writable-cache.mjs /opt/ohmyho/

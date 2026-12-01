@@ -497,7 +497,12 @@ describe("GET /v1/feedback/:feedback_id", () => {
     });
     const unavailable = await read(outage);
     expect(unavailable.status).toBe(503);
-    expect(await unavailable.json()).toMatchObject({ detail: "Resource unavailable." });
+    expect(unavailable.headers.get("Retry-After")).toBe("5");
+    expect(await unavailable.json()).toMatchObject({
+      code: "service_unavailable",
+      detail: "Resource unavailable. Nothing was changed.",
+      retry_after_seconds: 5,
+    });
 
     const limited = appFor(async () => record() as never, {
       rateLimits: {

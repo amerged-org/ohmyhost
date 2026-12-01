@@ -241,6 +241,9 @@ export function deletionInventoryStatements(
   ];
 }
 
+export const JOBS_REMAIN = `EXISTS(SELECT 1 FROM container_job_versions WHERE organization_id=?1 AND project_id=?2 AND retirement_state<>'retired')
+ OR EXISTS(SELECT 1 FROM container_job_files WHERE organization_id=?1 AND project_id=?2)`;
+
 /** Original readWfpProjectDeletionEvidence: historical candidates plus each latest active gateway. */
 export async function readLifecycleDeletionEvidence(context: CatalogContext, raw: unknown) {
   const input = scoped.parse(raw),
@@ -256,6 +259,9 @@ export async function readLifecycleDeletionEvidence(context: CatalogContext, raw
           "SELECT environment_id FROM environments WHERE organization_id=? AND project_id=? ORDER BY name",
         )
         .bind(input.organizationId, input.projectId),
+      db
+        .prepare(`SELECT 1 pending WHERE ${JOBS_REMAIN}`)
+        .bind(input.organizationId, input.projectId),
     ]),
     activeGateways: SharedGatewayReceipt[] = [];
   for (const env of result[1]?.results ?? []) {
@@ -266,6 +272,7 @@ export async function readLifecycleDeletionEvidence(context: CatalogContext, raw
     if (route?.active) activeGateways.push(route);
   }
   return {
+    ...(result[2]?.results.length ? { jobResourcesPending: true as const } : {}),
     candidates: (result[0]?.results ?? []).map((r) => ({
       candidateReceiptId: parseUlid(String(r["candidate_receipt_id"])),
       organizationId: parseUlid(String(r["organization_id"])),

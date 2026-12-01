@@ -3,6 +3,8 @@ import {
   nativeAuthRefusalFor,
   NativeAuthManagementError,
   type NativeAuthManagementPort,
+  type nativeConfigResponse,
+  type nativeAuthPrerequisites,
 } from "./native-auth-management.js";
 import type { createEnvironmentSecretCipherKeyring } from "./environment-secret-cipher.js";
 
@@ -34,15 +36,17 @@ interface Provider {
 }
 type Scope = Parameters<NativeAuthManagementPort["getConfiguration"]>[0];
 type Readiness = Pick<
-  NonNullable<Awaited<ReturnType<NativeAuthManagementPort["getConfiguration"]>>>,
+  import("zod").output<typeof nativeConfigResponse>,
   "canonicalOrigin" | "readiness"
->;
+> & {
+  readonly prerequisites?: import("zod").output<typeof nativeAuthPrerequisites>;
+};
 type PolicyFence = { readonly outcome: "applied" | "proven-not-provisioned-pending" };
 
 /** Readiness must come from current platform-owned sender, origin, billing and storage state. */
 export interface NativeAuthManagementDependencies {
   readonly catalog: Catalog;
-  readonly readReadiness: (scope: Scope) => Promise<Readiness>;
+  readonly readReadiness: (scope: Scope) => Promise<Readiness | null>;
   readonly cipher: ReturnType<typeof createEnvironmentSecretCipherKeyring>;
   /** Serializes with Native DB mutations before a pause can be acknowledged. */
   readonly applyRealmPolicy: (input: {
@@ -80,6 +84,7 @@ export function createD1NativeAuthManagementPort(
   });
   const result = async (value: Scope, config: Config) => {
     const readiness = await input.readReadiness(value);
+    if (readiness === null) throw new NativeAuthManagementError("scope");
     return {
       configurationRevision: config.configurationRevision,
       revocationEpoch: config.revocationEpoch,
@@ -94,7 +99,9 @@ export function createD1NativeAuthManagementPort(
     };
   };
   const providerResult = async (value: Scope, provider: Provider) => {
-    const { canonicalOrigin } = await input.readReadiness(value);
+    const readiness = await input.readReadiness(value);
+    if (readiness === null) throw new NativeAuthManagementError("scope");
+    const { canonicalOrigin } = readiness;
     return {
       provider: provider.provider,
       enabled: provider.enabled,
@@ -116,7 +123,12 @@ export function createD1NativeAuthManagementPort(
     ...input.privateManagement,
     async getConfiguration(value) {
       const config = await input.catalog.readNativeAuthConfig(scope(value));
-      return config === null ? null : result(value, config);
+      if (config !== null) return result(value, config);
+      const readiness = await input.readReadiness(value);
+      if (readiness === null) return null;
+      if (readiness.prerequisites === undefined)
+        throw new Error("native_auth_readiness_unavailable");
+      return { status: "not_set_up", readiness: readiness.prerequisites };
     },
     async updateConfiguration(value) {
       try {

@@ -42,7 +42,7 @@ describe("functions scheduler deployable configuration", () => {
       "ohmyho-functions-scheduler-poc-private-fullstack",
       "configured",
       "ohmyho-poc-private-fullstack",
-      "ohmyho-wfp-egress-v3-poc-private-fullstack",
+      "ohmyho-wfp-egress-v5-poc-private-fullstack",
     ],
     [
       "wrangler.production.jsonc",

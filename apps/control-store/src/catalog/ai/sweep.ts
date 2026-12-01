@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { addMilliseconds, routeOrganization, type CatalogContext } from "../common.js";
+import {
+  addMilliseconds,
+  notFencedOrganization,
+  routeOrganization,
+  type CatalogContext,
+} from "../common.js";
 import { runReleaseReservation } from "../credit/index.js";
 import { aiInput, coreClock } from "./common.js";
 
@@ -30,7 +35,7 @@ export async function sweepAi(
         .prepare(
           `SELECT r.reservation_id, r.organization_id, m.environment_id FROM credit_reservation r
  JOIN ai_gateway_reservations m ON m.reservation_id = r.reservation_id
- WHERE r.created_at < ?1
+ WHERE r.created_at < ?1 AND ${notFencedOrganization("r.organization_id")}
  ORDER BY r.created_at, r.reservation_id LIMIT ?2`,
         )
         .bind(cutoff, input.limit)
@@ -39,15 +44,23 @@ export async function sweepAi(
   let released = 0,
     skipped = 0;
   for (const row of candidates) {
-    const { db } = await routeOrganization(context, row.organization_id),
-      outcome = await runReleaseReservation(db, {
+    try {
+      const { db } = await routeOrganization(context, row.organization_id),
+        outcome = await runReleaseReservation(db, {
+          organizationId: row.organization_id,
+          reservationId: row.reservation_id,
+          now,
+          detail: { kind: "ai", reason: "swept", environmentId: row.environment_id },
+        });
+      if (outcome.released) released += 1;
+      else skipped += 1;
+    } catch {
+      skipped += 1;
+      console.warn("ai_sweep_release_failed", {
         organizationId: row.organization_id,
         reservationId: row.reservation_id,
-        now,
-        detail: { kind: "ai", reason: "swept", environmentId: row.environment_id },
       });
-    if (outcome.released) released += 1;
-    else skipped += 1;
+    }
   }
   for (let batch = 0; batch < MARKER_BATCHES_PER_RUN; batch += 1) {
     const removed = (
@@ -55,7 +68,8 @@ export async function sweepAi(
         .prepare(
           `DELETE FROM ai_gateway_reservations WHERE reservation_id IN (
  SELECT m.reservation_id FROM ai_gateway_reservations m
- WHERE NOT EXISTS (SELECT 1 FROM credit_reservation r WHERE r.reservation_id = m.reservation_id) LIMIT ?1)`,
+ WHERE NOT EXISTS (SELECT 1 FROM credit_reservation r WHERE r.reservation_id = m.reservation_id)
+   AND ${notFencedOrganization("m.organization_id")} LIMIT ?1)`,
         )
         .bind(input.limit)
         .run()

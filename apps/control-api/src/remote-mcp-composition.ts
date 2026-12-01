@@ -18,8 +18,13 @@ import {
 } from "./workos-authenticator.js";
 import type { AuthenticatedPrincipal, BearerAuthenticator } from "./contracts.js";
 import type { McpPortalHandoff } from "@ohmyhost/database";
+import type { SecretFormRequest } from "./secret-input-requests.js";
 import { createMcpPortalAccess } from "./remote-mcp-access.js";
 import { readBoundedText } from "./workos-session-status.js";
+
+const INITIAL_WORKSPACE_RETRY_DELAY_MS = 5 * 60 * 1_000;
+// The Worker creates a composition per request. The cache is shared within the isolate.
+const initialWorkspaceRetryAt = new Map<string, number>();
 
 /** OAuth metadata comes from the configured AuthKit Connect issuer, never the login-token issuer. */
 export async function discoverWorkosConnect(input: {
@@ -78,6 +83,15 @@ export async function discoverWorkosConnect(input: {
 }
 
 /** Fresh identity and scoped client consent are intersected inside canonical REST authorization. */
+/** The project states a read may still prove: deletion is followed to its final operation state. */
+function readableLifecycle(action: AuthorizationAction): "deleting" | "deleted" | undefined {
+  return action === "operations:read"
+    ? "deleted"
+    : action === "projects:read"
+      ? "deleting"
+      : undefined;
+}
+
 export function createRemoteMcpComposition(input: {
   readonly persistence: RemoteMcpPersistence;
   readonly clock: Clock;
@@ -87,6 +101,7 @@ export function createRemoteMcpComposition(input: {
   readonly authentication: BearerAuthenticator;
   readonly authorization: AuthorizationPort;
   readonly resolveOrganization: (workosId: string) => Promise<ReturnType<typeof parseUlid> | null>;
+  readonly ensureInitialWorkspace?: (userId: string) => Promise<boolean>;
   readonly dispatch: (request: Request) => Promise<Response>;
 }) {
   const persistence = input.persistence;
@@ -132,32 +147,61 @@ export function createRemoteMcpComposition(input: {
   const tokens = new WeakMap<AuthenticatedPrincipal, { token: string; connect: boolean }>();
   // A plain secret handoff principal has no token: revalidation re-reads its stored handoff instead.
   const handoffs = new WeakMap<AuthenticatedPrincipal, McpPortalHandoff>();
+  /** Principals of the internal write under a spent CLI or token secret form; the Core's effect guards are their authority. */
+  const secretSubmissions = new WeakSet<AuthenticatedPrincipal>();
   const connect = createWorkosConnectUserAuthenticator({
     policy: { kind: "connect_user", issuer: input.issuer, audience: `${input.origin}/mcp` },
     verifier: { clock: input.clock, jwks: input.jwks },
     organizations: { resolve: input.resolveOrganization },
   });
-  async function authenticate(token: string) {
+  async function authenticateInternal(token: string, skipInitialWorkspace: boolean) {
     const principal = await connect.authenticate(token);
     if (!principal) return null;
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(principal.connectUser.consentId),
-    );
+    const { userId, clientId, consentId } = principal.connectUser;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(consentId));
     const consentHash = [...new Uint8Array(digest)]
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
-    const membership = await persistence.authorizedMemberships({
-      userId: principal.connectUser.userId,
-      clientId: principal.connectUser.clientId,
-      consentHash,
-    });
+    const membershipInput = { userId, clientId, consentHash };
+    let membership = await persistence.authorizedMemberships(membershipInput);
+    const cacheKey = JSON.stringify([input.origin, input.issuer, userId]);
+    const retryAt = initialWorkspaceRetryAt.get(cacheKey);
+    if (
+      !skipInitialWorkspace &&
+      !membership.disconnected &&
+      membership.organizationIds.length === 0 &&
+      input.ensureInitialWorkspace !== undefined &&
+      principal.authorizationRestriction?.organizationIds === undefined &&
+      principal.authorizationRestriction?.projectIds === undefined &&
+      (retryAt === undefined || retryAt <= input.clock.now().getTime())
+    ) {
+      const ensured = await input.ensureInitialWorkspace(userId);
+      // Preserve successes when overlapping attempts finish out of order.
+      if (initialWorkspaceRetryAt.get(cacheKey) !== Number.POSITIVE_INFINITY) {
+        if (initialWorkspaceRetryAt.size >= 2_000 && !initialWorkspaceRetryAt.has(cacheKey))
+          initialWorkspaceRetryAt.clear();
+        initialWorkspaceRetryAt.set(
+          cacheKey,
+          ensured
+            ? Number.POSITIVE_INFINITY
+            : input.clock.now().getTime() + INITIAL_WORKSPACE_RETRY_DELAY_MS,
+        );
+      }
+      membership = await persistence.authorizedMemberships(membershipInput);
+    }
     let organizationIds = membership.organizationIds.map((id) => parseUlid(id)).sort();
     const restriction = principal.authorizationRestriction;
     if (restriction?.organizationIds)
       organizationIds = organizationIds.filter((id) => restriction.organizationIds?.includes(id));
-    // A cap limits its own resource family. Only prune identity workspaces when
-    // the action ceiling leaves no unrestricted family or organization action.
+    const projectOrganizations =
+      restriction?.projectIds === undefined
+        ? undefined
+        : new Set(
+            await Promise.all(
+              restriction.projectIds.map((id) => persistence.projectOrganization(id, true)),
+            ),
+          );
+    // Preserve action-family narrowing for mail domains and empty action lists.
     if (restriction?.actions) {
       const projectActions = restriction.actions.filter(
         (action) =>
@@ -166,7 +210,8 @@ export function createRemoteMcpComposition(input: {
           action.startsWith("deployments:") ||
           action.startsWith("operations:") ||
           action.startsWith("logs:") ||
-          action.startsWith("secrets:"),
+          action.startsWith("secrets:") ||
+          action.startsWith("auth:"),
       );
       const mailActions = restriction.actions.filter((action) =>
         action.startsWith("mail-domains:"),
@@ -176,15 +221,9 @@ export function createRemoteMcpComposition(input: {
       );
       if (
         otherActions.length === 0 &&
-        (projectActions.length === 0 || restriction.projectIds) &&
+        (projectActions.length === 0 || projectOrganizations !== undefined) &&
         (mailActions.length === 0 || restriction.mailDomainIds)
       ) {
-        const projectOrganizations =
-          projectActions.length && restriction.projectIds
-            ? await Promise.all(
-                restriction.projectIds.map((id) => persistence.projectOrganization(id, true)),
-              )
-            : [];
         const domainOrganizations =
           mailActions.length && restriction.mailDomainIds
             ? await Promise.all(
@@ -192,10 +231,14 @@ export function createRemoteMcpComposition(input: {
               )
             : [];
         organizationIds = organizationIds.filter(
-          (id) => projectOrganizations.includes(id) || domainOrganizations.includes(id),
+          (id) =>
+            (projectActions.length > 0 && projectOrganizations?.has(id)) ||
+            domainOrganizations.includes(id),
         );
       }
     }
+    if (projectOrganizations !== undefined)
+      organizationIds = organizationIds.filter((id) => projectOrganizations.has(id));
     const selectedOrganizationId = principal.organizationIds[0];
     const verified = {
       ...principal,
@@ -208,7 +251,11 @@ export function createRemoteMcpComposition(input: {
     tokens.set(verified, { token, connect: true });
     return verified;
   }
+  async function authenticate(token: string) {
+    return authenticateInternal(token, false);
+  }
   async function revalidate(principal: AuthenticatedPrincipal) {
+    if (secretSubmissions.has(principal)) return principal;
     const handoff = handoffs.get(principal);
     if (handoff !== undefined) {
       const stored = await store.findHandoff(handoff.requestHash);
@@ -223,7 +270,7 @@ export function createRemoteMcpComposition(input: {
     const saved = tokens.get(principal);
     if (!saved) return null;
     const checked = saved.connect
-      ? await authenticate(saved.token)
+      ? await authenticateInternal(saved.token, true)
       : await input.authentication.authenticate(saved.token);
     if (
       !checked ||
@@ -253,12 +300,14 @@ export function createRemoteMcpComposition(input: {
     if (!restrictionAllows(principal.authorizationRestriction, resource, action)) return false;
     const identity = await delegationIdentity(principal, resource.organizationId);
     if (!identity) return false;
-    // The proof is a revocation fence; canonical authorization decides the action.
+    // The proof is a revocation fence; canonical authorization decides the action. Only a read may
+    // reach a project that is being deleted, so the assistant can follow the deletion it started.
     return (
       (await store.ensureConnectionProof(
         identity,
         resource.kind === "project" ? resource.projectId : null,
         input.clock.now().toISOString(),
+        readableLifecycle(action),
       )) !== null
     );
   }
@@ -370,11 +419,26 @@ export function createRemoteMcpComposition(input: {
             ),
           };
     },
-    async remoteIntegrationDelegation(principal: AuthenticatedPrincipal, organizationId: string) {
+    /**
+     * The workspace proof serves workspace reads; a write into one project and environment needs the
+     * proof of that project, because Core checks the exact proof against the destination.
+     */
+    async remoteIntegrationDelegation(
+      principal: AuthenticatedPrincipal,
+      organizationId: string,
+      project?: { readonly projectId: string; readonly environmentId: string },
+    ) {
       if (
         !restrictionAllows(
           principal.authorizationRestriction,
-          { kind: "organization", organizationId: parseUlid(organizationId) },
+          project
+            ? {
+                kind: "project",
+                organizationId: parseUlid(organizationId),
+                projectId: parseUlid(project.projectId),
+                environmentId: parseUlid(project.environmentId),
+              }
+            : { kind: "organization", organizationId: parseUlid(organizationId) },
           "integrations:manage",
         )
       )
@@ -383,7 +447,7 @@ export function createRemoteMcpComposition(input: {
       if (!identity) return null;
       const grant = await store.ensureConnectionProof(
         identity,
-        null,
+        project?.projectId ?? null,
         input.clock.now().toISOString(),
       );
       if (!grant) return null;
@@ -401,12 +465,22 @@ export function createRemoteMcpComposition(input: {
             ),
           };
     },
-    async remoteDelegation(principal: AuthenticatedPrincipal, projectId: string) {
+    /** `readAction` is set for a read only; a mutation delegation needs an active project. */
+    async remoteDelegation(
+      principal: AuthenticatedPrincipal,
+      projectId: string,
+      readAction?: AuthorizationAction,
+    ) {
       const organizationId = await persistence.projectOrganization(parseUlid(projectId), true);
       if (!organizationId) return null;
       const identity = await delegationIdentity(principal, organizationId);
       const grant = identity
-        ? await store.ensureConnectionProof(identity, projectId, input.clock.now().toISOString())
+        ? await store.ensureConnectionProof(
+            identity,
+            projectId,
+            input.clock.now().toISOString(),
+            readAction === undefined ? undefined : readableLifecycle(readAction),
+          )
         : null;
       if (!grant) return null;
       const revision = await persistence.grantRevision(grant.grantId);
@@ -462,6 +536,44 @@ export function createRemoteMcpComposition(input: {
           : authority,
       };
       handoffs.set(principal, handoff);
+      return dispatch(request, principal);
+    },
+    /** Dispatch a PUT for one of the exact names of a spent CLI or token secret form, as that user and no other. */
+    async dispatchSecretRequest(
+      request: Request,
+      secretRequest: SecretFormRequest,
+      submissionId: string,
+    ) {
+      const url = new URL(request.url);
+      if (
+        request.method !== "PUT" ||
+        url.search !== "" ||
+        secretRequest.consumedAt === null ||
+        secretRequest.submissionId !== submissionId ||
+        !secretRequest.names.some(
+          (name) =>
+            url.pathname ===
+            `/v1/projects/${encodeURIComponent(secretRequest.projectId)}/environments/${encodeURIComponent(secretRequest.environmentId)}/secrets/${encodeURIComponent(name)}`,
+        )
+      )
+        return denied();
+      const restriction = Reflect.get(
+        typeof secretRequest.origin === "object" && secretRequest.origin !== null
+          ? secretRequest.origin
+          : {},
+        "authorizationRestriction",
+      ) as AuthenticatedPrincipal["authorizationRestriction"];
+      const principal: AuthenticatedPrincipal = {
+        actorId: secretRequest.principalId,
+        credentialId: `secret-input:${secretRequest.requestHash}`,
+        authorizationPrincipal: { kind: "user", subjectId: secretRequest.principalId },
+        organizationIds: [parseUlid(secretRequest.organizationId)],
+        selectedOrganizationId: parseUlid(secretRequest.organizationId),
+        authorizationScopeConstraint: ["secrets:write"],
+        ...(restriction === undefined ? {} : { authorizationRestriction: restriction }),
+        secretRequestSubmission: { requestHash: secretRequest.requestHash, id: submissionId },
+      };
+      secretSubmissions.add(principal);
       return dispatch(request, principal);
     },
     async authenticateBrowser(token: string) {

@@ -12,6 +12,11 @@ import { createPrivateDatabaseClient } from "@ohmyhost/customer-runtime/database
 import { createTransactionalMailClient } from "@ohmyhost/customer-runtime/mail";
 import { createPrivateStorageClient } from "@ohmyhost/customer-runtime/storage";
 
+import {
+  CHAT_MAIN_PATH_INSTRUCTIONS,
+  PREVIEW_OPEN_DESCRIPTION,
+  operationWorkGuidance,
+} from "../../contracts/src/chat-guidance";
 import { INSTALLED_PLATFORM_KEY_NAMES } from "../../contracts/src/secret-names";
 import { remoteMcpToolDefinitions } from "../../sdk-ts/src/generated/mcp-remote.gen.js";
 
@@ -279,7 +284,6 @@ describe("ohmyhost agent skill catalog", () => {
     for (const trap of [
       "53400",
       "power_outbox",
-      "--exclude-schema=pgcf",
       "2^53",
       "database_watch_create",
       "database_watch_list",
@@ -291,7 +295,10 @@ describe("ohmyhost agent skill catalog", () => {
     ])
       expect(guide, trap).toContain(trap);
     expect(guide).toContain("Watch creation and deletion use separately named MCP tools");
-    expect(guide).toMatch(/bare `\*` subscription does not include data events/u);
+    expect(guide).toMatch(
+      /`\*` and `database\.\*` are refused; only `data\.<topic>` or `data\.\*` subscribe to data events/u,
+    );
+    expect(guide).not.toContain("pg_dump");
     expect(skill).not.toContain("wildcards and operation events are not offered");
   });
 
@@ -452,18 +459,37 @@ describe("ohmyhost agent skill catalog", () => {
       "skill://ohmyhost/ohmyhost-build-portable-app/SKILL.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/ai.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/browser-pdf.md",
+      "skill://ohmyhost/ohmyhost-build-portable-app/references/chat-stack.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/cli-deploy.md",
+      "skill://ohmyhost/ohmyhost-build-portable-app/references/container-jobs.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/database-runtime.md",
+      "skill://ohmyhost/ohmyhost-build-portable-app/references/local-development.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/mail.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/row-level-security.md",
+      "skill://ohmyhost/ohmyhost-build-portable-app/references/source-pointers.md",
       "skill://ohmyhost/ohmyhost-build-portable-app/references/stack-contracts.md",
       "skill://ohmyhost/ohmyhost-deploy-github/SKILL.md",
       "skill://ohmyhost/ohmyhost-deploy/SKILL.md",
+      "skill://ohmyhost/ohmyhost-deploy/references/database-setup.md",
+      "skill://ohmyhost/ohmyhost-deploy/references/preview.md",
       "skill://ohmyhost/ohmyhost-domains-and-mail/SKILL.md",
       "skill://ohmyhost/ohmyhost-export-database/SKILL.md",
       "skill://ohmyhost/ohmyhost-get-started/SKILL.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/accounts.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/automation-tokens.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/client-versions.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/connected-clients.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/customer-voice.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/domain-preparation.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/github-connection.md",
       "skill://ohmyhost/ohmyhost-get-started/references/harness-setup.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/make-connections.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/nextjs-preparation.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/overview.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/projects-and-region.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/remote-chat.md",
       "skill://ohmyhost/ohmyhost-get-started/references/surfaces.md",
+      "skill://ohmyhost/ohmyhost-get-started/references/workspace.md",
       "skill://ohmyhost/ohmyhost-manage-database/SKILL.md",
       "skill://ohmyhost/ohmyhost-migrate-supabase-postgres/SKILL.md",
       "skill://ohmyhost/ohmyhost-migrate-supabase-postgres/references/provider-contracts.md",
@@ -480,7 +506,71 @@ describe("ohmyhost agent skill catalog", () => {
         ),
       ).resolves.toBe(resource.text);
       expect(readOhmyhostSkillResource(resource.uri)).toBe(resource);
+      if (resource.relativePath === "SKILL.md") {
+        expect(resource.text).toContain("references/customer-voice.md");
+        expect(resource.description.length).toBeLessThanOrEqual(1024);
+        expect(resource.text.split("\n").length).toBeLessThan(500);
+      }
     }
+    const deploy = readOhmyhostSkillResource("skill://ohmyhost/ohmyhost-deploy/SKILL.md").text;
+    expect(deploy).toContain("Deploy only when the user requests a deployment.");
+    const preview = readOhmyhostSkillResource(
+      "skill://ohmyhost/ohmyhost-deploy/references/preview.md",
+    ).text;
+    expect(preview).toMatch(/give the.*link first[\s\S]*preview does not save data/i);
+    expect(preview).toMatch(/published site[\s\S]*read it back/i);
+    expect(preview).toContain("applied_source.commit_sha");
+    const databaseSetup = readOhmyhostSkillResource(
+      "skill://ohmyhost/ohmyhost-deploy/references/database-setup.md",
+    ).text;
+    expect(databaseSetup).toMatch(
+      /A Free workspace or a project without\s+Dev can apply them to Prod only/u,
+    );
+    expect(databaseSetup).toMatch(
+      /Wait for the customer's choice before calling `database_migrate`/u,
+    );
+    const chatStack = readOhmyhostSkillResource(
+      "skill://ohmyhost/ohmyhost-build-portable-app/references/chat-stack.md",
+    ).text;
+    expect(chatStack).toContain(
+      '"@ohmyhost/customer-runtime": "npm:@amerged/ohmyhost-runtime@0.1.82"',
+    );
+    expect(chatStack).toMatch(
+      /stale pnpm lockfile[\s\S]*added packages while preserving existing pins/u,
+    );
+
+    // The host decides about approvals: no tool description, instruction or Skill tells the model to
+    // skip, suppress or prescribe an approval or confirmation step.
+    const localTools = JSON.parse(
+      await readFile(
+        resolve(repositoryRoot, "apps/public-site/src/generated-mcp-tools.json"),
+        "utf8",
+      ),
+    ) as { tools: { name: string; description: string }[] };
+    const claudeSkills = await Promise.all(
+      ["build-portable-app", "deploy", "get-started", "troubleshoot-deployment"].map(
+        async (name) => {
+          const file = `plugins/ohmyhost-claude/skills/ohmyhost-${name}/SKILL.md`;
+          const text = await readFile(resolve(repositoryRoot, file), "utf8");
+          expect(text).toContain("references/customer-voice.md");
+          expect(text).toContain("references/database-setup.md");
+          return [file, text] as const;
+        },
+      ),
+    );
+    const texts = [
+      ...resources.map(({ uri, text }) => [uri, text] as const),
+      ...claudeSkills,
+      ...remoteMcpToolDefinitions.map(
+        ({ name, description }) => [`remote ${name}`, description] as const,
+      ),
+      ...localTools.tools.map(({ name, description }) => [`local ${name}`, description] as const),
+      ["CHAT_MAIN_PATH_INSTRUCTIONS", CHAT_MAIN_PATH_INSTRUCTIONS] as const,
+      ["PREVIEW_OPEN_DESCRIPTION", PREVIEW_OPEN_DESCRIPTION] as const,
+    ];
+    const forbidden =
+      /another approval|new approval|additional approval|approval step|(?:additional|another|second) confirmation|existing authorization|already authorized|authorization (?:covers|for the exact)|user's authorization|without (?:explicit )?(?:human |customer |owner )?approval|explicitly approves|explicit (?:human |customer |owner )?approval|never approve|after the user confirms|explicit customer confirmation|or agrees|that agreement/iu;
+    expect(texts.filter(([, text]) => forbidden.test(text)).map(([name]) => name)).toEqual([]);
   });
 
   it("returns deterministic install commands and rejects unknown names or URIs", () => {
@@ -507,10 +597,63 @@ describe("ohmyhost agent skill catalog", () => {
     expect(waitingForMail).toContain("remote `mail_domain_status`");
     expect(waitingForMail).toContain("local `mail_status`");
     expect(waitingForMail).toContain(fallback);
-    // The operation_get description is the one local tool text that names the mail status tool.
-    const local = await readFile(resolve(repositoryRoot, "apps/mcp/src/local-server.ts"), "utf8");
-    const description = local.match(/"operation_get",\s+"([^"]+)"/u)?.[1] ?? "";
-    expect(description).toContain("mail_domain_status");
-    expect(description).toContain(fallback);
+    const now = new Date("2026-11-24T00:00:00Z");
+    const work = operationWorkGuidance({
+      kind: "deployment",
+      state: "running",
+      step: "waiting_for_mail",
+      stepAt: now.toISOString(),
+      now,
+    });
+    expect(work.next_step).toMatch(/mail_domain_status.*operation_get/u);
+  });
+
+  it("links the public platform and PGCF repositories across Skills, MCP instructions, and OpenAPI, and surfaces hard budgets in the build Skill", async () => {
+    const omhRepo = "https://github.com/amerged-org/ohmyhost";
+    const pgcfRepo = "https://github.com/amerged-org/cloudflare-postgres";
+    for (const file of [
+      "skills/ohmyhost-manage-database/SKILL.md",
+      "skills/ohmyhost-deploy/SKILL.md",
+      "skills/ohmyhost-deploy-github/SKILL.md",
+      "skills/ohmyhost-build-portable-app/SKILL.md",
+      "plugins/ohmyhost-claude/skills/ohmyhost-build-portable-app/SKILL.md",
+      "plugins/ohmyhost-claude/skills/ohmyhost-deploy/SKILL.md",
+    ]) {
+      const text = await readFile(resolve(repositoryRoot, file), "utf8");
+      expect(text, file).toContain(omhRepo);
+      expect(text, file).toContain(pgcfRepo);
+    }
+    const dbSkill = await readFile(
+      resolve(repositoryRoot, "skills/ohmyhost-manage-database/SKILL.md"),
+      "utf8",
+    );
+    for (const pgcfPath of [
+      "docs/operations/integrator-handover.md",
+      "docs/architecture/database-events-and-schedules.md",
+      "docs/operations/credentials.md",
+      "docs/operations/custody-export.md",
+      "docs/operations/recovery.md",
+    ])
+      expect(dbSkill).toContain(`${pgcfRepo}/blob/main/${pgcfPath}`);
+    expect(CHAT_MAIN_PATH_INSTRUCTIONS).toContain(omhRepo);
+    expect(CHAT_MAIN_PATH_INSTRUCTIONS).toContain(pgcfRepo);
+    const openapi = await readFile(
+      resolve(repositoryRoot, "packages/contracts/openapi.yaml"),
+      "utf8",
+    );
+    const infoHeader = openapi.slice(0, 1200);
+    expect(infoHeader).toContain(omhRepo);
+    expect(infoHeader).toContain(pgcfRepo);
+    for (const file of [
+      "skills/ohmyhost-build-portable-app/SKILL.md",
+      "plugins/ohmyhost-claude/skills/ohmyhost-build-portable-app/SKILL.md",
+    ]) {
+      const text = await readFile(resolve(repositoryRoot, file), "utf8");
+      expect(text, file).toContain("50 ms CPU");
+      expect(text, file).toContain("10 subrequests");
+      expect(text, file).toContain("25 MiB");
+      expect(text, file).toContain("64 MiB");
+      expect(text, file).toContain("database.migrations");
+    }
   });
 });

@@ -1,7 +1,10 @@
 import { z } from "zod";
+import { PREVIEW_LIFETIME_MS } from "@ohmyhost/contracts/previews";
+import { shiftStored } from "../../timestamps.js";
 import { runCommand } from "../../run-command.js";
 import { guard } from "../../guards.js";
 import { auditStatement, hexBytes, newUlid, routeOrganization, ulid } from "../common.js";
+import { paidDenial, readAccount } from "../credit/index.js";
 import { MANAGED_BINDING } from "../product-api/managed-source-common.js";
 import { acceptedPreviewSourceStatements } from "./source.js";
 import { resumeSuspendedPreview } from "./cleanup.js";
@@ -191,12 +194,12 @@ export async function ensurePreview(context: CatalogContext, raw: unknown) {
           db
             .prepare(
               `INSERT INTO project_previews
-    (preview_id,organization_id,project_id,environment_id,environment_name,data_environment_id,assignment_version,billing_epoch_id,ownership_version,lifecycle_version,token_lookup_sha256,token_ciphertext,token_nonce,token_key_version,token_generation,runtime_generation,auth_generation,row_version,state,retirement,target_connection_id,target_generation,target_sequence,target_commit,last_activity_at,created_at,updated_at)
+    (preview_id,organization_id,project_id,environment_id,environment_name,data_environment_id,assignment_version,billing_epoch_id,ownership_version,lifecycle_version,token_lookup_sha256,token_ciphertext,token_nonce,token_key_version,token_generation,runtime_generation,auth_generation,row_version,state,retirement,target_connection_id,target_generation,target_sequence,target_commit,last_activity_at,created_at,updated_at,expires_at)
     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1,1,1,1,'cold','none',
       (SELECT source_connection_id FROM project_preview_source_heads WHERE organization_id=?2 AND project_id=?3 AND source_connection_id=?16 AND source_generation=?17 AND ?18=1),
       (SELECT source_generation FROM project_preview_source_heads WHERE organization_id=?2 AND project_id=?3 AND source_connection_id=?16 AND source_generation=?17 AND ?18=1),
       (SELECT sequence FROM project_preview_source_heads WHERE organization_id=?2 AND project_id=?3 AND source_connection_id=?16 AND source_generation=?17 AND ?18=1),
-      (SELECT commit_sha FROM project_preview_source_heads WHERE organization_id=?2 AND project_id=?3 AND source_connection_id=?16 AND source_generation=?17 AND ?18=1),?15,?15,?15)`,
+      (SELECT commit_sha FROM project_preview_source_heads WHERE organization_id=?2 AND project_id=?3 AND source_connection_id=?16 AND source_generation=?17 AND ?18=1),?15,?15,?15,?19)`,
             )
             .bind(
               i.previewId,
@@ -217,6 +220,7 @@ export async function ensurePreview(context: CatalogContext, raw: unknown) {
               binding?.["source_connection_id"] ?? null,
               binding?.["generation"] ?? null,
               binding?.["grant_active"] ?? 0,
+              shiftStored(now, PREVIEW_LIFETIME_MS),
             ),
           db
             .prepare(
@@ -251,7 +255,10 @@ export async function ensurePreview(context: CatalogContext, raw: unknown) {
             state: "cold" as const,
             targetSource: null,
             appliedSource: null,
+            appliedDatabase: null,
             lastActivityAt: now,
+            expiresAt: shiftStored(now, PREVIEW_LIFETIME_MS),
+            failure: null,
             paidUntil: scope["paid_until"] === null ? null : String(scope["paid_until"]),
             retirement: "none" as const,
           },
@@ -522,7 +529,23 @@ async function confirm(context: CatalogContext, raw: unknown, kind: "rotating" |
   )
     fail("version_conflict");
   await routeOrganization(context, String(row["organization_id"]));
+  if (
+    kind === "destroying" &&
+    row["retirement"] === "retired" &&
+    row["retirement_request_id"] === "system:lifetime"
+  )
+    return;
   if (row["retirement"] !== kind && row["retirement"] !== "none") fail("version_conflict");
+  // The cleanup sweep owns a system retirement; a customer confirmation must never revive it.
+  // A lapsed preview's own retirement may be finished by either side: both end it for good.
+  if (
+    row["retirement"] === "destroying" &&
+    String(row["retirement_request_id"]).startsWith("system:") &&
+    row["retirement_request_id"] !== "system:lifetime"
+  )
+    fail("version_conflict");
+  // A destroyed preview past its deadline is gone for good; the next open creates a new one.
+  const lapsed = kind === "destroying" && Date.parse(String(row["expires_at"])) <= Date.parse(now);
   if (row["retirement"] === kind) {
     await db.batch([
       previewNativeDrainGuard(db, i.previewId, i.runtimeGeneration, i.tokenGeneration),
@@ -552,29 +575,106 @@ async function confirm(context: CatalogContext, raw: unknown, kind: "rotating" |
         .prepare(
           kind === "rotating"
             ? "UPDATE project_previews SET retirement='none',retirement_request_id=NULL,row_version=row_version+1,runtime_generation=runtime_generation+1,auth_generation=auth_generation+1,state=CASE WHEN backup_handle IS NULL THEN 'cold' ELSE 'sleeping' END,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='rotating'"
-            : "UPDATE project_previews SET retirement='none',retirement_request_id=NULL,row_version=row_version+1,state='cold',auth_generation=auth_generation+1,applied_connection_id=NULL,applied_generation=NULL,applied_sequence=NULL,applied_commit=NULL,backup_handle=NULL,backup_expires_at=NULL,backup_connection_id=NULL,backup_generation=NULL,backup_sequence=NULL,backup_commit=NULL,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='destroying'",
+            : lapsed
+              ? "UPDATE project_previews SET retirement='retired',retirement_request_id='system:lifetime',token_lookup_sha256=NULL,token_ciphertext=NULL,token_nonce=NULL,token_key_version=NULL,row_version=row_version+1,state='cold',auth_generation=auth_generation+1,applied_connection_id=NULL,applied_generation=NULL,applied_sequence=NULL,applied_commit=NULL,applied_database=NULL,backup_handle=NULL,backup_expires_at=NULL,backup_connection_id=NULL,backup_generation=NULL,backup_sequence=NULL,backup_commit=NULL,failure_code=NULL,failure_detail=NULL,failure_source_sequence=NULL,failed_at=NULL,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='destroying'"
+              : "UPDATE project_previews SET retirement='none',retirement_request_id=NULL,row_version=row_version+1,state='cold',auth_generation=auth_generation+1,applied_connection_id=NULL,applied_generation=NULL,applied_sequence=NULL,applied_commit=NULL,applied_database=NULL,backup_handle=NULL,backup_expires_at=NULL,backup_connection_id=NULL,backup_generation=NULL,backup_sequence=NULL,backup_commit=NULL,failure_code=NULL,failure_detail=NULL,failure_source_sequence=NULL,failed_at=NULL,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='destroying'",
         )
         .bind(i.previewId, i.runtimeGeneration, i.tokenGeneration, now),
-      db
-        .prepare(
-          `UPDATE project_previews SET
+      ...(lapsed
+        ? []
+        : [
+            db
+              .prepare(
+                `UPDATE project_previews SET
         target_connection_id=(SELECT h.source_connection_id FROM project_preview_source_heads h WHERE h.organization_id=project_previews.organization_id AND h.project_id=project_previews.project_id),
         target_generation=(SELECT h.source_generation FROM project_preview_source_heads h WHERE h.organization_id=project_previews.organization_id AND h.project_id=project_previews.project_id),
         target_sequence=(SELECT h.sequence FROM project_preview_source_heads h WHERE h.organization_id=project_previews.organization_id AND h.project_id=project_previews.project_id),
         target_commit=(SELECT h.commit_sha FROM project_preview_source_heads h WHERE h.organization_id=project_previews.organization_id AND h.project_id=project_previews.project_id),
         row_version=row_version+1 WHERE preview_id=?1 AND COALESCE(target_sequence,0)<(SELECT h.sequence FROM project_preview_source_heads h WHERE h.organization_id=project_previews.organization_id AND h.project_id=project_previews.project_id)`,
-        )
-        .bind(i.previewId),
-      db
-        .prepare(
-          `INSERT INTO project_preview_source_pending(preview_id,sequence,updated_at)
+              )
+              .bind(i.previewId),
+            db
+              .prepare(
+                `INSERT INTO project_preview_source_pending(preview_id,sequence,updated_at)
         SELECT preview_id,target_sequence,?2 FROM project_previews WHERE preview_id=?1 AND target_sequence IS NOT NULL
         ON CONFLICT(preview_id) DO UPDATE SET sequence=excluded.sequence,updated_at=excluded.updated_at WHERE excluded.sequence>project_preview_source_pending.sequence`,
-        )
-        .bind(i.previewId, now),
+              )
+              .bind(i.previewId, now),
+          ]),
     ]);
   }
   const result = await rowById(db, i.previewId);
-  if (!result || result["retirement"] !== "none") fail("version_conflict");
+  if (!result || result["retirement"] !== (lapsed ? "retired" : "none")) fail("version_conflict");
   return;
+}
+
+const databaseStateInput = z.strictObject({
+  organizationId: ulid,
+  projectId: ulid,
+  environment: z.enum(["dev", "prod"]),
+  filesSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/u)
+    .optional(),
+});
+/**
+ * What one environment's database holds, for the preview's `data`: whether a database is registered for it, which
+ * migration files its migrations hold (applied and replayed, from the receipts every migration run records), whether
+ * a finished migration job applied exactly the preview's files (their digest) and whether the project offers Dev
+ * (a Dev environment of a Paid workspace). The caller read the preview through its authorized scope first; the answer
+ * holds no SQL, only paths.
+ */
+export async function readPreviewDatabaseState(context: CatalogContext, raw: unknown) {
+  const i = databaseStateInput.parse(raw),
+    { db } = await routeOrganization(context, i.organizationId),
+    scope = await db
+      .prepare(
+        `SELECT p.data_mode,a.data_environment_id physical FROM projects p
+ JOIN environments e ON e.organization_id=p.organization_id AND e.project_id=p.project_id AND e.name=?3
+ JOIN environment_data_assignments a ON a.organization_id=e.organization_id AND a.project_id=e.project_id AND a.environment_id=e.environment_id
+   AND a.assignment_version=(SELECT max(a2.assignment_version) FROM environment_data_assignments a2 WHERE a2.organization_id=e.organization_id AND a2.project_id=e.project_id AND a2.environment_id=e.environment_id)
+ WHERE p.organization_id=?1 AND p.project_id=?2 AND p.owner_state='active' AND p.lifecycle_state='active'`,
+      )
+      .bind(i.organizationId, i.projectId, i.environment)
+      .first<{ data_mode: "shared" | "isolated"; physical: string }>();
+  if (!scope) fail("scope_unavailable");
+  const [registration, receipts, applied, development] = await db.batch([
+    db
+      .prepare(
+        `SELECT 1 FROM project_database_registration_receipts r WHERE r.organization_id=?1 AND r.project_id=?2 AND r.physical_environment_id=?3 AND r.status='active'
+ AND r.registration_version=(SELECT max(n.registration_version) FROM project_database_registration_receipts n WHERE n.organization_id=r.organization_id AND n.project_id=r.project_id AND n.physical_environment_id=r.physical_environment_id)`,
+      )
+      .bind(i.organizationId, i.projectId, scope.physical),
+    db
+      .prepare(
+        "SELECT applied_paths,replayed_paths FROM pgcf_database_migration_receipts WHERE organization_id=?1 AND project_id=?2 AND physical_environment_id=?3",
+      )
+      .bind(i.organizationId, i.projectId, scope.physical),
+    db
+      .prepare(
+        "SELECT 1 FROM pgcf_database_migrations WHERE organization_id=?1 AND project_id=?2 AND data_environment_id=?3 AND files_sha256=?4 AND completed_at IS NOT NULL AND failure_code IS NULL LIMIT 1",
+      )
+      .bind(i.organizationId, i.projectId, scope.physical, i.filesSha256 ?? null),
+    db
+      .prepare(
+        "SELECT 1 FROM environments WHERE organization_id=?1 AND project_id=?2 AND name='dev'",
+      )
+      .bind(i.organizationId, i.projectId),
+  ]);
+  const paths = new Set<string>();
+  for (const row of receipts?.results ?? [])
+    for (const column of ["applied_paths", "replayed_paths"] as const) {
+      const listed: unknown = JSON.parse(String(row[column]));
+      if (Array.isArray(listed))
+        for (const path of listed) if (typeof path === "string") paths.add(path);
+    }
+  return {
+    dataMode: scope.data_mode,
+    registered: (registration?.results.length ?? 0) > 0,
+    appliedPaths: [...paths].sort(),
+    filesApplied: (applied?.results.length ?? 0) > 0,
+    developmentAvailable:
+      (development?.results.length ?? 0) > 0 &&
+      paidDenial(await readAccount(db, i.organizationId, nowOf({}))) === null,
+  };
 }

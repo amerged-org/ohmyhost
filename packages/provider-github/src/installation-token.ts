@@ -1,11 +1,10 @@
 import {
-  classifyGithubResponse,
   GithubProviderContractError,
   GithubProviderInputError,
   GithubProviderUncertainError,
 } from "./errors.js";
 import { isRecord, requireBoundedString, requireSafePositiveInteger } from "./validation.js";
-import { readBoundedProviderJson } from "./provider-json.js";
+import { classifyGithubRepositoryResponse, readBoundedProviderJson } from "./provider-json.js";
 
 const GITHUB_API_VERSION = "2026-03-10";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
@@ -115,7 +114,8 @@ export async function requestGithubInstallationToken(
   } catch {
     throw new GithubProviderUncertainError();
   }
-  if (response.status !== 201) classifyGithubResponse(response, true);
+  if (response.status !== 201)
+    await classifyGithubRepositoryResponse(response, "installation_token");
 
   const body = await readBoundedProviderJson(response, MAXIMUM_TOKEN_RESPONSE_BYTES);
   return parseTokenResponse(body, { now: input.now, installationId, repositoryId });

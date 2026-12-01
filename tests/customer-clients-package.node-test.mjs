@@ -92,6 +92,20 @@ await assert.rejects(server.requireUser(request), NativeAuthRequiredError);`,
           ],
           { cwd: directory },
         );
+        await run(
+          process.execPath,
+          [
+            "--input-type=commonjs",
+            "--eval",
+            `const assert = require("node:assert/strict");
+const runtime = require("@amerged/ohmyhost-runtime");
+const db = require("@amerged/ohmyhost-runtime/database");
+assert.equal(typeof runtime.resolveOhMyHostEnv, "function");
+assert.equal(runtime.DATABASE_CLIENT_LIMITS.maxParameters, 100);
+assert.equal(db.DATABASE_CLIENT_LIMITS.maxTransactionQueries, 25);`,
+          ],
+          { cwd: directory },
+        );
         assert.deepEqual(
           JSON.parse(await readFile(join(directory, "package.json"), "utf8")),
           manifest,
@@ -176,7 +190,7 @@ test(
         {
           command: "project create",
           usage:
-            "ohmyhost project create --organization ULID --name NAME [--include-development-environment true|false] [--data-mode shared|isolated] [--dev-access-mode protected|public] [--region us|eu] --idempotency-key KEY --json (Dev defaults to included; add it later with project dev add. Data mode defaults to shared; later changes do not copy data. The region is chosen once: us defaults to US; eu selects EU database, new files and builds; the customer API cannot change region later)",
+            "ohmyhost project create --name NAME [--organization ULID] [--include-development-environment true|false] [--data-mode shared|isolated] [--dev-access-mode protected|public] [--region us|eu] [--idempotency-key KEY] --json (A single workspace is selected automatically. Retrying without a key may create another project. Dev defaults to included on Paid and is unavailable on Free. Data mode defaults to shared. The region defaults to US and cannot change later)",
         },
       ]);
       const feedbackHelp = await run(process.execPath, [bin, "feedback", "submit", "--help"], {
@@ -250,9 +264,10 @@ test(
         `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
       );
       const tools = await request("tools/list", {});
+      assert.match(serverIdentity.instructions, /ohmyhost login --json/u);
       assert.match(
         tools.tools.find((tool) => tool.name === "organization_use").description,
-        /OHMYHOST_ENVIRONMENT=production ohmyhost login --json/u,
+        /unscoped saved login.*profile_organization_fixed/u,
       );
       assert.ok(
         ["organization_create", "organization_list", "organization_use"].every((name) =>
@@ -276,6 +291,7 @@ test(
         ".": {
           types: "./dist/index.d.ts",
           import: "./dist/index.js",
+          default: "./dist/index.js",
         },
       });
       assert.ok(!JSON.stringify(sdkManifest).includes("workspace:"));
@@ -311,6 +327,7 @@ test(
         for (const entrypoint of Object.values(manifest.exports)) {
           assert.equal(typeof entrypoint.types, "string");
           assert.equal(typeof entrypoint.import, "string");
+          assert.equal(typeof entrypoint.default, "string");
           assert.equal(entrypoint.source, undefined);
         }
       }
@@ -448,7 +465,7 @@ test("the OAuth client cohort uses a new shared release and matching public dist
           .version,
     ),
   );
-  assert.deepEqual(versions, Array(5).fill("0.1.70"));
+  assert.deepEqual(versions, Array(5).fill("0.1.93"));
   const [entry, release] = await Promise.all(
     ["customer-entry.ts", "generated-client-release.ts"].map((file) =>
       readFile(new URL(`../apps/public-site/src/${file}`, import.meta.url), "utf8"),

@@ -26,6 +26,12 @@ it("pins claims to an RLS transaction and never commits after a caught failure o
         values: [],
       }),
     ).toMatchObject({ rows: [{ claims: { sub: "alice", role: "authenticated", team: "green" } }] });
+    expect(
+      await first.query({
+        text: "SELECT 'set_config(' AS literal, $$set_config($$ AS quoted /* set_config( */",
+        values: [],
+      }),
+    ).toMatchObject({ rows: [{ literal: "set_config(", quoted: "set_config(" }] });
     await first.query({ text: "INSERT INTO rls_scope_writes VALUES (1)", values: [] });
     await first.commit();
     await first.close();
@@ -54,12 +60,13 @@ it("pins claims to an RLS transaction and never commits after a caught failure o
       "DO $$ BEGIN COMMIT; END $$",
       "/* nested /* comment */ */ COMMIT",
       ";COMMIT",
+      "SELECT SeT_CoNfIg('application_name', 'test', true)",
+      'SELECT pg_catalog."set_config" /* outer /* inner */ */ ($1, $2, true)',
     ]) {
       const scope = await open();
       await scope.query({ text: "INSERT INTO rls_scope_writes VALUES (2)", values: [] });
-      await expect(scope.query({ text, values: [] })).rejects.toBeInstanceOf(
-        ProjectDatabaseInputError,
-      );
+      const values = text.includes("$1") ? ["application_name", "test"] : [];
+      await expect(scope.query({ text, values })).rejects.toBeInstanceOf(ProjectDatabaseInputError);
       await expect(scope.commit()).rejects.toBeInstanceOf(ProjectDatabaseRlsError);
       await scope.close();
     }

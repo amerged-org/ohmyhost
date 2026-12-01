@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
@@ -24,6 +25,13 @@ import {
   reportComposeFailure,
   type ControlApiWorkerBindings,
 } from "../src/worker-main.js";
+
+function parseWorkerProfile(source: string) {
+  const errors: ParseError[] = [];
+  const profile = parseJsonc(source, errors, { allowTrailingComma: true });
+  expect(errors).toEqual([]);
+  return profile;
+}
 
 /** Every Core method exists; a request that reaches one fails the test that expected to stop earlier. */
 const coreRuntime = (onCall: () => void = () => undefined) =>
@@ -95,6 +103,7 @@ const bindings = (): ControlApiWorkerBindings => ({
 const CORE_BINDINGS = [
   "ACCOUNT_METADATA_RUNTIME",
   "CONNECTION_CONTROL",
+  "CONTAINER_JOBS_RUNTIME",
   "CONTROL_MAINTENANCE_RUNTIME",
   "CONTROL_RUNTIME",
   "CUSTOMER_FEEDBACK_RUNTIME",
@@ -253,15 +262,46 @@ describe("public Control API Worker composition", () => {
       CONTROL_RUNTIME: coreRuntime(),
       CONTROL_MAINTENANCE_RUNTIME: coreRuntime(),
       PRODUCT_API_RUNTIME: coreRuntime(),
-      NEON_MANAGEMENT: { maintainDatabaseProducts: async () => ({ status: "idle" }) },
+      NEON_MANAGEMENT: {
+        maintainDatabaseProducts: async () => ({ status: "idle" }),
+        placeProject: async () => ({ status: "ready" }),
+        migrateProject: async () => ({ status: "ready" }),
+      },
+      SOURCE_INSPECTOR: { readMigrationBundle: async () => ({}) },
       DATABASE_PRODUCT_RUNTIME: {
         acknowledgeProductComputeOutbox: async () => true,
         readDueProductCompute: async () => [],
+        readDueProductMigrations: async () => [],
       },
     } as unknown as Partial<ControlApiWorkerBindings>);
     expect(result).toMatchObject({
       ok: false,
+      databaseProducts: { migrations: { observed: 0, failed: 0 } },
       settlement: { githubAutoDeploy: { status: "failed", processed: 0, failed: 3 } },
+    });
+    // A migration dispatch that fails never hides the compute and maintenance answers.
+    const failing = await worker.scheduled({ cron: "* * * * *", scheduledTime: 0 }, {
+      CONTROL_API_PUBLIC_ORIGIN: CONTROL_API_POC_ORIGIN,
+      GITHUB_RUNTIME: coreRuntime(),
+      CONTROL_RUNTIME: coreRuntime(),
+      CONTROL_MAINTENANCE_RUNTIME: coreRuntime(),
+      PRODUCT_API_RUNTIME: coreRuntime(),
+      NEON_MANAGEMENT: {
+        maintainDatabaseProducts: async () => ({ status: "idle" }),
+        placeProject: async () => ({ status: "ready" }),
+        migrateProject: async () => ({ status: "ready" }),
+      },
+      SOURCE_INSPECTOR: { readMigrationBundle: async () => ({}) },
+      DATABASE_PRODUCT_RUNTIME: {
+        acknowledgeProductComputeOutbox: async () => true,
+        readDueProductCompute: async () => [],
+        readDueProductMigrations: async () => {
+          throw new Error("Core unavailable");
+        },
+      },
+    } as unknown as Partial<ControlApiWorkerBindings>);
+    expect(failing).toMatchObject({
+      databaseProducts: { maintenance: { status: "idle" }, migrations: { status: "unavailable" } },
     });
   });
   it("accepts 365-day interactive tokens while retaining the one-hour M2M age ceiling", () => {
@@ -508,9 +548,7 @@ describe("public Control API Worker composition", () => {
       resolve(packageRoot, "wrangler.production.jsonc"),
       "utf8",
     );
-    const production = JSON.parse(
-      productionSource.replace(/^\s*\/\/.*$/gmu, "").replace(/,\s*([}\]])/gu, "$1"),
-    );
+    const production = parseWorkerProfile(productionSource);
     expect(production).toMatchObject({
       name: "ohmyho-control-api-production",
       workers_dev: false,
@@ -565,7 +603,7 @@ describe("public Control API Worker composition", () => {
       entrypoint: "CreditServiceRuntime",
     });
     const source = await readFile(resolve(packageRoot, "wrangler.jsonc"), "utf8");
-    const configuration = JSON.parse(source.replace(/,\s*([}\]])/gu, "$1")) as {
+    const configuration = parseWorkerProfile(source) as {
       workers_dev?: unknown;
       preview_urls?: unknown;
       vars?: Record<string, unknown>;
@@ -580,13 +618,42 @@ describe("public Control API Worker composition", () => {
         ENVIRONMENT_SECRET_KEY_VERSION: "20261106",
       },
       routes: [{ pattern: "dev.app.ohmyho.st", custom_domain: true }],
-      tail_consumers: [{ service: "ohmyho-diagnostic-tail-poc-private-fullstack" }],
+      tail_consumers: [],
     });
     expect(configuration.preview_urls).toBe(false);
     expect(Reflect.get(configuration, "hyperdrive")).toBeUndefined();
     expect(
       coreBindings(configuration.services, "ohmyho-control-store-poc-private-fullstack"),
     ).toEqual(CORE_BINDINGS);
+    const publisherServices = (stage: string) => [
+      {
+        binding: "CONTAINER_JOB_DISPATCH",
+        service: "ohmyho-job-publisher-" + stage,
+        entrypoint: "JobDispatchRuntime",
+      },
+      {
+        binding: "CONTAINER_JOB_TRANSFERS",
+        service: "ohmyho-job-publisher-" + stage,
+        entrypoint: "JobTransferRuntime",
+      },
+    ];
+    for (const [services, stage] of [
+      [configuration.services, "poc-private-fullstack"],
+      [production.services, "production"],
+    ] as const) {
+      expect(
+        (services as { binding: string }[]).filter(({ binding }) =>
+          binding.startsWith("CONTAINER_JOB"),
+        ),
+      ).toEqual([
+        {
+          binding: "CONTAINER_JOBS_RUNTIME",
+          service: "ohmyho-control-store-" + stage,
+          entrypoint: "ContainerJobsRuntime",
+        },
+        ...publisherServices(stage),
+      ]);
+    }
     expect(configuration.services).toContainEqual({
       binding: "PREVIEW_API_RUNTIME",
       service: "ohmyho-control-store-poc-private-fullstack",
@@ -615,6 +682,7 @@ describe("public Control API Worker composition", () => {
         ({ service }) => service !== "ohmyho-control-store-poc-private-fullstack",
       ),
     ).toEqual([
+      ...publisherServices("poc-private-fullstack"),
       {
         binding: "CONNECTION_BROKER",
         service: "ohmyho-connection-broker-development",
@@ -689,6 +757,41 @@ describe("public Control API Worker composition", () => {
         service: "ohmyho-credit-service-poc-private-fullstack",
         entrypoint: "CreditServiceRuntime",
       },
+      {
+        binding: "LOCAL_DATABASE_US",
+        service: "ohmyho-project-database-development-us",
+        entrypoint: "ProjectDatabaseLocalBridge",
+      },
+      {
+        binding: "LOCAL_DATABASE_EU",
+        service: "ohmyho-project-database-development-eu",
+        entrypoint: "ProjectDatabaseLocalBridge",
+      },
+      {
+        binding: "LOCAL_STORAGE_BRIDGE",
+        service: "ohmyho-storage-gateway-poc-private-fullstack",
+        entrypoint: "StorageLocalBridgeEntrypoint",
+      },
+      {
+        binding: "LOCAL_MAIL_BRIDGE",
+        service: "ohmyho-mail-gateway-poc-private-fullstack",
+        entrypoint: "MailLocalBridgeEntrypoint",
+      },
+      {
+        binding: "LOCAL_AI_BRIDGE",
+        service: "ohmyho-ai-gateway-poc-private-fullstack",
+        entrypoint: "AiLocalBridgeEntrypoint",
+      },
+      {
+        binding: "LOCAL_BROWSER_BRIDGE",
+        service: "ohmyho-browser-gateway-poc-private-fullstack",
+        entrypoint: "BrowserLocalBridgeEntrypoint",
+      },
+      {
+        binding: "LOCAL_JOBS_BRIDGE",
+        service: "ohmyho-job-publisher-poc-private-fullstack",
+        entrypoint: "JobsLocalBridgeEntrypoint",
+      },
     ]);
   });
 
@@ -701,9 +804,12 @@ describe("public Control API Worker composition", () => {
       "wrangler.observer.development.jsonc",
     ]) {
       const source = await readFile(resolve(packageRoot, file), "utf8");
-      const configuration = JSON.parse(
-        source.replace(/^\s*\/\/.*$/gmu, "").replace(/,\s*([}\]])/gu, "$1"),
-      ) as { observability?: { logs?: { invocation_logs?: unknown; persist?: unknown } } };
+      const configuration = parseWorkerProfile(source) as {
+        observability?: { logs?: { invocation_logs?: unknown; persist?: unknown } };
+        tail_consumers?: unknown;
+      };
+      const { tail_consumers = [] } = configuration;
+      expect(tail_consumers, file).toEqual([]);
       expect(configuration.observability?.logs?.invocation_logs, file).toBe(false);
       expect(configuration.observability?.logs?.persist, file).toBe(true);
     }
@@ -1708,4 +1814,56 @@ it("rate-limits connection portal visitors before any broker or identity lookup"
   expect(resume.status).toBe(303);
   expect(resume.headers.get("location")).toMatch(/^\/login\?resume=/u);
   expect(resume.headers.get("set-cookie")).toContain("__Host-omh-login-resume=");
+});
+
+it("invokes scheduled guest cleanup on RPC-style proxies without calling .bind()", async () => {
+  const worker = createControlApiWorkerEntrypoint({ fetcher: vi.fn() });
+  const rpcProxy = <T extends Record<string, (...args: unknown[]) => unknown>>(target: T): T =>
+    new Proxy(target, {
+      get(obj, prop) {
+        const fn = obj[prop as keyof T];
+        if (typeof fn !== "function") return fn;
+        return new Proxy(fn, {
+          get(inner, innerProp) {
+            if (innerProp === "bind") throw new Error("RPC proxy does not support .bind()");
+            return Reflect.get(inner, innerProp);
+          },
+        });
+      },
+    });
+  const deletedRepos: unknown[] = [];
+  const cleanedDrafts: unknown[] = [];
+  await worker.scheduled?.({ cron: "* * * * *", scheduledTime: Date.now() }, {
+    ...bindings(),
+    PREVIEW_API_RUNTIME: {
+      listPendingGuestDraftCleanups: async () => [
+        {
+          draftId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          organizationId: "01000000000000000000000000",
+          projectId: "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          state: "expired",
+          repositories: [{ namespace: "ohmyhost-development-us", repositoryName: "repo" }],
+          blobOperations: [],
+          database: null,
+          archive: null,
+        },
+      ],
+      markGuestDraftCleaned: async (payload: unknown) => {
+        cleanedDrafts.push(payload);
+      },
+    },
+    SOURCE_INSPECTOR: rpcProxy({
+      managedGit: async (method: unknown, payload: unknown) => {
+        deletedRepos.push({ method, payload });
+        return null;
+      },
+      managedBlob: async () => null,
+    }),
+    NEON_MANAGEMENT: rpcProxy({
+      exportGuestDatabase: async () => null,
+      deleteGuestDatabase: async () => ({ deleted: true }),
+    }),
+  } as never);
+  expect(deletedRepos).toHaveLength(1);
+  expect(cleanedDrafts).toEqual([{ draftId: "01ARZ3NDEKTSV4RRFFQ69G5FAV" }]);
 });

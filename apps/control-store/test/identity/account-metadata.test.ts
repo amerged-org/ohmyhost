@@ -1,3 +1,4 @@
+import { admitConsentingUser } from "../support/platform-fixtures.js";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { parseUlid } from "@ohmyhost/platform";
 import { createD1AccountMetadataPorts } from "../../../control-api/src/d1-account-metadata.js";
@@ -142,6 +143,51 @@ it("keeps attributed-only history, exact origin presence, inactive mappings, rol
     requestId,
     storedAt,
   );
+  const claimSignup = (provider: string, now = at) =>
+    createControlStore(control.bindings).accountMetadata.claimInitialSignupConversion({
+      organizationId,
+      userId,
+      provider,
+      now,
+    });
+  expect(await claimSignup("ga4")).toBe(false);
+  await admitConsentingUser(control, organizationId, userId);
+  expect(await claimSignup("ga4", new Date(Date.parse(at) + 31 * 60_000).toISOString())).toBe(
+    false,
+  );
+  const campaign = {
+    utm_source: "chatgpt",
+    utm_medium: "paid",
+    utm_campaign: "ohmyho_kampagne",
+    utm_content: "supabase_just_for_postgres",
+    utm_term: "stack_switchers",
+  };
+  await sql(
+    "UPDATE user_signup SET utm_parameters=? WHERE workos_user_id=?",
+    JSON.stringify(campaign),
+    userId,
+  );
+  expect((await Promise.all([claimSignup("ga4"), claimSignup("ga4")])).sort()).toEqual([
+    false,
+    true,
+  ]);
+  expect(await claimSignup("openai_ads")).toBe(true);
+  expect(
+    await control.core
+      .prepare(
+        "SELECT provider,acquisition_creative,acquisition_context FROM signup_conversion_claims WHERE workos_user_id=?1 ORDER BY provider",
+      )
+      .bind(userId)
+      .all()
+      .then((r) => r.results),
+  ).toEqual([
+    {
+      provider: "ga4",
+      acquisition_creative: campaign.utm_content,
+      acquisition_context: campaign.utm_term,
+    },
+    { provider: "openai_ads", acquisition_creative: null, acquisition_context: null },
+  ]);
   const native = await createD1AccountMetadataPorts(runtime, authStatus, () => new Date(at)),
     who = principal(userId);
   const retained = (overrides: Record<string, unknown>) => ({

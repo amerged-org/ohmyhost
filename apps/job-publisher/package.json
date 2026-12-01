@@ -1,0 +1,36 @@
+{
+  "name": "@ohmyhost/job-publisher",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "ohmyhost": {
+    "deployment": "production",
+    "fakeProviderBoundary": {
+      "typescriptProject": "tsconfig.build.json",
+      "artifactRoot": "dist",
+      "entrypoints": [
+        "src/worker-main.ts"
+      ],
+      "bundles": [
+        {
+          "entrypoint": "src/worker-main.ts",
+          "metafile": "dist/worker-bundle/metafile.json"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json && wrangler deploy --dry-run --outdir dist/worker-bundle --metafile dist/worker-bundle/metafile.json --config wrangler.jsonc",
+    "test": "vitest run --root ../.. apps/job-publisher/test",
+    "coverage": "vitest run --root ../.. apps/job-publisher/test --coverage --coverage.include='apps/job-publisher/src/**/*.ts'",
+    "typecheck": "tsc --project tsconfig.json --noEmit --incremental --tsBuildInfoFile typecheck.tsbuildinfo"
+  },
+  "dependencies": {
+    "@ohmyhost/job-executor": "workspace:*",
+    "@ohmyhost/platform": "workspace:*",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "wrangler": "4.158.0"
+  }
+}

@@ -266,7 +266,6 @@ it("carries an SDK source upload through the actual API, Core, local Git and Sou
       ids,
       binding: rpc,
       namespaces: { us: "other-us", eu: namespace },
-      wake: async () => {},
       notifyPreviewSource,
       delegations: {
         ensureConnectionProof: async () => {

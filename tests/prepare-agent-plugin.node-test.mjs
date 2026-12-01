@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { prepareAgentPlugin } from "../scripts/prepare-agent-plugin.mjs";
+import { prepareAgentPlugin, prepareClaudeAgentPlugin } from "../scripts/prepare-agent-plugin.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -29,6 +29,39 @@ test("plugin preparation includes exact canonical Skills and checks the containe
       const value = JSON.parse(await readFile(resolve(destination, manifest), "utf8"));
       assert.equal(value.skills, "./skills/");
       assert.equal(value.mcpServers, "./.mcp.json");
+    }
+    const claude = resolve(temporary, "ohmyhost-claude");
+    await prepareClaudeAgentPlugin({ repository, destination: claude });
+    await prepareClaudeAgentPlugin({ repository, destination: claude, check: true });
+    assert.deepEqual((await readdir(resolve(claude, "skills"))).sort(), [
+      "ohmyhost-build-portable-app",
+      "ohmyhost-deploy",
+      "ohmyhost-get-started",
+      "ohmyhost-troubleshoot-deployment",
+    ]);
+    assert.equal((await readdir(resolve(destination, "skills"))).length, 10);
+    const { version } = JSON.parse(
+      await readFile(resolve(repository, "apps/product-cli/package.json"), "utf8"),
+    );
+    for (const plugin of [destination, claude]) {
+      for (const skill of await readdir(resolve(plugin, "skills"))) {
+        const markdown = await readFile(resolve(plugin, "skills", skill, "SKILL.md"), "utf8");
+        assert.ok(markdown.includes(`Skill release ${version}.`));
+        assert.ok(markdown.includes("https://ohmyho.st/client-release.json"));
+      }
+    }
+    for (const file of [
+      "skills/ohmyhost-build-portable-app/references/chat-stack.md",
+      "skills/ohmyhost-build-portable-app/references/container-jobs.md",
+      "skills/ohmyhost-build-portable-app/references/source-pointers.md",
+      "skills/ohmyhost-deploy/references/database-setup.md",
+      "skills/ohmyhost-deploy/references/preview.md",
+      "skills/ohmyhost-get-started/references/customer-voice.md",
+    ]) {
+      assert.deepEqual(
+        await readFile(resolve(claude, file)),
+        await readFile(resolve(destination, file)),
+      );
     }
     await writeFile(resolve(destination, path), "changed after preparation");
     await assert.rejects(
@@ -73,5 +106,19 @@ test("plugin preparation refuses credential configuration and linked package res
     await assert.rejects(prepareAgentPlugin({ repository: local }), /credential files/u);
   } finally {
     await rm(temporary, { recursive: true, force: true });
+  }
+});
+
+test("every plugin manifest carries the public client release version", async () => {
+  const { version } = JSON.parse(
+    await readFile(resolve(repository, "apps/product-cli/package.json"), "utf8"),
+  );
+  for (const manifest of [
+    "plugins/ohmyhost/.codex-plugin/plugin.json",
+    "plugins/ohmyhost/.claude-plugin/plugin.json",
+    "plugins/ohmyhost-claude/.claude-plugin/plugin.json",
+  ]) {
+    const plugin = JSON.parse(await readFile(resolve(repository, manifest), "utf8"));
+    assert.equal(plugin.version, version, `${manifest} must ship client release ${version}`);
   }
 });

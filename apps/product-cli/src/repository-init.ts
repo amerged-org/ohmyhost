@@ -10,6 +10,7 @@ import { parseOhmyhostConfigYaml, type OhmyhostConfig } from "@ohmyhost/contract
 import { isAdmittedFrameworkBuildScript } from "@ohmyhost/contracts/framework-build-script";
 import {
   FrameworkAdmissionError,
+  MAXIMUM_RUNTIME_SOURCE_BYTES,
   frameworkConversionDetail,
   resolveFrameworkConfig,
   resolvePackageManager,
@@ -47,6 +48,7 @@ import {
 } from "@ohmyhost/contracts/framework-family";
 import {
   admitExpandOnlyMigrations,
+  describeMigrationReplacements,
   DatabaseMigrationAdmissionError,
   type DatabaseMigrationAdmissionReason,
 } from "@ohmyhost/contracts/database-migration-admission";
@@ -82,7 +84,10 @@ const GATEWAY_WORD_TOKEN = /[\p{ID_Start}_$][\p{ID_Continue}$]*/uy;
 // The catalog names a module only by a path of its grammar; a file name with a space, for example,
 // is not one, so its blocker carries the path beside a sentence that does not quote it.
 const UNNAMED_MODULE_MESSAGES: Readonly<
-  Record<DatabaseContractCode | "socket_primitive_unsupported", string>
+  Record<
+    DatabaseContractCode | "socket_primitive_unsupported" | "runtime_source_file_too_large",
+    string
+  >
 > = Object.freeze({
   database_binding_private:
     'The module at path reads a database connection string (DATABASE_URL, HYPERDRIVE, connectionString or a postgres:// URL); none reaches a customer Worker. Call the database with createPrivateDatabaseClient from "@ohmyhost/customer-runtime/database". Commit and push the change, then plan the new commit.',
@@ -90,6 +95,8 @@ const UNNAMED_MODULE_MESSAGES: Readonly<
     'The module at path imports a database socket driver (pg, postgres, pg-native or mysql2); customer Workers cannot open sockets. Call the database with createPrivateDatabaseClient from "@ohmyhost/customer-runtime/database". Commit and push the change, then plan the new commit.',
   socket_primitive_unsupported:
     "The module at path loads cloudflare:sockets; customer Workers cannot open sockets. Call HTTPS services through the global fetch function and declare each origin in runtime.egress.allow in ohmyhost.yaml. Commit and push the change, then plan the new commit.",
+  runtime_source_file_too_large:
+    "The module at path exceeds the 1 MiB per-file limit for server/Worker source inspection. Split large embedded assets or data into smaller modules, or serve static files from public/ or private storage. Commit and push the change, then plan the new commit.",
 });
 
 // Only a call constructs the client; a comment or a type-only import never does.
@@ -232,6 +239,7 @@ export interface RepositoryInitResult {
   /** Ordered as planning judges the source, so the first blocker is the refusal planning answers. */
   readonly blockers: readonly RepositoryInitBlocker[];
   readonly pending: readonly RepositoryInitPending[];
+  readonly migrationEffects?: readonly string[];
   readonly requirements: readonly string[];
   readonly companion: RepositoryInitViteCompanion | null;
   readonly worker: Readonly<{
@@ -446,12 +454,14 @@ export async function initializeRepository(
   const companionSourcePresent =
     companion !== null && applicationFiles.includes(companion.sourceEntryPoint);
   // Planning stops at an invalid ohmyhost.yaml, and so does init: nothing else can be judged.
-  const { blockers, versions } =
+  const { blockers, versions, migrationEffects } =
     existing !== null && existing.blocker !== null
-      ? { blockers: [existing.blocker], versions: [] }
+      ? { blockers: [existing.blocker], versions: [], migrationEffects: [] }
       : await judgeSource({
           framework,
           config: existingConfiguration,
+          runtimeMode: (existingConfiguration ?? parseOhmyhostConfigYaml(configurationYaml)).runtime
+            .mode,
           applicationDirectory,
           files: applicationFiles,
           applicationRoot: selection.applicationRoot,
@@ -501,6 +511,7 @@ export async function initializeRepository(
     }),
     blockers: Object.freeze(blockers),
     pending: pendingChecks(versions),
+    ...(migrationEffects.length > 0 ? { migrationEffects } : {}),
     requirements: Object.freeze(requirements),
     companion,
     worker:
@@ -520,6 +531,7 @@ export async function initializeRepository(
 interface SourceCheckContext {
   readonly framework: RepositoryFramework;
   readonly config: OhmyhostConfig | null;
+  readonly runtimeMode: OhmyhostConfig["runtime"]["mode"];
   readonly applicationDirectory: string;
   /** Every application file, relative to the application root. */
   readonly files: readonly string[];
@@ -541,21 +553,25 @@ async function judgeSource(
   Readonly<{
     blockers: readonly RepositoryInitBlocker[];
     versions: readonly FrameworkVersionAdmission[];
+    migrationEffects: readonly string[];
   }>
 > {
   const source = repositorySourceFindings(context.texts);
+  const migration = await inspectMigrationSql(context, context.provider);
   return {
     blockers: [
       ...migrationFilenameBlockers(context, context.provider),
       ...source.findings.map((finding) => requiredCatalogBlocker(finding, context.applicationRoot)),
       ...(await workerModuleBlockers(context)),
+      ...(await runtimeSourceFileSizeBlockers(context)),
       ...(await databaseContractBlockers(context, context.provider)),
       ...(await socketPrimitiveBlockers(context)),
       ...(await gatewayBindingBlockers(context)),
       ...(await storageClientBlockers(context)),
-      ...(await migrationSqlBlockers(context, context.provider)),
+      ...migration.blockers,
     ],
     versions: source.versions,
+    migrationEffects: migration.effects,
   };
 }
 
@@ -838,6 +854,9 @@ async function storageClientBlockers(
  * deploys, and fails its health check with nothing to explain it. Once the judged configuration
  * enables the database, init scans every module of the kinds planning judges, reachable or not.
  */
+const NON_RUNTIME_TEST_OR_SCRIPT_PATTERN =
+  /(?:^|\/)(?:__tests__|tests?|scripts)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/u;
+
 async function databaseContractBlockers(
   context: SourceCheckContext,
   provider: RepositoryInitInventory["database"]["provider"],
@@ -845,12 +864,32 @@ async function databaseContractBlockers(
   if (provider === "none") return [];
   const blockers: RepositoryInitBlocker[] = [];
   for (const path of context.files) {
-    if (!isDatabaseContractModule(path)) continue;
+    if (!isDatabaseContractModule(path) || NON_RUNTIME_TEST_OR_SCRIPT_PATTERN.test(path)) continue;
     const absolute = resolve(context.applicationDirectory, path);
     const information = await stat(absolute);
     if (!information.isFile() || information.size > MAXIMUM_SOURCE_BYTES) continue;
     for (const code of databaseContractCodes(await readFile(absolute, "utf8")))
       blockers.push(moduleBlocker(code, path, context.applicationRoot));
+  }
+  return blockers;
+}
+
+async function runtimeSourceFileSizeBlockers(
+  context: SourceCheckContext,
+): Promise<RepositoryInitBlocker[]> {
+  if (context.runtimeMode === "static") return [];
+  const blockers: RepositoryInitBlocker[] = [];
+  for (const path of context.files) {
+    if (
+      !isSocketPrimitiveModule(path) ||
+      path.startsWith("public/") ||
+      /^(?:astro|next|open-next|vite)\.config\.(?:js|mjs|ts)$/u.test(path)
+    )
+      continue;
+    const absolute = resolve(context.applicationDirectory, path);
+    const information = await stat(absolute);
+    if (!information.isFile() || information.size <= MAXIMUM_RUNTIME_SOURCE_BYTES) continue;
+    blockers.push(moduleBlocker("runtime_source_file_too_large", path, context.applicationRoot));
   }
   return blockers;
 }
@@ -919,20 +958,20 @@ function migrationFilenameBlockers(
 /** What each rejection reason of the expand-only migration gate means, and how to satisfy it. */
 const MIGRATION_REJECTION: Readonly<Record<DatabaseMigrationAdmissionReason, string>> = {
   destructive:
-    "It contains DROP, TRUNCATE, INSERT, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, CREATE OR REPLACE, or ALTER TABLE other than ADD; move row changes to 'ohmyhost database write'.",
+    "Use additive DDL or a supported replacement of a migrator-owned function or trigger. Keep the target signature and function properties, and put a restricted trigger drop immediately before its matching create. Move row changes to 'ohmyhost database write'.",
   provider_specific:
     "It mentions supabase, CREATE POLICY, ROW LEVEL SECURITY, the auth. or storage. schema, or the anon, authenticated or service_role role; comments count.",
   unsupported:
-    "It has a statement other than CREATE TABLE, TYPE, DOMAIN, SEQUENCE, VIEW, MATERIALIZED VIEW, TRIGGER, INDEX or FUNCTION, ALTER TABLE ... ADD, COMMENT ON, CREATE SCHEMA IF NOT EXISTS auth|extensions|private or CREATE EXTENSION IF NOT EXISTS pgcrypto|btree_gist|unaccent; or a function not in LANGUAGE sql or plpgsql, SECURITY DEFINER without SET search_path, or the word ohmyhost, comments included.",
+    "Check the hosted migration rules and use schema-qualified targets for replacements. An existing function replacement must preserve its properties and use SECURITY INVOKER and the same SQL or PL/pgSQL language.",
   invalid:
     "It is empty, not UTF-8 with LF line endings, has a BOM or NUL byte or an unterminated quote or comment, or exceeds 256 KiB (at most 128 files and 2 MiB in total).",
 };
 
-async function migrationSqlBlockers(
+async function inspectMigrationSql(
   context: SourceCheckContext,
   provider: RepositoryInitInventory["database"]["provider"],
-): Promise<RepositoryInitBlocker[]> {
-  if (provider !== "postgresql") return [];
+): Promise<Readonly<{ blockers: readonly RepositoryInitBlocker[]; effects: readonly string[] }>> {
+  if (provider !== "postgresql") return { blockers: [], effects: [] };
   const root = context.config?.database?.migrations ?? "postgres/migrations";
   const prefix = `${root}/`;
   const migrationPaths = context.files
@@ -943,7 +982,7 @@ async function migrationSqlBlockers(
       (path) => !/^(?:[A-Za-z0-9][A-Za-z0-9._-]*\/)*\d{14}_[a-z0-9][a-z0-9_-]*\.sql$/u.test(path),
     )
   ) {
-    return [];
+    return { blockers: [], effects: [] };
   }
   const migrations = await Promise.all(
     migrationPaths.map(async (path) =>
@@ -959,26 +998,31 @@ async function migrationSqlBlockers(
       admitExpandOnlyMigrations([migration]);
     } catch (error) {
       if (!(error instanceof DatabaseMigrationAdmissionError)) throw error;
+      const detail = error.detail ? ` ${error.detail}.` : "";
       blockers.push({
         code: "migration_sql_not_admitted",
         path: repositoryPath(context.applicationRoot, `${prefix}${migration.path}`),
-        message: `PostgreSQL migration '${migration.path}' is not admitted (${error.reason}): ${MIGRATION_REJECTION[error.reason]} Migrations are expand-only. Fix the file before its first deployment; never edit a migration a deployment already applied.`,
+        message: `PostgreSQL migration '${migration.path}' is not admitted (${error.reason}): ${MIGRATION_REJECTION[error.reason]}${detail} Migrations are expand-only. Fix the file before its first deployment; never edit a migration a deployment already applied.`,
       });
     }
   }
-  if (blockers.length > 0) return blockers;
+  if (blockers.length > 0) return { blockers, effects: [] };
   try {
     admitExpandOnlyMigrations(migrations);
-    return [];
+    return { blockers: [], effects: describeMigrationReplacements(migrations) };
   } catch (error) {
     if (!(error instanceof DatabaseMigrationAdmissionError)) throw error;
-    return [
-      {
-        code: "migration_sql_not_admitted",
-        path: null,
-        message: `The migration set is not admitted (${error.reason}): ${MIGRATION_REJECTION[error.reason]}`,
-      },
-    ];
+    const detail = error.detail ? ` ${error.detail}.` : "";
+    return {
+      effects: [],
+      blockers: [
+        {
+          code: "migration_sql_not_admitted",
+          path: null,
+          message: `The migration set is not admitted (${error.reason}): ${MIGRATION_REJECTION[error.reason]}${detail}`,
+        },
+      ],
+    };
   }
 }
 
@@ -1267,12 +1311,133 @@ async function assertRepositoryRoot(root: string): Promise<void> {
   }
 }
 
+interface GitIgnoreRule {
+  readonly baseDir: string;
+  readonly pattern: string;
+  readonly dirOnly: boolean;
+  readonly hasSlash: boolean;
+  readonly negated: boolean;
+}
+
+async function readGitIgnoreRules(
+  root: string,
+  directory: string,
+): Promise<readonly GitIgnoreRule[]> {
+  const path = resolve(root, directory, ".gitignore");
+  let info;
+  try {
+    info = await lstat(path);
+  } catch {
+    return [];
+  }
+  if (!info.isFile() || info.size > MAXIMUM_CONFIGURATION_BYTES) return [];
+  const raw = await readFile(path, "utf8");
+  const rules: GitIgnoreRule[] = [];
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    const negated = trimmed.startsWith("!");
+    let body = negated ? trimmed.slice(1) : trimmed;
+    const dirOnly = body.endsWith("/");
+    if (dirOnly) body = body.slice(0, -1);
+    const anchored = body.startsWith("/");
+    if (anchored) body = body.slice(1);
+    if (body.length === 0) continue;
+    rules.push({
+      baseDir: directory,
+      pattern: body,
+      dirOnly,
+      hasSlash: anchored || body.includes("/"),
+      negated,
+    });
+  }
+  return rules;
+}
+
+function globSegmentMatches(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let starP = -1;
+  let starT = 0;
+  while (t < text.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
+      p += 1;
+      t += 1;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      starP = p;
+      starT = t;
+      p += 1;
+    } else if (starP !== -1) {
+      p = starP + 1;
+      starT += 1;
+      t = starT;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p += 1;
+  return p === pattern.length;
+}
+
+function globPathMatches(patternParts: readonly string[], targetParts: readonly string[]): boolean {
+  const m = patternParts.length;
+  const n = targetParts.length;
+  let prev = new Array<boolean>(n + 1).fill(false);
+  prev[0] = true;
+  for (let i = 1; i <= m; i += 1) {
+    const seg = patternParts[i - 1] as string;
+    const next = new Array<boolean>(n + 1).fill(false);
+    if (seg === "**") {
+      next[0] = prev[0] as boolean;
+      for (let j = 1; j <= n; j += 1) {
+        next[j] = (prev[j] as boolean) || (next[j - 1] as boolean);
+      }
+    } else {
+      for (let j = 1; j <= n; j += 1) {
+        if (prev[j - 1] && globSegmentMatches(seg, targetParts[j - 1] as string)) {
+          next[j] = true;
+        }
+      }
+    }
+    prev = next;
+  }
+  return prev[n] as boolean;
+}
+
+function isGitIgnored(
+  relative: string,
+  isDirectory: boolean,
+  rules: readonly GitIgnoreRule[],
+): boolean {
+  let ignored = false;
+  for (const rule of rules) {
+    if (rule.dirOnly && !isDirectory) continue;
+    const scoped =
+      rule.baseDir === ""
+        ? relative
+        : relative.startsWith(`${rule.baseDir}/`)
+          ? relative.slice(rule.baseDir.length + 1)
+          : null;
+    if (scoped === null) continue;
+    const matched = rule.hasSlash
+      ? globPathMatches(rule.pattern.split("/"), scoped.split("/"))
+      : globSegmentMatches(rule.pattern, scoped.slice(scoped.lastIndexOf("/") + 1));
+    if (matched) ignored = !rule.negated;
+  }
+  return ignored;
+}
+
 async function collectRepositoryFiles(root: string): Promise<string[]> {
   const files: string[] = [];
-  const directories = [""];
+  const directories: { directory: string; rules: readonly GitIgnoreRule[] }[] = [
+    { directory: "", rules: [] },
+  ];
   while (directories.length > 0) {
-    const directory = directories.pop();
-    if (directory === undefined) break;
+    const current = directories.pop();
+    if (current === undefined) break;
+    const { directory } = current;
+    const localRules = await readGitIgnoreRules(root, directory);
+    const activeRules = localRules.length === 0 ? current.rules : [...current.rules, ...localRules];
     for (const entry of await readdir(resolve(root, directory), { withFileTypes: true })) {
       const relative = directory === "" ? entry.name : posix.join(directory, entry.name);
       if (entry.isSymbolicLink()) {
@@ -1282,12 +1447,15 @@ async function collectRepositoryFiles(root: string): Promise<string[]> {
         );
       }
       if (entry.isDirectory()) {
-        if (!IGNORED_DIRECTORIES.has(entry.name)) directories.push(relative);
+        if (!IGNORED_DIRECTORIES.has(entry.name) && !isGitIgnored(relative, true, activeRules)) {
+          directories.push({ directory: relative, rules: activeRules });
+        }
         continue;
       }
       if (!entry.isFile()) {
         throw new RepositoryInitError("repository_entry_unsafe", "Repository entry is unsafe");
       }
+      if (isGitIgnored(relative, false, activeRules)) continue;
       files.push(relative);
       if (files.length > MAXIMUM_REPOSITORY_FILES) {
         throw new RepositoryInitError("repository_too_large", "Repository file limit exceeded");

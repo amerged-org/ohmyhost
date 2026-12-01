@@ -4,7 +4,7 @@
  * Skills can discover every CLI command and MCP tool, not only the ones a guide happens to use.
  * Generated from the same sources the clients ship: CLI help usage and the MCP tool catalog.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { projectRemoteMcpContract } from "./mcp-remote-projection.mjs";
@@ -35,7 +35,7 @@ export function readRemoteMcpSurface() {
           name,
           description:
             operation.disposition === "named"
-              ? `Use tools/list for ${name}'s registered MCP description and exact input schema.`
+              ? firstSentence(operation.summary)
               : `${operation.reason} Follow tools/list for this workflow's exact MCP arguments; never submit secret values in chat or tool arguments.`,
         },
       );
@@ -85,6 +85,7 @@ export function renderSurfaceReference() {
     readFileSync(join(root, "apps/public-site/src/generated-mcp-tools.json"), "utf8"),
   ).tools;
   const remote = readRemoteMcpSurface();
+  const remoteToolNames = new Set(remote.tools.map(({ name }) => name));
 
   /** An asterisk in a usage text (`data.*`) would otherwise pair up into emphasis when the Markdown is formatted. */
   const literal = (text) => text.replace(/\*/gu, "\\*");
@@ -103,13 +104,16 @@ export function renderSurfaceReference() {
     "",
     "## Local MCP tools",
     "",
-    ...tools.map((tool) => `- \`${tool.name}\` — ${literal(firstSentence(tool.description))}`),
+    ...tools.map(
+      (tool) =>
+        `- \`${tool.name}\` — ${literal(firstSentence(tool.description))}${remoteToolNames.has(tool.name) ? "" : " (local only)"}`,
+    ),
     "",
     "## Remote MCP tools",
     "",
     "These named tools belong to the shared remote endpoint used by the OpenAI and Claude plugins.",
-    "The Claude package's four focused workflows do not restrict this server catalog. Current",
-    "account rights and credential restrictions are checked by the canonical API on every call.",
+    "The ten Skills of the OpenAI and Claude plugin manifests do not restrict this server catalog.",
+    "Current account rights and credential restrictions are checked by the canonical API on every call.",
     "",
     ...remote.tools.map(
       (tool) =>
@@ -142,6 +146,18 @@ export function renderSurfaceReference() {
 if (process.argv[1] && process.argv[1].endsWith("prepare-surface-reference.mjs")) {
   const { text, commands, tools, remoteTools } = renderSurfaceReference();
   writeFileSync(SURFACE_REFERENCE, text);
+  const { version } = JSON.parse(readFileSync(join(root, "apps/product-cli/package.json"), "utf8"));
+  const hint = `Skill release ${version}. Compare it with the version at <https://ohmyho.st/client-release.json>. If your copy is older, refresh the installed Skill or plugin before following its instructions.`;
+  for (const directory of ["skills", "plugins/ohmyhost-claude/skills"]) {
+    for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const path = join(root, directory, entry.name, "SKILL.md");
+      const body = readFileSync(path, "utf8")
+        .replace(/\nSkill release \d+\.\d+\.\d+\.[^\n]*\n?$/u, "")
+        .trimEnd();
+      writeFileSync(path, `${body}\n\n${hint}\n`);
+    }
+  }
   console.log(
     `surfaces.md: ${commands} commands, ${tools} local tools, ${remoteTools} remote tools`,
   );

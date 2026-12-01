@@ -12,6 +12,8 @@ import { createBase64GithubAppJwtIssuer } from "./github-app-signer.js";
 import { createRepositoryLinkValidator } from "./repository-link-validator.js";
 import { createManagedGitRpc, type ManagedSourceBindings } from "./managed-git-rpc.js";
 import { createManagedSourceRuntime, isManagedSourceRequest } from "./managed-source-runtime.js";
+import { readPreviewArchive } from "./vite-archive-inspector.js";
+import { readMigrationBundle } from "./migration-bundle.js";
 import { createPreviewSourceReader } from "./preview-source.js";
 import {
   createPreviewGithubHeadReader,
@@ -19,6 +21,7 @@ import {
 } from "./preview-github-head.js";
 import {
   createSourceFetcher,
+  inspectorRefusal,
   SourceFetcherConfigurationError,
   SourceFetcherInputError,
   type SourceFetcherConfig,
@@ -173,10 +176,13 @@ export function createSourceFetcherRuntime(
         return createManagedSourceRuntime(bindings, { now, crypto: subtle }).acquireExact(raw);
       return fetcher.acquireExact(raw);
     },
-    async inspectExact(raw: unknown) {
+    async inspectExact(raw: unknown, deadlineMs?: number) {
       if (isManagedSourceRequest(raw))
-        return createManagedSourceRuntime(bindings, { now, crypto: subtle }).inspectExact(raw);
-      return fetcher.inspectExact(raw);
+        return createManagedSourceRuntime(bindings, { now, crypto: subtle }).inspectExact(
+          raw,
+          deadlineMs,
+        );
+      return fetcher.inspectExact(raw, deadlineMs);
     },
     async beginOrganizationAuthorization(raw: unknown) {
       const value = authorizationInput(raw, ["state", "codeChallenge"]);
@@ -384,7 +390,26 @@ export class SourceFetcherService extends WorkerEntrypoint<SourceFetcherBindings
           : createSourceFetcherRuntime(this.env).readArchive(common);
       },
     });
-    return reader.diff(input);
+    try {
+      return await reader.diff(input);
+    } catch (error) {
+      throw inspectorRefusal(error) ?? error;
+    }
+  }
+
+  /**
+   * The migration files of one saved version, read with the same exact-commit request as `inspectExact`. The caller
+   * is Control, which has already authorized the project; refusals keep their typed `code` across RPC.
+   */
+  public async readMigrationBundle(input: unknown) {
+    try {
+      const archive = isManagedSourceRequest(input)
+        ? await createManagedSourceRuntime(this.env).readArchive(input)
+        : await createSourceFetcherRuntime(this.env).readArchive(input);
+      return await readMigrationBundle(archive);
+    } catch (error) {
+      throw inspectorRefusal(error) ?? error;
+    }
   }
 
   public async managedGit(method: string, input: unknown) {
@@ -425,13 +450,63 @@ export class SourceFetcherService extends WorkerEntrypoint<SourceFetcherBindings
    * diagnostic) Control reads. Enhanced error serialization, the default since compatibility date
    * 2026-04-21, carries them across RPC; worker-main.test.ts pins it at the production dates.
    */
-  public async inspectExact(input: unknown) {
+  public async inspectExact(input: unknown, deadlineMs?: number) {
     if (isManagedSourceRequest(input))
-      return createManagedSourceRuntime(this.env).inspectExact(input);
-    return createSourceFetcherRuntime(this.env).inspectExact(input);
+      return createManagedSourceRuntime(this.env).inspectExact(input, deadlineMs);
+    return createSourceFetcherRuntime(this.env).inspectExact(input, deadlineMs);
   }
 
   public async validateRepositoryLink(input: unknown) {
     return createSourceFetcherRuntime(this.env).validateRepositoryLink(input);
+  }
+}
+
+/** Resolve the currently authorized revision by version ID on both sides of an archive fetch. */
+export class JobSourceArchiveRuntime extends WorkerEntrypoint<
+  SourceFetcherBindings & {
+    JOB_BUILD_AUTHORITY: {
+      readBuildSource(input: unknown): Promise<{
+        scope?: unknown;
+        organizationId: string;
+        projectId: string;
+        environmentId: string;
+        billingEpochId: string;
+        region: "eu" | "us";
+        provider: "managed" | "github";
+        sourceConnectionId: string;
+        commitSha: string;
+        repository: unknown;
+        grant: unknown;
+      }>;
+    };
+  }
+> {
+  async readArchive(request: {
+    scope: { organizationId: string; projectId: string; environmentId: string };
+    versionId: string;
+  }) {
+    const descriptor = await this.env.JOB_BUILD_AUTHORITY.readBuildSource(request);
+    const { region, provider, ...source } = descriptor;
+    const command = {
+      ...source,
+      operationId: request.versionId,
+      idempotencyKey: "job-build:" + request.versionId,
+    };
+    const bytes =
+      provider === "managed"
+        ? await createManagedSourceRuntime(this.env).readArchive({ ...command, provider, region })
+        : await createSourceFetcherRuntime(this.env).readArchive(command);
+    await readPreviewArchive(bytes);
+    const observed = await this.env.JOB_BUILD_AUTHORITY.readBuildSource(request);
+    if (JSON.stringify(observed) !== JSON.stringify(descriptor))
+      throw new SourceFetcherInputError();
+    const buffer = new Uint8Array(bytes).buffer;
+    return new Response(buffer, {
+      headers: {
+        "content-type": "application/gzip",
+        "content-length": String(bytes.length),
+        "cache-control": "no-store",
+      },
+    });
   }
 }

@@ -428,6 +428,7 @@ export declare function failProductDeploymentCommand(
     readonly errorCode:
       | "BUILD_NOT_STARTED"
       | "BUILD_FAILED"
+      | "NATIVE_AUTH_LAUNCH_UNAVAILABLE"
       | "DATABASE_MIGRATION_FAILED"
       | "PAID_PLAN_REQUIRED"
       | "INSUFFICIENT_ORGANIZATION_CREDITS"
@@ -468,7 +469,7 @@ export interface ProductDeploymentHealthVerdict {
 
 /**
  * Stores an unhealthy candidate's verdict as its deployment's HEALTH_CHECK_FAILED diagnostic before
- * the candidate is compensated, so a compensation that then fails cannot erase it (Sebmer Dev
+ * the candidate is compensated, so a compensation that then fails cannot erase it (Test Dev
  * operation 01M3C5PEP52T5E3YCM26VWPKXW, 2026-09-25). Only the running Workflow of this exact
  * operation may store it; a replay of the same diagnostic stores nothing new.
  */

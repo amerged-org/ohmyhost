@@ -119,8 +119,19 @@ test("every consumer binding of the Core names an exported entrypoint of the rig
   }
   for (const environment of ["development", "production"]) {
     assert.deepEqual(wired.get(`source-fetcher/wrangler.${environment}.jsonc`), [
+      "JOB_BUILD_AUTHORITY:JobBuildSourceRuntime",
       "PREVIEW_CONTROL:PreviewSourceRuntime",
     ]);
+    assert.deepEqual(wired.get(`storage-gateway/wrangler.${environment}.jsonc`), [
+      "JOB_INPUT_AUTHORITY:JobInputLookupRuntime",
+      "STORAGE_DATA_RUNTIME:StorageDataRuntime",
+      "STORAGE_GATEWAY_RUNTIME:StorageGatewayRuntime",
+    ]);
+    assert.ok(
+      wired
+        .get(`job-publisher/wrangler.${environment}.jsonc`)
+        ?.includes("JOB_APP_RUNTIME:JobAppRuntime"),
+    );
     assert.deepEqual(wired.get(`project-database-runtime/wrangler.${environment}.us.jsonc`), [
       "PROJECT_PREVIEW_AUTHORITY:PreviewDatabaseAuthorityRuntime",
     ]);

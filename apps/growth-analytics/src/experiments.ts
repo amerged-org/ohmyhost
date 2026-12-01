@@ -174,7 +174,18 @@ export async function observeDeliveredExperiment(
   )
     return;
   const rows = await db
-    .prepare("SELECT experiment_id, body, created_at FROM growth_experiments")
+    .prepare(
+      `WITH candidates AS (
+        SELECT experiment_id, CASE WHEN json_valid(body) THEN body END AS body, created_at
+        FROM growth_experiments WHERE julianday(created_at) <= julianday(?)
+      )
+      SELECT experiment_id, body, created_at FROM candidates
+      WHERE julianday(json_extract(body,'$.horizon_start')) <= julianday(?)
+        AND julianday(json_extract(body,'$.horizon_end')) > julianday(?)
+        AND ? IN (json_extract(body,'$.baseline_version'), json_extract(body,'$.variant_version'))
+      ORDER BY experiment_id LIMIT 100`,
+    )
+    .bind(event.occurred_at, event.occurred_at, event.occurred_at, version)
     .all<{ experiment_id: string; body: string; created_at: string }>();
   const subjectKey = await subjectSuppressionKey(event.account_id);
   for (const row of rows.results) {
@@ -196,9 +207,17 @@ export async function observeDeliveredExperiment(
     if (!variant) continue;
     await db
       .prepare(
-        "INSERT OR IGNORE INTO growth_exposures(experiment_id,subject_id,variant,version,delivered_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM growth_subject_suppression WHERE subject_key=?)",
+        "INSERT OR IGNORE INTO growth_exposures(experiment_id,subject_id,variant,version,delivered_at) SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM growth_experiments WHERE experiment_id=?) AND NOT EXISTS (SELECT 1 FROM growth_subject_suppression WHERE subject_key=?)",
       )
-      .bind(row.experiment_id, event.account_id, variant, version, event.occurred_at, subjectKey)
+      .bind(
+        row.experiment_id,
+        event.account_id,
+        variant,
+        version,
+        event.occurred_at,
+        row.experiment_id,
+        subjectKey,
+      )
       .run();
   }
 }

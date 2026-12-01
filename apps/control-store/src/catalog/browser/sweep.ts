@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { addMilliseconds, routeOrganization, type CatalogContext } from "../common.js";
+import {
+  addMilliseconds,
+  notFencedOrganization,
+  routeOrganization,
+  type CatalogContext,
+} from "../common.js";
 import { releaseHeldBrowser } from "./release-held.js";
 import { browserInput, coreClock } from "./common.js";
 
@@ -25,7 +30,7 @@ export async function sweepBrowser(
       await context.directory
         .prepare(
           `SELECT m.reservation_id, m.organization_id, m.project_id, m.environment_id FROM browser_gateway_reservations m
- WHERE m.state='open' AND m.created_at < ?1
+ WHERE m.state='open' AND m.created_at < ?1 AND ${notFencedOrganization("m.organization_id")}
  ORDER BY m.created_at, m.reservation_id LIMIT ?2`,
         )
         .bind(cutoff, input.limit)
@@ -39,21 +44,29 @@ export async function sweepBrowser(
   let released = 0,
     skipped = 0;
   for (const row of candidates) {
-    const { db } = await routeOrganization(context, row.organization_id);
-    const done = await releaseHeldBrowser(
-      db,
-      {
+    try {
+      const { db } = await routeOrganization(context, row.organization_id);
+      const done = await releaseHeldBrowser(
+        db,
+        {
+          organizationId: row.organization_id,
+          projectId: row.project_id,
+          environmentId: row.environment_id,
+        },
+        row.reservation_id,
+        now,
+        "swept",
+        "swept",
+      );
+      if (done) released += 1;
+      else skipped += 1;
+    } catch {
+      skipped += 1;
+      console.warn("browser_sweep_release_failed", {
         organizationId: row.organization_id,
-        projectId: row.project_id,
-        environmentId: row.environment_id,
-      },
-      row.reservation_id,
-      now,
-      "swept",
-      "swept",
-    );
-    if (done) released += 1;
-    else skipped += 1;
+        reservationId: row.reservation_id,
+      });
+    }
   }
   return { released, skipped };
 }

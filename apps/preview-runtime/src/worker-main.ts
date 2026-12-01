@@ -4,11 +4,13 @@ import {
   browserContentSecurityPolicy,
   secureBrowserCors,
 } from "@ohmyhost/wfp-dispatch/browser-security";
-import type {
-  PreviewRuntimeFence,
-  PreviewRuntimeRecord,
-  PreviewUsageReporterRuntime,
-  ProjectPreviewRuntime,
+import {
+  previewCapabilitiesForOrganization,
+  type PreviewCapabilityPolicy,
+  type PreviewRuntimeFence,
+  type PreviewRuntimeRecord,
+  type PreviewUsageReporterRuntime,
+  type ProjectPreviewRuntime,
 } from "@ohmyhost/contracts/previews";
 import type { FrameworkPlan } from "@ohmyhost/platform";
 import { BoundedDirectoryBackup, PreviewBackups } from "./backup.js";
@@ -40,8 +42,12 @@ import {
   previewTokenFromRequest,
   unavailable,
 } from "./protocol.js";
-import { PreviewSessionController, type PreviewSessionDriver } from "./session.js";
-import { statusPage } from "./status-page.js";
+import {
+  isNativeAuthPolicyFailure,
+  PreviewSessionController,
+  type PreviewSessionDriver,
+} from "./session.js";
+import { guestBannerFor, guestBannerScript, invalidLinkPage, statusPage } from "./status-page.js";
 import { sameSourceVersion } from "./source-sync.js";
 import { observePreviewUsage, resolvePreviewApplication } from "./usage-provider.js";
 import type {
@@ -146,7 +152,7 @@ interface EgressProps {
 const PASSIVE_QUERY = "__ohmyhost_preview_passive=1";
 const CLEAN_PASSIVE_SCRIPT = `<script>(()=>{const u=new URL(location.href),q=${JSON.stringify(PASSIVE_QUERY)},suffix='&'+q;if(u.search==='?'+q)u.search='';else if(u.search.endsWith(suffix))u.search=u.search.slice(0,-suffix.length);history.replaceState(history.state,'',u.pathname+u.search+u.hash)})()</script>`;
 function activityScript(runtimeRevision: number): string {
-  return `<script>(()=>{const revision=${JSON.stringify(runtimeRevision)},marker=${JSON.stringify(PASSIVE_QUERY)};let last=0;function active(e){if(!e.isTrusted||Date.now()-last<5000)return;last=Date.now();fetch('/__ohmyhost/preview/activity',{method:'POST',keepalive:true}).catch(()=>{})}for(const event of ['pointerdown','keydown'])document.addEventListener(event,active,{capture:true,passive:true});async function check(){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);try{const r=await fetch('/__ohmyhost/preview/status',{cache:'no-store',signal:controller.signal});if(r.ok){const s=await r.json();if((s.state==='ready'&&Number.isSafeInteger(s.runtimeRevision)&&s.runtimeRevision!==revision)||s.state==='sleeping'||s.state==='cold'){const u=new URL(location.href);u.search+=(u.search?'&':'?')+marker;location.replace(u.href);return}}}catch{}finally{clearTimeout(timer)}setTimeout(check,10000)}setTimeout(check,10000)})()</script>`;
+  return `<script>(()=>{const revision=${JSON.stringify(runtimeRevision)},marker=${JSON.stringify(PASSIVE_QUERY)};let last=0;function active(e){if(!e.isTrusted||Date.now()-last<5000)return;last=Date.now();fetch('/__ohmyhost/preview/activity',{method:'POST',keepalive:true}).catch(()=>{})}for(const event of ['pointerdown','keydown'])document.addEventListener(event,active,{capture:true,passive:true});async function check(){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);try{const r=await fetch('/__ohmyhost/preview/status',{cache:'no-store',signal:controller.signal});if(r.ok){const s=await r.json();if((s.state==='ready'&&Number.isSafeInteger(s.runtimeRevision)&&s.runtimeRevision!==revision)||s.state==='sleeping'||s.state==='cold'||s.failure==='native_auth_launch_unavailable'||s.failure==='paid_plan_required'){const u=new URL(location.href);u.search+=(u.search?'&':'?')+marker;location.replace(u.href);return}}}catch{}finally{clearTimeout(timer)}setTimeout(check,10000)}setTimeout(check,10000)})()</script>`;
 }
 function fenceOf(record: PreviewRuntimeRecord): PreviewRuntimeFence {
   return {
@@ -155,15 +161,26 @@ function fenceOf(record: PreviewRuntimeRecord): PreviewRuntimeFence {
     tokenGeneration: record.tokenGeneration,
   };
 }
-function selected(source: PreviewSourceResult): PreviewCapabilitySelection {
+function policyOf(
+  record: Pick<PreviewRuntimeRecord, "organizationId" | "paidUntil">,
+): PreviewCapabilityPolicy {
+  return previewCapabilitiesForOrganization({
+    organizationId: record.organizationId,
+    paid: typeof record.paidUntil === "string" && Date.parse(record.paidUntil) > Date.now(),
+  });
+}
+function selected(
+  source: PreviewSourceResult,
+  policy: PreviewCapabilityPolicy,
+): PreviewCapabilitySelection {
   const plan = source.inspection.frameworkPlan;
   return {
     source: source.to,
-    database: plan.database.enabled,
-    auth: plan.auth.provider === "omh-native",
-    mail: plan.mail.enabled,
-    storage: plan.storage.enabled,
-    ai: plan.ai?.enabled === true,
+    database: policy.database && plan.database.enabled,
+    auth: policy.nativeAuth && plan.auth.provider === "omh-native",
+    mail: policy.mail && plan.mail.enabled,
+    storage: policy.storage && plan.storage.enabled,
+    ai: policy.ai && plan.ai?.enabled === true,
   };
 }
 function usageConfigured(env: RuntimeEnvironment): env is RuntimeEnvironment & {
@@ -242,6 +259,26 @@ async function originMatches(
     record.runtimeGeneration === fence.runtimeGeneration &&
     record.tokenGeneration === fence.tokenGeneration
   );
+}
+
+/** The longest a non-streaming request may wait for the guest's answer, and the largest body forwarded whole. */
+const UPSTREAM_DEADLINE_MS = 30_000;
+const UPSTREAM_BUFFERED_BODY_BYTES = 1_048_576;
+/** The answer of `work`, or null when `milliseconds` pass first (the work is then left to settle on its own). */
+async function withDeadline<T>(work: Promise<T>, milliseconds: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // A late failure of the abandoned work is swallowed here, not reported as an unhandled rejection.
+  work.catch(String);
+  try {
+    return await Promise.race([
+      work,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Outbound policy and provider identity are selected outside the complete guest VM. */
@@ -468,11 +505,15 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
             run: intervalId,
           },
         });
+        const current = await env.PREVIEW_AUTHORITY.authorizeRuntime(fence);
+        if (!current) throw new Error("preview_scope_unavailable");
+        const policy = policyOf(current);
         await this.configureNetwork(
           fence,
-          selected(source),
+          selected(source, policy),
           origin,
           source.inspection.frameworkPlan,
+          policy,
           "install",
           signal,
         );
@@ -486,6 +527,9 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
       ensurePrepared: async (fence, source) => {
         await this.acceptNativeInspection(fence, source);
         if (source.inspection.frameworkPlan.auth.provider !== "omh-native") return;
+        const current = await env.PREVIEW_AUTHORITY.authorizeRuntime(fence);
+        if (!current) throw new Error("preview_scope_unavailable");
+        if (policyOf(current).tier === "guest") return;
         const prepared = await env.PREVIEW_AUTHORITY.readNativePreparation({
           previewId: fence.previewId,
           sourceSequence: source.to.sequence,
@@ -499,6 +543,7 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
         if (!env.PREVIEW_RUNTIME_SECRETS) throw new Error("preview_secrets_unavailable");
         const current = await env.PREVIEW_AUTHORITY.authorizeRuntime(fence);
         if (!current) throw new Error("preview_scope_unavailable");
+        const policy = policyOf(current);
         signal?.throwIfAborted();
         const variables: Record<string, string> = {
           ...(await env.PREVIEW_RUNTIME_SECRETS.readCustomerVariables({
@@ -509,17 +554,17 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
         const marker = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         const plan = source.inspection.frameworkPlan;
         this.applicationRoot = plan.applicationRoot;
-        if (plan.mail.enabled) {
+        if (policy.mail && plan.mail.enabled) {
           variables["OHMYHOST_MAIL_GATEWAY_URL"] = "https://preview-mail.invalid";
           variables["OHMYHOST_MAIL_KEY"] = marker;
           variables["OHMYHOST_PROJECT_ID"] = current.projectId;
         }
-        if (plan.storage.enabled) {
+        if (policy.storage && plan.storage.enabled) {
           variables["OHMYHOST_STORAGE_GATEWAY_URL"] = "https://preview-storage.invalid";
           variables["OHMYHOST_STORAGE_KEY"] = marker;
           variables["OHMYHOST_PROJECT_ID"] = current.projectId;
         }
-        if (plan.ai?.enabled) {
+        if (policy.ai && plan.ai?.enabled) {
           variables["OHMYHOST_AI_BASE_URL"] = "https://preview-ai.invalid/v1";
           variables["OHMYHOST_AI_KEY"] = marker;
         }
@@ -535,15 +580,20 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
       },
       serve: (origin, signal) =>
         startFramework(context.container, origin, this.applicationRoot, signal),
-      updateSource: (fence, source, origin, signal) =>
-        this.configureNetwork(
+      updateSource: async (fence, source, origin, signal) => {
+        const current = await env.PREVIEW_AUTHORITY.authorizeRuntime(fence);
+        if (!current) throw new Error("preview_scope_unavailable");
+        const policy = policyOf(current);
+        await this.configureNetwork(
           fence,
-          selected(source),
+          selected(source, policy),
           origin,
           source.inspection.frameworkPlan,
+          policy,
           "runtime",
           signal,
-        ),
+        );
+      },
       destroy: async () => {
         this.currentFence = null;
         if (context.container.running) await context.container.destroy();
@@ -656,11 +706,12 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
     selection: PreviewCapabilitySelection,
     publicOrigin: string,
     plan: FrameworkPlan,
+    policy: PreviewCapabilityPolicy,
     phase: "install" | "runtime",
     signal?: AbortSignal,
   ): Promise<void> {
-    const allowedOrigins = [...plan.runtimePolicy.egressAllowedOrigins];
-    if (phase === "runtime" && plan.storage.enabled) {
+    const allowedOrigins = policy.runtimeEgress ? [...plan.runtimePolicy.egressAllowedOrigins] : [];
+    if (phase === "runtime" && policy.storage && plan.storage.enabled) {
       const accountId = this.env.CLOUDFLARE_ACCOUNT_ID;
       if (
         typeof accountId !== "string" ||
@@ -742,7 +793,10 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
     const current = await this.env.PREVIEW_AUTHORITY.authorizeRuntime(fence);
     if (!current || current.retirement !== "none") throw new Error("preview_scope_unavailable");
     if (!sameSourceVersion(current.targetSource, source.to)) return;
-    if (source.inspection.frameworkPlan.auth.provider === "omh-native") {
+    if (
+      source.inspection.frameworkPlan.auth.provider === "omh-native" &&
+      policyOf(current).tier !== "guest"
+    ) {
       const job = await this.env.PREVIEW_AUTHORITY.queueNativePreparation({
         fence,
         source: source.to,
@@ -895,6 +949,7 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
                 : state.state,
           phase: state.phase,
           failure: state.failure,
+          failureCode: state.failureCode ?? null,
           failedAt: state.failedAt,
           runtimeRevision: ready ? state.fence?.runtimeGeneration : null,
         },
@@ -942,22 +997,30 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
       return statusPage(
         (navigate && !passive) || state.state === "starting" || state.restartPending
           ? "starting"
-          : "sleeping",
+          : isNativeAuthPolicyFailure(state.failure)
+            ? state.failure
+            : "sleeping",
+        guestBannerFor(record.guest, this.env.PREVIEW_HOST_SUFFIX),
       );
     }
     const runtimeRevision = state.fence.runtimeGeneration;
+    const policy = policyOf(record);
     if (!this.networkReady) {
       const selection: PreviewCapabilitySelection = {
         source: state.applied,
-        database: state.plan.database.enabled,
-        auth: state.plan.auth.provider === "omh-native",
-        mail: state.plan.mail.enabled,
-        storage: state.plan.storage.enabled,
-        ai: state.plan.ai?.enabled === true,
+        database: policy.database && state.plan.database.enabled,
+        auth: policy.nativeAuth && state.plan.auth.provider === "omh-native",
+        mail: policy.mail && state.plan.mail.enabled,
+        storage: policy.storage && state.plan.storage.enabled,
+        ai: policy.ai && state.plan.ai?.enabled === true,
       };
-      await this.configureNetwork(fence, selection, origin, state.plan, "runtime");
+      await this.configureNetwork(fence, selection, origin, state.plan, policy, "runtime");
     }
-    if (url.pathname.startsWith("/api/auth/v1/") && state.plan.auth.provider === "omh-native") {
+    if (
+      url.pathname.startsWith("/api/auth/v1/") &&
+      policy.nativeAuth &&
+      state.plan.auth.provider === "omh-native"
+    ) {
       if (
         !sameSourceVersion(record.targetSource, state.applied) ||
         !sameSourceVersion(record.appliedSource, state.applied)
@@ -973,7 +1036,11 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
       });
       if (response.status === 503)
         this.context.waitUntil(this.refreshNative().catch(() => undefined));
-      return this.connections.wrap(response, fence.tokenGeneration);
+      const trusted = this.connections.wrap(response, fence.tokenGeneration, {
+        allowNativeAuthCookies: true,
+      });
+      trusted.headers.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+      return trusted;
     }
     const mutation = !["GET", "HEAD", "OPTIONS"].includes(request.method);
     if (
@@ -1011,14 +1078,43 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
     // The browser origin remains HTTPS, but the private in-container dev server speaks HTTP.
     const internal = new URL(url);
     internal.protocol = "http:";
-    let upstream = await this.context.container
-      .getTcpPort(port)
-      .fetch(new Request(internal, new Request(request, { headers })));
-    if (
-      request.method === "GET" &&
-      upstream.status === 200 &&
-      upstream.headers.get("content-type")?.toLowerCase().startsWith("text/html")
-    )
+    // A request the guest holds for more than 30 seconds is answered 504, never held until the container is torn
+    // down. Hot-update sockets and event streams are exempt; a small body is read here and forwarded whole, so the
+    // guest never waits on a streamed body that does not end.
+    const exempt =
+      request.headers.get("upgrade")?.toLowerCase() === "websocket" ||
+      (request.headers.get("accept") ?? "").includes("text/event-stream");
+    const declared = Number(request.headers.get("content-length") ?? Number.NaN);
+    const forwarded =
+      mutation && !exempt && request.body !== null && declared <= UPSTREAM_BUFFERED_BODY_BYTES
+        ? new Request(internal, {
+            method: request.method,
+            headers,
+            redirect: request.redirect,
+            body: await request.arrayBuffer(),
+          })
+        : new Request(internal, new Request(request, { headers }));
+    const forwarding = this.context.container.getTcpPort(port).fetch(forwarded);
+    let upstream: Response;
+    if (exempt) upstream = await forwarding;
+    else {
+      const answered = await withDeadline(forwarding, UPSTREAM_DEADLINE_MS);
+      if (answered === null) {
+        console.error(
+          JSON.stringify({ event: "preview_upstream_timeout", port, method: request.method }),
+        );
+        return unavailable(504);
+      }
+      upstream = answered;
+    }
+    const guestBanner = guestBannerFor(record.guest, this.env.PREVIEW_HOST_SUFFIX);
+    const exactHtml =
+      upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "text/html";
+    const isGuestNavHtml =
+      exactHtml &&
+      (request.headers.get("sec-fetch-mode") ?? "navigate") === "navigate" &&
+      !/^\s*attachment\b/iu.test(upstream.headers.get("content-disposition") ?? "");
+    if (request.method === "GET" && upstream.status === 200 && exactHtml)
       upstream = new HTMLRewriter()
         .on("head", {
           element(element) {
@@ -1031,10 +1127,24 @@ export class PreviewSandbox extends DurableObject<RuntimeEnvironment> {
         .on("body", {
           element(element) {
             element.append(activityScript(runtimeRevision), { html: true });
+            if (guestBanner && isGuestNavHtml)
+              element.append(guestBannerScript(guestBanner), { html: true });
           },
         })
         .transform(upstream);
     const response = this.connections.wrap(upstream, fence.tokenGeneration);
+    // Native form navigations derive Origin from the document policy. Keep its referrer on this host.
+    if (
+      response.ok &&
+      response.body !== null &&
+      (request.method === "GET" || request.method === "POST") &&
+      (request.headers.get("sec-fetch-mode") ?? "navigate") === "navigate" &&
+      response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ===
+        "text/html" &&
+      !/^\s*attachment\b/iu.test(response.headers.get("content-disposition") ?? "")
+    )
+      response.headers.set("referrer-policy", "same-origin");
+
     secureBrowserCors(
       response.headers,
       request.headers.get("origin"),
@@ -1078,7 +1188,16 @@ export default {
   async fetch(request: Request, env: RuntimeEnvironment): Promise<Response> {
     try {
       const record = await resolveCapability(env, request);
-      if (!record) return unavailable(404);
+      if (!record)
+        return request.method === "GET" && request.headers.get("sec-fetch-mode") === "navigate"
+          ? invalidLinkPage()
+          : new Response("Not found", {
+              status: 404,
+              headers: {
+                "cache-control": "no-store",
+                "x-ohmyhost-preview-status": "invalid_link",
+              },
+            });
       return await env.PREVIEW_CONTAINERS.getByName(previewId(record.previewId)).fetch(request);
     } catch {
       return unavailable();

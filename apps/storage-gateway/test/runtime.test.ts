@@ -347,6 +347,25 @@ describe("storage gateway", () => {
       expect(harness.createTransfer).not.toHaveBeenCalled();
     }
 
+    const expired = setup();
+    expired.claim.mockResolvedValueOnce({
+      ...locator,
+      outcome: "existing",
+      transferId: TRANSFER,
+      expiresAt: new Date("2026-08-24T11:59:59.999Z"),
+    } as never);
+    await expect(
+      expired.gateway.upload({
+        ...auth,
+        objectKey: "uploads/photo.png",
+        contentType: "image/png",
+        contentLength: 12_345,
+        idempotencyKey: "photo-1",
+      }),
+    ).resolves.toEqual({ status: "expired", transferId: TRANSFER });
+    expect(expired.observeObject).not.toHaveBeenCalled();
+    expect(expired.complete).not.toHaveBeenCalled();
+
     // Without stored bytes the existing reservation still signs its PUT; a fresh claim never
     // looks, because its key was never reserved before.
     const absent = setup();

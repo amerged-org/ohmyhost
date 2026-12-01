@@ -93,6 +93,7 @@ interface ProductWorkflowPhase {
 export type ProductDeploymentFailureCode =
   | "BUILD_NOT_STARTED"
   | "BUILD_FAILED"
+  | "NATIVE_AUTH_LAUNCH_UNAVAILABLE"
   | "DATABASE_MIGRATION_FAILED"
   | "PAID_PLAN_REQUIRED"
   | "INSUFFICIENT_ORGANIZATION_CREDITS"
@@ -418,6 +419,7 @@ export interface ProductDatabasePort {
     | {
         readonly status: "failed";
         readonly errorCode:
+          | "NATIVE_AUTH_LAUNCH_UNAVAILABLE"
           | "DATABASE_MIGRATION_FAILED"
           | "PAID_PLAN_REQUIRED"
           | "INSUFFICIENT_ORGANIZATION_CREDITS"
@@ -538,7 +540,10 @@ export interface ProductWfpPort {
   >;
   cleanupInventory(
     command: Extract<ProductCommandMessageV1, { eventType: "ProjectDeletionRequestedV1" }>,
-  ): Promise<Observation<{ readonly inventoryClean: boolean }>>;
+  ): Promise<
+    | Observation<{ readonly inventoryClean: boolean }>
+    | { readonly status: "jobs_pending" | "pending" }
+  >;
   observeRoute404(
     command: Extract<ProductCommandMessageV1, { eventType: "ProjectDeletionRequestedV1" }>,
     removal: { readonly tombstoneReceiptId: string; readonly consecutive404s: number },
@@ -1853,9 +1858,23 @@ async function runDeletion(
       tombstoneReceiptId: tombstone.tombstoneReceiptId,
     }),
   );
-  const inventory = await step.do("cleanup-run-inventory", PRODUCT_WORKFLOW_STEP_CONFIG, () =>
+  let inventory = await step.do("cleanup-run-inventory", PRODUCT_WORKFLOW_STEP_CONFIG, () =>
     ports.wfp.cleanupInventory(command),
   );
+  for (let attempt = 1; inventory.status === "jobs_pending" && attempt <= 30; attempt++) {
+    await step.sleep("wait-for-job-retirement-" + attempt, "1 minute");
+    inventory = await step.do(
+      "observe-job-retirement-" + attempt,
+      PRODUCT_WORKFLOW_STEP_CONFIG,
+      () => ports.wfp.cleanupInventory(command),
+    );
+  }
+  // Pending means this step wrote absence receipts and left a later part of the inventory to clean.
+  for (let batch = 1; inventory.status === "pending"; batch += 1) {
+    inventory = await step.do(`cleanup-run-inventory-${batch}`, PRODUCT_WORKFLOW_STEP_CONFIG, () =>
+      ports.wfp.cleanupInventory(command),
+    );
+  }
   const route = await step.do("observe-sustained-route-404", PRODUCT_WORKFLOW_STEP_CONFIG, () =>
     ports.wfp.observeRoute404(command, tombstone),
   );

@@ -30,8 +30,13 @@ export function createWorkosCurrentIdentity(input: {
       const value = raw as Record<string, unknown>;
       const userId = value["user_id"];
       const organizationIds = value["workos_organization_ids"];
+      const verifiedOnly = value["verified_email_only"] === true;
+      const keys = Object.keys(value).sort().join(",");
       if (
-        Object.keys(value).sort().join(",") !== "user_id,workos_organization_ids" ||
+        keys !==
+          (verifiedOnly
+            ? "user_id,verified_email_only,workos_organization_ids"
+            : "user_id,workos_organization_ids") ||
         !(userId === null || (typeof userId === "string" && USER_ID.test(userId))) ||
         !Array.isArray(organizationIds) ||
         organizationIds.length > 100 ||
@@ -78,7 +83,7 @@ export function createWorkosCurrentIdentity(input: {
             !/^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/u.test(providerEmail)
           )
             throw new CurrentIdentityError("service_unavailable");
-          email = providerEmail;
+          if (!verifiedOnly || user["email_verified"] === true) email = providerEmail;
         }
         const organizations = await Promise.all(
           organizationIds.map(async (id: string) => {

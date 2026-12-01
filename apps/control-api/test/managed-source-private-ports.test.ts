@@ -153,19 +153,59 @@ describe("managed source private ports", () => {
       byteLength: 3,
     };
     const bytes = new Uint8Array([4, 5, 6]);
-    expect(await createManagedSourcePrivatePorts(binding(bytes)).blobs.get(read as never)).toBe(
-      bytes,
-    );
-    for (const reply of [new Uint8Array(2), [4, 5, 6], "abc"])
+    const batch = {
+      organizationId: scope.organizationId,
+      projectId: scope.projectId,
+      operationId: scope.operationId,
+      blobs: [read as never],
+    };
+    const answered = binding([bytes]);
+    expect(await createManagedSourcePrivatePorts(answered).blobs.getMany(batch)).toEqual([bytes]);
+    expect(answered.calls).toEqual([{ service: "blob", method: "getMany", input: batch }]);
+    for (const reply of [[new Uint8Array(2)], [[4, 5, 6]], ["abc"], [], [bytes, bytes], bytes])
       await expect(
-        createManagedSourcePrivatePorts(binding(reply)).blobs.get(read as never),
+        createManagedSourcePrivatePorts(binding(reply)).blobs.getMany(batch),
       ).rejects.toThrow(INVALID);
+    // A SourceFetcher from before the batch read refuses the method as invalid input: read one file per call.
+    const legacy = {
+      calls: [] as string[],
+      managedGit: async () => null,
+      managedBlob: async (method: string) => {
+        legacy.calls.push(method);
+        if (method === "getMany") throw new Error("managed_source_input_invalid");
+        return bytes;
+      },
+    };
+    expect(await createManagedSourcePrivatePorts(legacy).blobs.getMany(batch)).toEqual([bytes]);
+    expect(legacy.calls).toEqual(["getMany", "get"]);
+    // An object that permanently disagrees with its receipt ends the snapshot instead of being retried.
+    for (const method of ["getMany", "get"]) {
+      const mismatch = {
+        managedGit: async () => null,
+        managedBlob: async (called: string) => {
+          if (called === "getMany" && method === "get")
+            throw new Error("managed_source_input_invalid");
+          throw new Error("managed_source_receipt_mismatch");
+        },
+      };
+      await expect(
+        createManagedSourcePrivatePorts(mismatch).blobs.getMany(batch),
+      ).rejects.toBeInstanceOf(ManagedSourceGitInputRefusedError);
+    }
+    await expect(
+      createManagedSourcePrivatePorts({
+        managedGit: async () => null,
+        managedBlob: async () => {
+          throw new Error("managed_source_unavailable");
+        },
+      }).blobs.getMany(batch),
+    ).rejects.toThrow("managed_source_unavailable");
     const huge = MANAGED_SOURCE_LIMITS.fileBytes + 1;
     await expect(
-      createManagedSourcePrivatePorts(binding(new Uint8Array(huge))).blobs.get({
-        ...read,
-        byteLength: huge,
-      } as never),
+      createManagedSourcePrivatePorts(binding([new Uint8Array(huge)])).blobs.getMany({
+        ...batch,
+        blobs: [{ ...read, byteLength: huge } as never],
+      }),
     ).rejects.toThrow(INVALID);
   });
 
@@ -175,7 +215,6 @@ describe("managed source private ports", () => {
       clock: { now: () => new Date() },
       ids: { next: () => "unused" as never },
       binding: binding(null),
-      wake: async () => undefined,
     };
     for (const namespaces of [
       { us: "same", eu: "same" },

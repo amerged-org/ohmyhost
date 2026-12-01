@@ -1,3 +1,7 @@
+import {
+  isMigrationReplacementNote,
+  MAX_MIGRATION_REPLACEMENT_NOTES,
+} from "@ohmyhost/contracts/database-migration-admission";
 import { operationResult } from "./product-operation-result.js";
 export { operationResult } from "./product-operation-result.js";
 import {
@@ -6,13 +10,18 @@ import {
 } from "@ohmyhost/contracts/operation-failure";
 import {
   classifyFrameworkVersion,
+  hasConfigurationFields,
   parseFrameworkConversionDiagnostic,
   type FrameworkConversionDiagnostic,
 } from "@ohmyhost/contracts/framework-admission";
 import { createHash, randomBytes } from "node:crypto";
 import { assertManagedSourceResponse } from "@ohmyhost/contracts/managed-sources";
 import type { ProjectDataChangesPort } from "./project-data-changes.js";
-import type { ProductSurfaceDataPort, ProductStatusFacts } from "./product-surface-data-port.js";
+import type {
+  ProductSurfaceDataPort,
+  ProductStatusFacts,
+  ProductPlanningSource,
+} from "./product-surface-data-port.js";
 
 import canonicalize from "canonicalize";
 import {
@@ -77,7 +86,7 @@ const PROD_DEPLOYMENT_RISKS = Object.freeze([
 
 export interface SourceInspectorBinding {
   validateRepositoryLink(input: unknown): Promise<unknown>;
-  inspectExact(input: unknown): Promise<unknown>;
+  inspectExact(input: unknown, deadlineMs?: number): Promise<unknown>;
 }
 
 export class ProductSurfaceUnavailableError extends Error {
@@ -117,6 +126,7 @@ export function createProductSurfacePort(input: {
   readonly ids: UlidFactory;
   readonly sourceInspector: SourceInspectorBinding;
   readonly dataChanges: ProjectDataChangesPort;
+  readonly platform?: "development" | "production";
 }): ProductSurfacePort {
   const unavailable = createUnavailableProductSurfacePort();
   const dataChanges = input.dataChanges;
@@ -126,7 +136,7 @@ export function createProductSurfacePort(input: {
     changeData: dataChanges.change,
     async getProjectStatus(context) {
       const facts = await input.persistence.readProjectStatus(context);
-      return facts === null ? null : productStatusResult(context, facts);
+      return facts === null ? null : productStatusResult(context, facts, input.platform);
     },
     async getSource(context: ProductSurfaceContext): Promise<ProductSurfaceResult | null> {
       const projection = await input.persistence.readProductProject(() => context);
@@ -171,14 +181,20 @@ export function createProductSurfacePort(input: {
         body: configured === null ? NEVER_CONFIGURED_AUTO_DEPLOY : publicAutoDeploy(configured),
       };
     },
-    async planDeployment(request) {
+    async planDeployment({ deadlineMs, ...request }) {
+      // Keep part of the route's deadline for the Core check and write.
+      const inspectionDeadlineMs = deadlineMs === undefined ? undefined : deadlineMs - 1_000;
       const now = canonicalNow(input.clock);
+      if (inspectionDeadlineMs !== undefined && Date.now() >= inspectionDeadlineMs)
+        throw new Error("Deployment plan source deadline expired");
       const planId = input.ids.next();
       const operationId = input.ids.next();
       const source = await input.persistence.readPlanningSource({
         ...request,
         ...(request.environment === undefined ? {} : { environmentName: request.environment }),
       });
+      if (inspectionDeadlineMs !== undefined && Date.now() >= inspectionDeadlineMs)
+        throw new Error("Deployment plan source deadline expired");
       if (source === null) {
         if (request.environment === "dev") {
           const project = await input.persistence.readProductProject(() => ({
@@ -197,111 +213,33 @@ export function createProductSurfacePort(input: {
             throw new ProductSurfaceConflictError("development_environment_missing");
           }
         }
-        throw new ProductSurfaceUnavailableError();
+        throw new ProductSurfaceConflictError("deployment_source_not_ready");
       }
       const environmentName = source.environmentName;
       let rawInspection: unknown;
       try {
-        const sourceRequest = {
-          provider: "managed",
-          organizationId: request.organizationId,
-          billingEpochId: source.billingEpochId,
-          projectId: request.projectId,
-          environmentId: source.environmentId,
-          operationId,
-          idempotencyKey: request.requestId,
-          sourceConnectionId: source.sourceConnectionId,
-          region: source.region,
-          repository: {
-            owner: source.repositoryOwner,
-            name: source.repositoryName,
-            externalRepositoryId: source.externalRepositoryId,
-          },
-          commitSha: request.commitSha,
-          grant: {
-            status: "approved",
-            grantId: source.grantId,
+        rawInspection = await input.sourceInspector.inspectExact(
+          exactSourceRequest(source, {
             organizationId: request.organizationId,
-            billingEpochId: source.billingEpochId,
             projectId: request.projectId,
-            sourceConnectionId: source.sourceConnectionId,
-            installationId: null,
-            repositoryId: source.externalRepositoryId,
-            owner: source.repositoryOwner,
-            repository: source.repositoryName,
-            permission: "contents:read",
-            grantedAt: source.grantedAt,
-            revokedAt: null,
-          },
-        };
-        if (source.provider === "managed") {
-          rawInspection = await input.sourceInspector.inspectExact(sourceRequest);
-        } else {
-          rawInspection = await input.sourceInspector.inspectExact({
-            organizationId: request.organizationId,
-            billingEpochId: source.billingEpochId,
-            projectId: request.projectId,
-            environmentId: source.environmentId,
             operationId,
             idempotencyKey: request.requestId,
-            sourceConnectionId: source.sourceConnectionId,
-            repository: {
-              owner: source.repositoryOwner,
-              name: source.repositoryName,
-              externalRepositoryId: source.externalRepositoryId,
-            },
             commitSha: request.commitSha,
-            grant: {
-              status: "approved",
-              grantId: source.grantId,
-              organizationId: request.organizationId,
-              billingEpochId: source.billingEpochId,
-              projectId: request.projectId,
-              sourceConnectionId: source.sourceConnectionId,
-              installationId: safeProviderInteger(source.installationId ?? ""),
-              repositoryId: safeProviderInteger(source.externalRepositoryId),
-              owner: source.repositoryOwner,
-              repository: source.repositoryName,
-              permission: "contents:read",
-              grantedAt: source.grantedAt,
-              revokedAt: null,
-            },
-          });
-        }
+          }),
+          inspectionDeadlineMs,
+        );
       } catch (error) {
+        const code = isRecord(error) ? error["code"] : undefined;
         if (
-          typeof error === "object" &&
-          error !== null &&
-          ["requested_commit_not_found", "source_commit_not_found"].includes(
-            String(Reflect.get(error, "code")),
-          )
-        ) {
-          throw new ProductSurfaceConflictError("source_commit_not_found");
-        }
-        if (isWorkersRuntimeIncompatible(error)) {
-          throw new ProductSurfaceConflictError("workers_runtime_incompatible");
-        }
-        const refusal = frameworkConversionRefusal(error);
-        if (refusal !== null) {
-          if (refusal.diagnostic !== null && !frameworkVersionPoliciesAgree(refusal.diagnostic))
-            throw new SourceAdmissionPolicyInconsistentError();
-          throw new ProductSurfaceConflictError(
-            "framework_conversion_required",
-            refusal.diagnostic,
-          );
-        }
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          Reflect.get(error, "code") === "source_repository_configuration_missing"
-        ) {
-          throw new ProductSurfaceConflictError("repository_configuration_missing");
-        }
-        if (isMigrationFilenameNoncanonical(error)) {
-          throw new ProductSurfaceConflictError("migration_filename_noncanonical");
-        }
-        throw error;
+          code === "github_source_access_denied" ||
+          code === "source_archive_too_large" ||
+          code === "source_archive_unsupported"
+        )
+          throw new ProductSurfaceConflictError(code);
+        throw sourceReadRefusal(error);
       }
+      if (inspectionDeadlineMs !== undefined && Date.now() >= inspectionDeadlineMs)
+        throw new Error("Deployment plan source deadline expired");
       const inspection = parseInspection(rawInspection, request.commitSha);
       if (
         inspection.frameworkPlan.storage.enabled &&
@@ -309,15 +247,17 @@ export function createProductSurfacePort(input: {
       ) {
         throw new ProductSurfaceConflictError("storage_jurisdiction_conflict");
       }
-      const risks =
-        environmentName === "prod"
+      const risks = [
+        ...(environmentName === "prod"
           ? [
               ...PROD_DEPLOYMENT_RISKS,
               ...(source.dataMode === "shared" && inspection.frameworkPlan.database.enabled
                 ? ["Dev and Prod share data; database migrations affect both environments."]
                 : []),
             ]
-          : DEPLOYMENT_RISKS;
+          : DEPLOYMENT_RISKS),
+        ...inspection.migrationEffects,
+      ];
       const runtime =
         inspection.frameworkPlan.runtime !== "static"
           ? "cloudflare_workers_edge_ssr"
@@ -347,11 +287,17 @@ export function createProductSurfacePort(input: {
         estimated_cost: costEstimate,
         risks,
         destructive_effects: Object.freeze([]),
-        required_confirmations: Object.freeze([]),
+        required_confirmations: Object.freeze(
+          inspection.migrationEffects.length === 0
+            ? []
+            : ["Review the migration notes for this exact commit before accepting this plan."],
+        ),
         created_at: now,
         expires_at: new Date(Date.parse(now) + DEPLOYMENT_PLAN_TTL_MILLISECONDS).toISOString(),
       });
       try {
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs)
+          throw new Error("Deployment plan deadline expired");
         await input.persistence.createDeploymentPlan(() => ({
           planId,
           organizationId: request.organizationId,
@@ -604,6 +550,9 @@ export function createProductSurfacePort(input: {
             ...(target.databaseEnabled && target.dataMode === "isolated"
               ? [
                   "The separate prod database adds measured compute/storage consumption. Unsupported or conflicting migrations stop activation.",
+                  // The artifact packages the configured migration folder from the same immutable
+                  // source snapshot as this accepted Dev plan.
+                  ...target.sourcePlanRisks.filter(isMigrationReplacementNote),
                 ]
               : []),
           ],
@@ -902,6 +851,7 @@ function productStatusBase(
 export function productStatusResult(
   context: ProductSurfaceContext,
   facts: ProductStatusFacts,
+  platform?: "development" | "production",
 ): ProductSurfaceResult {
   const {
     projection,
@@ -916,6 +866,19 @@ export function productStatusResult(
     environment,
     activeDeploymentId,
   } = productStatusBase(context, facts.projection);
+  const effectivePlatform: "development" | "production" =
+    platform ??
+    ((prodUrl?.endsWith(".check.omh.st") && !prodUrl.endsWith(".dev.check.omh.st")) ||
+    (devUrl?.endsWith(".check.omh.st") && !devUrl.endsWith(".dev.check.omh.st"))
+      ? "production"
+      : "development");
+  const rawEnvironments = projection["environments"];
+  const hasDevEnvironment = Array.isArray(rawEnvironments)
+    ? rawEnvironments.some((entry) => isRecord(entry) && entry["name"] === "dev")
+    : environment?.name === "dev" || devUrl !== null;
+  const gatewayRoot = effectivePlatform === "production" ? "check.omh.st" : "dev.check.omh.st";
+  const expectedDevUrl = hasDevEnvironment ? `https://dev-${handle}.${gatewayRoot}` : null;
+  const expectedProdUrl = `https://${handle}.${gatewayRoot}`;
   let headDeployment: Readonly<Record<string, unknown>> | null = null;
   if (activeDeploymentId !== null) {
     const deployment = facts.headDeployment;
@@ -983,6 +946,8 @@ export function productStatusResult(
       head_deployment: headDeployment,
       dev_url: devUrl,
       prod_url: prodUrl,
+      expected_dev_url: expectedDevUrl,
+      expected_prod_url: expectedProdUrl,
       custom_domains: facts.customDomains ?? [],
       latest_operation: latestOperation,
       cleanup_state: cleanupState,
@@ -996,6 +961,7 @@ export function githubPlanningFailureCode(reason: ProductSurfaceConflictReason) 
     framework_conversion_required: "FRAMEWORK_CONVERSION_REQUIRED",
     migration_filename_noncanonical: "MIGRATION_FILENAME_NONCANONICAL",
     mail_domain_required: "MAIL_DOMAIN_REQUIRED",
+    native_auth_launch_unavailable: "NATIVE_AUTH_LAUNCH_UNAVAILABLE",
   } as const;
   return reason in mapped
     ? mapped[reason as keyof typeof mapped]
@@ -1085,6 +1051,12 @@ function frameworkConversionRefusal(
   const adapter = Reflect.get(value, "adapter");
   const requirement = Reflect.get(value, "requirement");
   const diagnostic = parseFrameworkConversionDiagnostic(Reflect.get(value, "diagnostic"));
+  // The inspector can locate syntax only after selection. Schema-invalid YAML stops before it.
+  if (
+    (diagnostic?.code === "source_syntax_error" && adapter === null) ||
+    (hasConfigurationFields(diagnostic) && adapter !== null)
+  )
+    return null;
   return (adapter === null && requirement === null && diagnostic !== null) ||
     (adapter === "functions" && requirement === "functions-adapter") ||
     (adapter === "nextjs" && requirement === "nextjs-adapter") ||
@@ -1111,6 +1083,106 @@ function frameworkVersionPoliciesAgree(diagnostic: FrameworkConversionDiagnostic
     declared ? null : diagnostic.version,
   );
   return admission.status === "unsupported" && admission.minimum === diagnostic.minimum;
+}
+
+/**
+ * The exact-commit request SourceFetcher takes to read one saved version: a managed repository or a linked GitHub
+ * one, pinned by the project's approved read grant. Planning and migrating read a version the same way.
+ */
+export function exactSourceRequest(
+  source: ProductPlanningSource,
+  request: {
+    readonly organizationId: Ulid;
+    readonly projectId: Ulid;
+    readonly operationId: Ulid;
+    readonly idempotencyKey: string;
+    readonly commitSha: string;
+  },
+): Record<string, unknown> {
+  const common = {
+    organizationId: request.organizationId,
+    billingEpochId: source.billingEpochId,
+    projectId: request.projectId,
+    environmentId: source.environmentId,
+    operationId: request.operationId,
+    idempotencyKey: request.idempotencyKey,
+    sourceConnectionId: source.sourceConnectionId,
+    repository: {
+      owner: source.repositoryOwner,
+      name: source.repositoryName,
+      externalRepositoryId: source.externalRepositoryId,
+    },
+    commitSha: request.commitSha,
+  };
+  const grant = {
+    status: "approved",
+    grantId: source.grantId,
+    organizationId: request.organizationId,
+    billingEpochId: source.billingEpochId,
+    projectId: request.projectId,
+    sourceConnectionId: source.sourceConnectionId,
+    repositoryId: source.externalRepositoryId,
+    owner: source.repositoryOwner,
+    repository: source.repositoryName,
+    permission: "contents:read",
+    grantedAt: source.grantedAt,
+    revokedAt: null,
+  };
+  return source.provider === "managed"
+    ? {
+        provider: "managed",
+        ...common,
+        region: source.region,
+        grant: { ...grant, installationId: null },
+      }
+    : {
+        ...common,
+        grant: {
+          ...grant,
+          installationId: safeProviderInteger(source.installationId ?? ""),
+          repositoryId: safeProviderInteger(source.externalRepositoryId),
+        },
+      };
+}
+
+/** The closed refusal a failed read of a saved version is shown as; any other failure keeps its own error. */
+export function sourceReadRefusal(error: unknown): unknown {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    ["requested_commit_not_found", "source_commit_not_found"].includes(
+      String(Reflect.get(error, "code")),
+    )
+  ) {
+    return new ProductSurfaceConflictError("source_commit_not_found");
+  }
+  if (isWorkersRuntimeIncompatible(error)) {
+    return new ProductSurfaceConflictError("workers_runtime_incompatible");
+  }
+  const refusal = frameworkConversionRefusal(error);
+  if (refusal !== null) {
+    if (refusal.diagnostic !== null && !frameworkVersionPoliciesAgree(refusal.diagnostic))
+      return new SourceAdmissionPolicyInconsistentError();
+    return new ProductSurfaceConflictError("framework_conversion_required", refusal.diagnostic);
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    Reflect.get(error, "code") === "source_repository_configuration_missing"
+  ) {
+    return new ProductSurfaceConflictError("repository_configuration_missing");
+  }
+  if (isMigrationFilenameNoncanonical(error)) {
+    return new ProductSurfaceConflictError("migration_filename_noncanonical");
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    Reflect.get(error, "code") === "source_migration_invalid"
+  ) {
+    return new ProductSurfaceConflictError("database_migrate_files_invalid");
+  }
+  return error;
 }
 
 function isMigrationFilenameNoncanonical(value: unknown): boolean {
@@ -1317,9 +1389,18 @@ function parseInspection(value: unknown, commitSha: string) {
     "buildPlanSha256",
     ...(requiresCompanionSource ? ["companionSource"] : []),
   ];
+  const effects = isRecord(value) ? value["migrationEffects"] : undefined;
+  if (effects !== undefined) expectedKeys.push("migrationEffects");
   if (
     !isRecord(value) ||
     !hasExactKeys(value, expectedKeys) ||
+    (effects !== undefined &&
+      (!frameworkPlan.database.enabled ||
+        !Array.isArray(effects) ||
+        effects.length > MAX_MIGRATION_REPLACEMENT_NOTES + 1 ||
+        effects.some(
+          (effect) => typeof effect !== "string" || effect.length === 0 || effect.length > 512,
+        ))) ||
     value["resolvedCommitSha"] !== commitSha ||
     typeof value["sourceSha256"] !== "string" ||
     !/^[0-9a-f]{64}$/u.test(value["sourceSha256"]) ||
@@ -1336,6 +1417,7 @@ function parseInspection(value: unknown, commitSha: string) {
     sourceSha256: value["sourceSha256"],
     buildPlanSha256: value["buildPlanSha256"],
     frameworkPlan,
+    migrationEffects: (effects ?? []) as readonly string[],
   });
 }
 
@@ -1348,7 +1430,7 @@ function validCompanionSource(value: unknown, workerModule: boolean): boolean {
     value["path"] === (workerModule ? "src/ohmyhost/worker.ts" : "src/ohmyhost/companion.ts") &&
     Number.isSafeInteger(value["byteLength"]) &&
     Number(value["byteLength"]) > 0 &&
-    Number(value["byteLength"]) <= 256 * 1024 &&
+    Number(value["byteLength"]) <= 1024 * 1024 &&
     typeof value["sha256"] === "string" &&
     /^[0-9a-f]{64}$/u.test(value["sha256"])
   );

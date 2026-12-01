@@ -48,20 +48,41 @@ test("real migrations match the original fixture and fresh instances remain isol
       (await oldDb.prepare("SELECT * FROM core_authority_activation").all()).results,
     );
     isolated = await createTestControl(2, { activated: false });
-    expect(
-      (
-        await isolated.core.prepare("SELECT count(*) AS n FROM core_authority_activation").first()
-      )?.["n"],
-    ).toBe(0);
-    expect(isolated.directory).toBe(isolated.core);
-    expect(isolated.shards["CONTROL_SHARD_0000"]).toBe(isolated.core);
-    expect(isolated.shards["CONTROL_SHARD_0001"]).toBe(isolated.core);
-    await newDb.prepare("CREATE TABLE only_this_fixture (id INTEGER)").run();
-    expect(
-      await isolated.core
-        .prepare("SELECT name FROM sqlite_schema WHERE name='only_this_fixture'")
-        .first(),
-    ).toBeNull();
+    const isolatedActivated = await createTestControl(2, { activated: true });
+    try {
+      expect((await isolated.core.prepare(schema).all()).results).toEqual(
+        (await oldDb.prepare(schema).all()).results,
+      );
+      expect((await isolatedActivated.core.prepare(schema).all()).results).toEqual(
+        (await oldDb.prepare(schema).all()).results,
+      );
+      expect(
+        (
+          await isolated.core.prepare("SELECT count(*) AS n FROM core_authority_activation").first()
+        )?.["n"],
+      ).toBe(0);
+      expect(
+        (await isolatedActivated.core.prepare("SELECT * FROM core_authority_activation").all())
+          .results,
+      ).toEqual((await oldDb.prepare("SELECT * FROM core_authority_activation").all()).results);
+      expect(isolated.directory).toBe(isolated.core);
+      expect(isolated.shards["CONTROL_SHARD_0000"]).toBe(isolated.core);
+      expect(isolated.shards["CONTROL_SHARD_0001"]).toBe(isolated.core);
+      await newDb.prepare("CREATE TABLE only_this_fixture (id INTEGER)").run();
+      await isolatedActivated.core.prepare("CREATE TABLE only_activated (id INTEGER)").run();
+      expect(
+        await isolated.core
+          .prepare("SELECT name FROM sqlite_schema WHERE name='only_this_fixture'")
+          .first(),
+      ).toBeNull();
+      expect(
+        await isolated.core
+          .prepare("SELECT name FROM sqlite_schema WHERE name='only_activated'")
+          .first(),
+      ).toBeNull();
+    } finally {
+      await isolatedActivated.dispose();
+    }
     console.info(
       `core-bootstrap: ${files.length} migration batches, ${Math.round(bootstrapMs)}ms bootstrap, ${Math.round(performance.now() - started)}ms total`,
     );

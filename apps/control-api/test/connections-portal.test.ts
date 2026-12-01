@@ -6,6 +6,7 @@ import {
   type ConnectionPortalDependencies,
 } from "../src/connections-portal.js";
 import type { AuthenticatedPrincipal } from "../src/contracts.js";
+import { readPortalResume, redirectToPortalLogin } from "../src/portal-login-resume.js";
 const PRINCIPAL = { organizationIds: [] } as unknown as AuthenticatedPrincipal;
 
 const origin = "https://app.ohmyho.st",
@@ -38,6 +39,7 @@ function fixture() {
     authenticate: vi.fn(async () => ({ principal, csrf })),
     readHandoff: vi.fn(async () => handoff),
     consumeHandoff: vi.fn(async () => handoff),
+    hasWorkspaceGrant: vi.fn(async () => false),
     readiness: vi.fn(async () => true),
     begin: vi.fn(async () => ({ url: `${connectOrigin}/oauth/start?handoff=${opaque}` })),
     confirmation: {
@@ -61,6 +63,63 @@ function form(path: string, field: string, token = opaque, originHeader = origin
     body: new URLSearchParams({ csrf, [field]: token }),
   });
 }
+it("opens a ChatGPT-tracked Make link and seals the canonical link for a signed-out browser", async () => {
+  const d = fixture();
+  const canonicalPath = `/connections/authorize?request=${opaque}`;
+  const trackedUrl = origin + canonicalPath + "&utm_source=chatgpt.com";
+  const display = await handleConnectionsPortalRequest(new Request(trackedUrl), d);
+  expect(display?.status).toBe(200);
+  expect(await display?.text()).toContain('action="/connections/authorize"');
+  const head = await handleConnectionsPortalRequest(new Request(trackedUrl, { method: "HEAD" }), d);
+  expect(head?.status).toBe(200);
+  expect(head?.body).toBeNull();
+  expect(d.readHandoff).toHaveBeenCalledTimes(2);
+  expect(d.consumeHandoff).not.toHaveBeenCalled();
+
+  const password = "test-password-for-sealed-login-resume";
+  const now = Date.now();
+  const signedOut = await handleConnectionsPortalRequest(new Request(trackedUrl), {
+    ...d,
+    authenticate: async () => null,
+    resumeAfterLogin: (url) => redirectToPortalLogin(url, password, now),
+  });
+  expect(signedOut?.status).toBe(303);
+  const resumeId = new URL(signedOut?.headers.get("location") ?? "", origin).searchParams.get(
+    "resume",
+  );
+  expect(
+    await readPortalResume(
+      signedOut?.headers.get("set-cookie")?.split(";")[0] ?? null,
+      password,
+      origin,
+      now,
+      resumeId ?? "",
+    ),
+  ).toBe(canonicalPath);
+});
+it("rejects tracking except on an initial Make GET or HEAD with only one handoff and marker", async () => {
+  const d = fixture();
+  const authorize = `/connections/authorize?request=${opaque}`;
+  const tracked = authorize + "&utm_source=chatgpt.com";
+  for (const request of [
+    new Request(origin + authorize + "&utm_source=elsewhere.example"),
+    new Request(origin + tracked + "&utm_source=chatgpt.com"),
+    new Request(origin + tracked + "&request=" + opaque),
+    new Request(origin + tracked + "&next=https://example.invalid/"),
+    new Request(origin + tracked + "&csrf=" + csrf),
+    new Request(origin + `/connections/complete?result=${opaque}&utm_source=chatgpt.com`),
+    form(tracked, "request"),
+    new Request(origin + "/connections/authorize", {
+      method: "POST",
+      headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, request: opaque, utm_source: "chatgpt.com" }),
+    }),
+  ])
+    expect((await handleConnectionsPortalRequest(request, d))?.status).toBe(404);
+  expect(d.readHandoff).not.toHaveBeenCalled();
+  expect(d.consumeHandoff).not.toHaveBeenCalled();
+  expect(d.complete).not.toHaveBeenCalled();
+});
 it("requires the same browser and CSRF before consuming a handoff and preserves captured authority", async () => {
   const d = fixture();
   const resumeAfterLogin = vi.fn(async () => Response.redirect(`${origin}/login`, 303));
@@ -185,6 +244,28 @@ it("requires the same browser and CSRF before consuming a handoff and preserves 
   expect(refusedHtml).not.toContain('http-equiv="refresh"');
   expect(refusedHtml).not.toContain("Back to your workspace");
 });
+it("explains an existing workspace authorization before consuming the handoff or starting Make OAuth", async () => {
+  const d = fixture();
+  const workspace = { userId: "user_test", organizationId: "org" };
+  const hasWorkspaceGrant = vi.fn(async () => true);
+  const dependencies = {
+    ...d,
+    hasWorkspaceGrant,
+    readHandoff: vi.fn(async () => workspace),
+    consumeHandoff: vi.fn(async () => workspace),
+  };
+  for (const request of [
+    new Request(`${origin}/connections/authorize?request=${opaque}`),
+    form("/connections/authorize", "request"),
+  ]) {
+    const response = await handleConnectionsPortalRequest(request, dependencies);
+    expect(response?.status).toBe(409);
+    expect(await response?.text()).toContain("Existing Make authorization");
+  }
+  expect(hasWorkspaceGrant).toHaveBeenCalledWith("org", "user:user_test");
+  expect(dependencies.consumeHandoff).not.toHaveBeenCalled();
+  expect(d.begin).not.toHaveBeenCalled();
+});
 it("confirms the opaque result only after CSRF and refuses unavailable providers before consumption", async () => {
   const d = fixture();
   const display = await handleConnectionsPortalRequest(
@@ -270,5 +351,23 @@ it("confirms the opaque result only after CSRF and refuses unavailable providers
   expect(
     (await handleConnectionsPortalRequest(form("/connections/authorize", "request"), d))?.status,
   ).toBe(503);
+  expect(d.consumeHandoff).not.toHaveBeenCalled();
+});
+
+it("tells a signed-in account that cannot open a connection link what to do, without naming another account", async () => {
+  const d = fixture();
+  d.readHandoff.mockResolvedValueOnce(null as never);
+  const response = await handleConnectionsPortalRequest(
+    new Request(`${origin}/connections/authorize?request=${opaque}`),
+    d,
+  );
+  expect(response?.status).toBe(404);
+  const html = (await response?.text()) ?? "";
+  expect(html).toContain("was not created for the account you are signed in with");
+  expect(html).toContain("started this connection");
+  expect(html).toContain('action="/logout"');
+  expect(html).toContain(`name="csrf" value="${csrf}"`);
+  expect(html).not.toContain("user_test");
+  expect(html).not.toContain("org_test");
   expect(d.consumeHandoff).not.toHaveBeenCalled();
 });

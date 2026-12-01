@@ -20,6 +20,7 @@ describe("project database runtime configuration", () => {
       },
       migrations: [{ tag: "v1", new_sqlite_classes: ["ProjectDatabaseEnvironment"] }],
       services: [
+        { binding: "PASSWORD_WORKER", service: "ohmyho-project-password-sandbox" },
         {
           binding: "OHMYHOST_MAIL_GATEWAY",
           service: "ohmyho-mail-gateway-disabled",
@@ -43,6 +44,13 @@ describe("project database runtime configuration", () => {
           vars: { DATABASE_REGION: region },
         });
         expect(profile["services"]).toEqual([
+          {
+            binding: "PASSWORD_WORKER",
+            service:
+              environment === "development"
+                ? "ohmyho-project-password-poc-private-fullstack"
+                : `ohmyho-project-password-${environment}`,
+          },
           ...(environment !== "sandbox"
             ? [
                 {

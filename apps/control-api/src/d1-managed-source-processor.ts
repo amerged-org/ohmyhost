@@ -52,7 +52,6 @@ export function createD1ManagedSourceProcessor(input: {
   readonly ids: UlidFactory;
   readonly binding: ManagedSourcePrivateBinding;
   readonly namespaces: Readonly<Record<HostingRegion, string>>;
-  readonly wake: () => Promise<void>;
   readonly notifyPreviewSource?: (scope: {
     organizationId: string;
     projectId: string;

@@ -3,7 +3,11 @@ import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { isSaasCnameTarget } from "../src/platform-origins.js";
+import {
+  isCloudflareDnsConfirmationUrl,
+  isCloudflareProviderAuthorizationUrl,
+  isSaasCnameTarget,
+} from "../src/platform-origins.js";
 
 type OpenApiObject = Record<string, unknown>;
 
@@ -80,6 +84,18 @@ describe("Cloudflare project-domain public contract", () => {
         },
       },
     });
+    const authorizationId = "01K2F3G4H5J6K7M8N9P0QRSTVW";
+    const request = `f1.${authorizationId}.${"a".repeat(43)}`;
+    for (const origin of ["https://app.ohmyho.st", "https://dev.app.ohmyho.st"]) {
+      const url = new URL(`/v1/cloudflare/oauth/authorize?request=${request}`, origin);
+      expect(isCloudflareDnsConfirmationUrl(url, authorizationId)).toBe(true);
+      expect(isCloudflareDnsConfirmationUrl(url, "01K2F3G4H5J6K7M8N9P0QRSTVX")).toBe(false);
+    }
+    const providerUrl = new URL(
+      "https://dash.cloudflare.com/oauth2/auth?client_id=client-a&state=state-a",
+    );
+    expect(isCloudflareProviderAuthorizationUrl(providerUrl)).toBe(true);
+    expect(isCloudflareDnsConfirmationUrl(providerUrl, authorizationId)).toBe(false);
     expect(schema("CloudflareDnsAuthorization")).toMatchObject({
       type: "object",
       additionalProperties: false,
@@ -91,7 +107,7 @@ describe("Cloudflare project-domain public contract", () => {
           format: "uri",
           minLength: 20,
           maxLength: 4096,
-          pattern: "^https://dash\\.cloudflare\\.com/oauth2/auth\\?",
+          pattern: expect.stringContaining("app\\.ohmyho\\.st/v1/cloudflare/oauth/authorize"),
         },
         expires_at: { type: "string", format: "date-time" },
       },

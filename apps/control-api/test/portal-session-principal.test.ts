@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { parseUlid } from "@ohmyhost/platform";
+import ts from "typescript";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { CLOUDFLARE_DNS_CALLBACK_PATH } from "../src/cloudflare-dns-confirmation.js";
 
 import { closeBrowserSession } from "../src/browser-session.js";
 import { AuthenticationUnavailableError } from "../src/contracts.js";
@@ -240,16 +242,30 @@ it("uses one seven-day portal-cookie policy for provider callbacks and connectio
     "contracts.ts",
     "worker-main.ts",
   ]);
-  const app = source("app.ts"),
-    routes = [...app.matchAll(/^ {2}app\.[a-z]+\(\s*"([^"]+)"/gmu)].map((match) => ({
-      path: match[1],
-      at: match.index ?? 0,
-    }));
-  const readers = [...app.matchAll(/portalSessionPrincipal/gu)].map(
-    (match) => routes.filter((route) => route.at < (match.index ?? 0)).at(-1)?.path,
-  );
-  expect(readers.length).toBeGreaterThan(0);
-  expect(new Set(readers)).toEqual(
-    new Set(["/v1/cloudflare/oauth/callback", "/v1/github/oauth/callback"]),
+  const app = ts.createSourceFile("app.ts", source("app.ts"), ts.ScriptTarget.Latest);
+  const readers = new Set<string>();
+  const visit = (node: ts.Node, route: string): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.expression.getText(app) === "app"
+    ) {
+      const method = node.expression.name.text;
+      const path = node.arguments[method === "on" ? 1 : 0];
+      const target = path && ts.isStringLiteralLike(path) ? path.text : path?.getText(app);
+      route = `${method} ${target ?? "<missing path>"}`;
+    }
+    if (
+      (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) &&
+      node.text === "portalSessionPrincipal"
+    ) {
+      readers.add(route);
+    }
+    ts.forEachChild(node, (child) => visit(child, route));
+  };
+  visit(app, "outside a route");
+  expect(CLOUDFLARE_DNS_CALLBACK_PATH).toBe("/v1/cloudflare/oauth/callback");
+  expect(readers).toEqual(
+    new Set(["get CLOUDFLARE_DNS_CALLBACK_PATH", "get /v1/github/oauth/callback"]),
   );
 });

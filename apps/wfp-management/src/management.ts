@@ -2,6 +2,11 @@ import {
   classifyPlatformGatewayHostname,
   createPinnedStorageGatewayOrigin,
 } from "@ohmyhost/contracts/platform-origins";
+import {
+  FRAMEWORK_VERSION_POLICY,
+  frameworkVersionVerdict,
+} from "@ohmyhost/contracts/framework-build-script";
+import { importsSocketPrimitive } from "@ohmyhost/contracts/framework-source-rules";
 import { createHash } from "node:crypto";
 import {
   readGatewayReceipt,
@@ -53,6 +58,11 @@ import {
   BROWSER_GATEWAY_ORIGIN_DEVELOPMENT,
   BROWSER_GATEWAY_ORIGIN_PRODUCTION,
   browserBaseUrl,
+  JOBS_BASE_URL_NAME,
+  JOBS_TOKEN_NAME,
+  jobGatewayOriginForProduction,
+  jobTransferOriginForGateway,
+  signJobAppToken,
   AI_GATEWAY_ORIGIN_DEVELOPMENT,
   AI_GATEWAY_ORIGIN_PRODUCTION,
   AI_KEY_NAME,
@@ -91,6 +101,7 @@ export interface WfpManagementBindings {
   readonly WFP_ACCOUNT_ID: string;
   readonly WFP_DISPATCH_NAMESPACE: string;
   readonly WFP_API_TOKEN: string;
+  readonly JOB_APP_TOKEN_SECRET?: string;
   readonly WFP_WORKERS_DEV_SUBDOMAIN: string;
   readonly DATABASE_SERVICE_US: string;
   readonly DATABASE_SERVICE_EU: string;
@@ -639,7 +650,7 @@ const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 const MAX_PUBLIC_ASSET_TOTAL_BYTES = 25 * 1024 * 1024;
 const DEFAULT_SSG_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_ASSET_COUNT = 1_000;
-const MAX_MODULE_BYTES = 15 * 1024 * 1024;
+const MAX_MODULE_BYTES = 25 * 1024 * 1024;
 const MAX_NEXTJS_COMPRESSED_MODULE_BYTES = 10 * 1024 * 1024;
 const MAX_MODULE_COUNT = 1_000;
 const MAX_MIGRATION_BYTES = 256 * 1024;
@@ -1001,6 +1012,7 @@ export function createWfpManagement(dependencies: WfpManagementDependencies) {
       // The multipart body lives only for this call, not through the settle wait that follows.
       const artifact = await prepareProviderArtifact(
         dependencies,
+        input.organizationId,
         input.scope,
         input.deploymentId,
         checked,
@@ -1868,6 +1880,13 @@ async function validatedRuntimeSecretManifest(
 ): Promise<RuntimeSecretManifest> {
   const manifest = await createRuntimeSecretManifest(value?.secrets ?? []);
   if (manifest.digest !== value?.digest) throw new WfpManagementInputError();
+  if (
+    manifest.secrets.some(
+      (secret) => secret.name === JOBS_BASE_URL_NAME || secret.name === JOBS_TOKEN_NAME,
+    )
+  ) {
+    throw new WfpManagementInputError();
+  }
   return manifest;
 }
 
@@ -1947,7 +1966,7 @@ async function checkArtifact(
   if (artifact.sbomBody.byteLength > MAX_SBOM_BYTES) throw new WfpManagementInputError();
   if ((await digest(artifact.sbomBody)) !== manifest.sbom.digest)
     throw new WfpManagementInputError();
-  validateSbom(artifact.sbomBody);
+  validateSbom(artifact.sbomBody, manifest);
   const filesByPath = new Map<string, Uint8Array>();
   let totalBytes = 0;
   for (const file of artifact.files) {
@@ -1988,6 +2007,12 @@ async function checkArtifact(
     }
     totalBytes += module.body.byteLength;
     if (totalBytes > MAX_ARTIFACT_BYTES) throw new WfpManagementInputError();
+    if (
+      module.contentType === "application/javascript+module" &&
+      moduleImportsSocketPrimitive(module.body)
+    ) {
+      throw new WfpManagementInputError();
+    }
     modulesByPath.set(module.path, module.body);
   }
   if (
@@ -2762,6 +2787,17 @@ function projectGatewayRuntimePolicy(
     !origins.includes(browserOrigin)
   )
     origins.push(browserOrigin);
+  const jobGatewayOrigin = jobGatewayOriginForProduction(
+    bindings.WFP_AI_GATEWAY_ORIGIN === AI_GATEWAY_ORIGIN_PRODUCTION,
+  );
+  const jobTransferOrigin = jobTransferOriginForGateway(jobGatewayOrigin);
+  if (
+    origins.includes(jobGatewayOrigin) &&
+    jobTransferOrigin !== null &&
+    !origins.includes(jobTransferOrigin)
+  ) {
+    origins.push(jobTransferOrigin);
+  }
   // The activation list holds at most 16 origins (gateway routing); fail before any provider mutation.
   if (origins.length > 16) throw new WfpManagementInputError();
   origins.sort();
@@ -2774,6 +2810,7 @@ function projectGatewayRuntimePolicy(
 
 async function prepareProviderArtifact(
   dependencies: WfpManagementDependencies,
+  organizationId: string,
   scope: WfpScope,
   deploymentId: string,
   artifact: CheckedArtifact,
@@ -2810,6 +2847,11 @@ async function prepareProviderArtifact(
   const browserEnabled = runtimeSecretManifest.secrets.some(
     (secret) => secret.name === BROWSER_KEY_NAME,
   );
+  const jobGatewayOrigin = jobGatewayOriginForProduction(
+    dependencies.bindings.WFP_AI_GATEWAY_ORIGIN === AI_GATEWAY_ORIGIN_PRODUCTION,
+  );
+  const jobsEnabled =
+    artifact.manifest.runtimePolicy.egressAllowedOrigins.includes(jobGatewayOrigin);
   if (
     (databaseRegistration === null) !== (databaseServiceScriptName === null) ||
     (nativeAuthBinding !== undefined &&
@@ -2831,7 +2873,9 @@ async function prepareProviderArtifact(
       (secret) =>
         secret.name === "OHMYHOST_CRONS" ||
         secret.name === "OHMYHOST_IMMUTABLE_SCRIPT_NAME" ||
-        secret.name === "OHMYHOST_NEXT_CACHE",
+        secret.name === "OHMYHOST_NEXT_CACHE" ||
+        secret.name === JOBS_BASE_URL_NAME ||
+        secret.name === JOBS_TOKEN_NAME,
     ) ||
     // A database-only project receives OHMYHOST_PROJECT_ID too since 07fa0766, so it must not be
     // able to declare a customer secret that shadows it.
@@ -2840,6 +2884,7 @@ async function prepareProviderArtifact(
       storageEnabled ||
       aiEnabled ||
       browserEnabled ||
+      jobsEnabled ||
       databaseServiceScriptName !== null) &&
       runtimeSecretManifest.secrets.some(
         (secret) =>
@@ -2855,6 +2900,23 @@ async function prepareProviderArtifact(
       ))
   ) {
     throw new WfpManagementInputError();
+  }
+  let jobAppToken: string | null = null;
+  if (jobsEnabled) {
+    const signingSecret = dependencies.bindings.JOB_APP_TOKEN_SECRET;
+    if (typeof signingSecret !== "string" || signingSecret.length < 32) {
+      throw new WfpManagementInputError();
+    }
+    jobAppToken = await signJobAppToken(
+      {
+        organizationId,
+        projectId: scope.projectId,
+        environmentId: scope.environmentId,
+        deploymentId,
+        origin: jobGatewayOrigin,
+      },
+      signingSecret,
+    );
   }
   const scriptName = `p-${scope.projectId.toLowerCase()}`;
   const immutableScriptName = `p-${scope.projectId.toLowerCase()}-${scope.environmentName}-${deploymentId.toLowerCase()}`;
@@ -2996,6 +3058,7 @@ async function prepareProviderArtifact(
             },
           ]
         : []),
+      ...(jobsEnabled ? [{ name: JOBS_BASE_URL_NAME, text: jobGatewayOrigin }] : []),
       ...(storageGatewayOrigin !== null
         ? [
             {
@@ -3024,6 +3087,9 @@ async function prepareProviderArtifact(
     singlePageApplication,
     isAstro,
     dependencies.bindings.WFP_DISPATCH_NAMESPACE,
+    jobAppToken === null
+      ? Object.freeze([])
+      : Object.freeze([{ name: JOBS_TOKEN_NAME, value: jobAppToken }]),
   );
 }
 
@@ -3175,6 +3241,7 @@ async function encodeWorkerMultipart(
   singlePageApplication = false,
   isAstro = false,
   namespace = "ohmyho-sandbox",
+  platformSecretBindings: readonly Readonly<{ name: string; value: string }>[] = Object.freeze([]),
 ): Promise<VerifiedWfpArtifact> {
   if (
     (storageGatewayServiceScriptName === null) !== (platformBindings.storage === undefined) ||
@@ -3299,6 +3366,11 @@ async function encodeWorkerMultipart(
         name: secret.name,
         text: secret.value,
       })) ?? []),
+      ...platformSecretBindings.map((secret) => ({
+        type: "secret_text" as const,
+        name: secret.name,
+        text: secret.value,
+      })),
     ],
     tags: [
       `project:${scope.projectId}`,
@@ -3712,10 +3784,16 @@ export default {
       if (url.pathname !== scheduledPath) return new Response(null, { status: 404 });
       return runScheduled(request, environment, context);
     }
-    if (typeof userWorker?.fetch !== "function") throw new TypeError("Invalid edge entrypoint");
+    const usesClassEntrypoint = ${runtime.entryWrapperVersion === "tanstack-edge-wrapper-v1"} &&
+      typeof userWorker === "function" && typeof userWorker.prototype?.fetch === "function";
+    const worker = usesClassEntrypoint ? new userWorker(context, environment) : userWorker;
+    if (typeof worker?.fetch !== "function") throw new TypeError("Invalid edge entrypoint");
     const response = buffersNextResponse
       ? await bufferedNextResponse(request, environment, context)
-      : applyCspNonce(await userWorker.fetch(request, environment, context), request);
+      : applyCspNonce(
+          await (usesClassEntrypoint ? worker.fetch(request) : userWorker.fetch(request, environment, context)),
+          request,
+        );
     const headers = new Headers(response.headers);
     if (headers.get("content-type")?.toLowerCase().startsWith("text/html")) {
       if (browserMedia) headers.set("content-security-policy", "media-src 'self' blob:");
@@ -3964,7 +4042,10 @@ function validateJsonComplexity(body: Uint8Array): void {
   }
 }
 
-function validateSbom(body: Uint8Array): void {
+function validateSbom(
+  body: Uint8Array,
+  manifest: Pick<ArtifactManifest, "lifecycleEvidence" | "runtime">,
+): void {
   let value: unknown;
   try {
     validateJsonComplexity(body);
@@ -3981,6 +4062,36 @@ function validateSbom(body: Uint8Array): void {
     Number(value["version"]) < 1
   )
     throw new WfpManagementInputError();
+  const components = value["components"];
+  if (!Array.isArray(components)) throw new WfpManagementInputError();
+  const framework = manifest.lifecycleEvidence.frameworkBuild.framework;
+  const wrapper = manifest.runtime?.entryWrapperVersion;
+  const required = new Set<string>();
+  if (framework === "nextjs" || wrapper === "nextjs-opennext-wrapper-v1") required.add("next");
+  const tanstack = framework === "tanstack-start" || wrapper === "tanstack-edge-wrapper-v1";
+  if (tanstack) required.add("@tanstack/react-start");
+  if (tanstack || framework === "vite" || wrapper === "vite-api-companion-v1") required.add("vite");
+  if (framework === "astro" || wrapper === "astro-edge-wrapper-v1") required.add("astro");
+  if (wrapper === "astro-edge-wrapper-v1") required.add("@astrojs/cloudflare");
+  const pending: unknown[] = [...components];
+  for (const component of pending) {
+    if (!isRecord(component)) throw new WfpManagementInputError();
+    const { name, group, version } = component;
+    const packageName =
+      typeof group === "string" &&
+      group.startsWith("@") &&
+      typeof name === "string" &&
+      !name.includes("/")
+        ? `${group}/${name}`
+        : name;
+    if (typeof packageName === "string" && Object.hasOwn(FRAMEWORK_VERSION_POLICY, packageName)) {
+      if (frameworkVersionVerdict(packageName, version) !== "admitted")
+        throw new WfpManagementInputError();
+      required.delete(packageName);
+    }
+    if (Array.isArray(component["components"])) pending.push(...component["components"]);
+  }
+  if (required.size > 0) throw new WfpManagementInputError();
 }
 
 function containsControlCharacter(value: string): boolean {
@@ -4010,6 +4121,23 @@ async function hexDigest(body: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(result), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+const SOCKET_SCAN_CHUNK_BYTES = 512 * 1024;
+const SOCKET_SCAN_OVERLAP_BYTES = 256;
+
+function moduleImportsSocketPrimitive(body: Uint8Array): boolean {
+  const decoder = new TextDecoder();
+  if (body.byteLength <= SOCKET_SCAN_CHUNK_BYTES) {
+    return importsSocketPrimitive(decoder.decode(body));
+  }
+  const step = SOCKET_SCAN_CHUNK_BYTES - SOCKET_SCAN_OVERLAP_BYTES;
+  for (let offset = 0; offset < body.byteLength; offset += step) {
+    const end = Math.min(body.byteLength, offset + SOCKET_SCAN_CHUNK_BYTES);
+    if (importsSocketPrimitive(decoder.decode(body.subarray(offset, end)))) return true;
+    if (end >= body.byteLength) break;
+  }
+  return false;
+}
+
 /**
  * The upload boundary digests the exact upload content, so a customer cannot predict it while
  * choosing their bytes. A body that still contains it gets the next counter, and the upload fails
@@ -4020,15 +4148,14 @@ async function multipartBoundary(
   modules: readonly Readonly<{ name: string; contentType: string; body: Uint8Array }>[],
 ): Promise<string> {
   const encoder = new TextEncoder();
-  const content = [
-    encoder.encode(metadataJson),
-    ...modules.flatMap((module) => [
-      encoder.encode(`${module.name}\n${module.contentType}\n`),
-      module.body,
-    ]),
-  ];
+  const moduleDigests = await Promise.all(
+    modules.map(
+      async (module) => `${module.name}\n${module.contentType}\n${await hexDigest(module.body)}\n`,
+    ),
+  );
+  const baseSeed = `${metadataJson}\n${moduleDigests.join("")}`;
   for (let attempt = 0; attempt < MULTIPART_BOUNDARY_ATTEMPTS; attempt += 1) {
-    const digestHex = await hexDigest(concatBytes(encoder.encode(`${attempt}\n`), ...content));
+    const digestHex = await hexDigest(encoder.encode(`${attempt}\n${baseSeed}`));
     const boundary = `ohmyhost-${digestHex.slice(0, 32)}`;
     const marker = encoder.encode(`--${boundary}`);
     if (modules.every((module) => !containsBytes(module.body, marker))) return boundary;
@@ -4037,8 +4164,23 @@ async function multipartBoundary(
 }
 
 function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
-  for (let start = 0; start + needle.byteLength <= haystack.byteLength; start += 1) {
-    if (needle.every((byte, offset) => haystack[start + offset] === byte)) return true;
+  const needleLength = needle.byteLength;
+  const first = needle[0];
+  if (first === undefined || needleLength > haystack.byteLength) return false;
+  const lastStart = haystack.byteLength - needleLength;
+  for (
+    let pos = haystack.indexOf(first, 0);
+    pos !== -1 && pos <= lastStart;
+    pos = haystack.indexOf(first, pos + 1)
+  ) {
+    let matched = true;
+    for (let offset = 1; offset < needleLength; offset += 1) {
+      if (haystack[pos + offset] !== needle[offset]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
   }
   return false;
 }

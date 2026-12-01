@@ -26,6 +26,7 @@ it("uses the pinned engine with PostgreSQL and emits an application-owned reset 
         schema,
         canonicalOrigin: origin,
         applicationName: "Test App",
+        allowedRedirectPaths: ["/login", "/reset-password", "/accept-invitation", "/"],
         secret: "test-secret-at-least-32-characters-long",
         sendMail: async (message) => {
           messages.push(message);
@@ -49,7 +50,14 @@ it("uses the pinned engine with PostgreSQL and emits an application-owned reset 
     expect((await request("/sign-in/email", { email, password })).status).not.toBe(200);
     const verification = messages.find((message) => message.kind === "verification");
     if (!verification) throw new Error("verification mail missing");
-    const verify = await current.handle(new Request(verification.url, { headers: { origin } }));
+    expect(new URL(verification.url).searchParams.get("callbackURL")).toBe("/login");
+    expect((await request("/send-verification-email", { email, callbackURL: "/" })).status).toBe(
+      200,
+    );
+    const rootVerification = messages.at(-1);
+    if (!rootVerification) throw new Error("root verification mail missing");
+    expect(new URL(rootVerification.url).searchParams.get("callbackURL")).toBe("/");
+    const verify = await current.handle(new Request(rootVerification.url, { headers: { origin } }));
     expect(verify.status).toBeLessThan(400);
     expect(verify.headers.getSetCookie()).toHaveLength(0);
     const login = await request("/sign-in/email", { email, password });

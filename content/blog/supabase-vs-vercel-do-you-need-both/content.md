@@ -46,7 +46,7 @@ The portfolio builder's fifth app has a dozen users and a database that wakes up
 
 ## When one balance replaces both
 
-ohmyho.st is hosting for vibe-coded apps. Your coding agent deploys a Next.js, Vite/React or TanStack Start repository from GitHub through MCP tools (`deployment_plan`, then `deployment_create` once you confirm), and every project gets managed Postgres, a Dev host and a Prod host on a three-words.check.omh.st address and, on Paid, a custom domain and sender mail, both of which use credits. All of it is metered from one organization balance. There is no per-project base fee and no deploy dashboard; the portal at app.ohmyho.st shows projects, credits, budgets and API tokens.
+ohmyho.st is hosting for vibe-coded apps. Your coding agent deploys a Next.js, Vite/React or TanStack Start repository from GitHub through MCP tools (`deployment_plan`, then `deployment_create` once you confirm), and Free and Paid can use managed Postgres, a private live preview and live site hosting. Paid also offers a deployed Dev site, custom domains and sender mail. All of it is metered from one organization balance. There is no per-project base fee and no deploy dashboard; the portal at app.ohmyho.st shows projects, credits, budgets and API tokens.
 
 The plans are short. Free grants {{ number plan.freeCredits }} credits per UTC month. Paid is {{ usd plan.paidUsd }} a month for {{ number plan.paidCredits }} credits per period; those expire at period end, while top-ups at {{ number plan.topUpPerUsd }} credits per dollar never expire. One credit is {{ usd plan.usdPerCredit }} of credit value.
 
@@ -78,7 +78,7 @@ Be honest about the other direction.
 
 **You have one busy app, not many quiet ones.** A single busy production app with millions of requests, hundreds of active database hours, a linked domain and sender mail is about {{ credits workload.busyApp }} a month, roughly {{ usdValue workload.busyApp }} of credit value bought as top-ups. Vercel Pro and Supabase Pro at {{ usd scenario.vercelSupabase }} may well come out cheaper there, before their overages. Metering favors the quiet portfolio; reserved capacity favors the steady product.
 
-**You want previews and a dashboard.** Vercel builds a preview for every branch and lets viewers in for free. ohmyho.st gives each project a Dev host and a Prod host, promotes Dev to Prod through `promotion_plan` and `promotion_execute`, and has no per-branch previews. Deploys go through the agent, not through a web UI.
+**You want previews and a dashboard.** Vercel builds a preview for every branch and lets viewers in for free. ohmyho.st gives Free and Paid projects a private live preview that follows the saved version. Paid workspaces can deploy a Dev site and promote its artifact to the live site through `promotion_plan` and `promotion_execute`. Deploys go through the agent, not through a web UI.
 
 **Your framework is not on the list.** Supported today: Next.js, Vite/React and TanStack Start, deployed from a GitHub repository you authorize. No containers, no other deployment source. SvelteKit, Nuxt, Astro or a Dockerfile do not run here yet; Vercel runs most of them.
 

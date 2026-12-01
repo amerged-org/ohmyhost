@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { createServer, connect, type Server, type Socket } from "node:net";
 import { expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({
@@ -76,11 +77,11 @@ it("serves the first query when the endpoint answers the startup 6 s after the c
   const db = await startTestPostgres();
   const lane = await laneThrough(db.pool.options.connectionString as string, 6_000);
   try {
-    const started = Date.now();
+    const started = performance.now();
     await expect(
       lane.service.query({ text: "SELECT 1::int AS ready", values: [] }),
     ).resolves.toMatchObject({ rows: [{ ready: 1 }] });
-    expect(Date.now() - started).toBeGreaterThanOrEqual(6_000);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(6_000);
   } finally {
     await lane.close();
     await db.stop();
@@ -91,7 +92,7 @@ it("still fails an unreachable endpoint within 10 s and keeps the lane queue bou
   const db = await startTestPostgres();
   const lane = await laneThrough(db.pool.options.connectionString as string, null);
   try {
-    const started = Date.now();
+    const started = performance.now();
     const first = lane.service.query({ text: "SELECT 1::int AS ready", values: [] }).then(
       () => null,
       (error: unknown) => error,
@@ -102,11 +103,11 @@ it("still fails an unreachable endpoint within 10 s and keeps the lane queue bou
     // order even if the event loop stalls briefly.
     await new Promise((done) => setTimeout(done, 2_000));
     // One lane connection is connecting; 32 more requests may wait for it, the next is refused.
-    const queuedAt = Date.now();
+    const queuedAt = performance.now();
     const queued = Array.from({ length: 32 }, () =>
       lane.service.query({ text: "SELECT 1", values: [] }).then(
-        () => ({ error: null, elapsed: Date.now() - queuedAt }),
-        (error: unknown) => ({ error, elapsed: Date.now() - queuedAt }),
+        () => ({ error: null, elapsed: performance.now() - queuedAt }),
+        (error: unknown) => ({ error, elapsed: performance.now() - queuedAt }),
       ),
     );
     await new Promise((done) => setTimeout(done, 100));
@@ -116,7 +117,7 @@ it("still fails an unreachable endpoint within 10 s and keeps the lane queue bou
     );
     expect(databaseFailureReason(refused)).toBe("busy");
     const failure = await first;
-    const failedAt = Date.now();
+    const failedAt = performance.now();
     const elapsed = failedAt - started;
     expect(failure).toBeInstanceOf(Error);
     expect(databaseFailureReason(failure)).toBe("connect_timeout");
@@ -134,9 +135,9 @@ it("still fails an unreachable endpoint within 10 s and keeps the lane queue bou
     expect([lane.pool.totalCount, lane.pool.waitingCount]).toEqual([1, 0]);
     // That attempt began when the first one failed and ends at its own 10 s connect bound, so the
     // lane is empty within that bound plus the 2 s tolerance used above, before PostgreSQL stops.
-    while (lane.pool.totalCount > 0 && Date.now() < failedAt + 12_000)
+    while (lane.pool.totalCount > 0 && performance.now() < failedAt + 12_000)
       await new Promise((done) => setTimeout(done, 25));
-    const drained = Date.now() - failedAt;
+    const drained = performance.now() - failedAt;
     expect([lane.pool.totalCount, lane.pool.waitingCount]).toEqual([0, 0]);
     expect(drained).toBeGreaterThanOrEqual(9_900);
   } finally {
@@ -155,11 +156,11 @@ it("ends a pooled statement at the 10 s server statement timeout and keeps the l
         values: [],
       }),
     ).resolves.toMatchObject({ rows: [{ limit: "10s" }] });
-    const started = Date.now();
+    const started = performance.now();
     await expect(
       lane.service.query({ text: "SELECT pg_sleep(11)", values: [] }),
     ).rejects.toMatchObject({ code: "57014" });
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect(elapsed).toBeGreaterThanOrEqual(9_900);
     expect(elapsed).toBeLessThan(12_000);
     await expect(

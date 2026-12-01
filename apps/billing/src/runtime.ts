@@ -30,11 +30,11 @@ export interface BillingProvider
     organizationId: string;
     requestId: string;
   }): Promise<{ customerId: string } | null>;
-  hasPaidPurchase(input: {
+  paidCheckoutStatus(input: {
     organizationId: string;
     customerId: string;
     checkoutId: string;
-  }): Promise<boolean>;
+  }): Promise<"blocked" | "first" | "returning" | "unverified">;
   createPortal(input: {
     organizationId: string;
     customerId: string;
@@ -240,7 +240,20 @@ export function createBillingRuntime(dependencies: {
         const granted = await persistence.grantPayment({
           organizationId: quote.organizationId,
           payment: invoice
-            ? { kind: "invoice", invoice, endedAt: currentInvoice?.subscriptionEndedAt ?? null }
+            ? {
+                kind: "invoice",
+                invoice,
+                endedAt: currentInvoice?.subscriptionEndedAt ?? null,
+                ...(invoice.initialSubscriptionInvoice &&
+                invoice.mode === "live" &&
+                invoice.currency === "usd" &&
+                !reversals.items.some(
+                  (item) => item.status === "pending" || item.status === "succeeded",
+                ) &&
+                reversals.disputes.length === 0
+                  ? { firstPaidCheckoutId: quote.checkoutId }
+                  : {}),
+              }
             : {
                 kind: "topup",
                 paymentIntentId,
@@ -371,15 +384,29 @@ export function createBillingRuntime(dependencies: {
       // The same request again finds the Session it created: nothing is created twice.
       const existing = await provider.recoverCheckout(quote);
       if (existing) return observe(quote, existing);
-      if (
-        input.offer === "paid" &&
-        (await provider.hasPaidPurchase({
+      if (input.offer === "paid") {
+        const status = await provider.paidCheckoutStatus({
           organizationId: input.organizationId,
           customerId: quote.customerId,
           checkoutId,
-        }))
-      )
-        throw new Error("billing_paid_purchase_exists");
+        });
+        if (status === "blocked") throw new Error("billing_paid_purchase_exists");
+        if (
+          status === "first" &&
+          quote.mode === "live" &&
+          /^user:user_[A-Za-z0-9_]{1,123}$/u.test(input.actorId)
+        ) {
+          try {
+            await persistence.recordPaidCheckoutActor({
+              organizationId: input.organizationId,
+              userId: input.actorId.slice(5),
+              checkoutId,
+            });
+          } catch {
+            console.warn("paid_conversion_checkout_record_unavailable");
+          }
+        }
+      }
       return observe(quote, await provider.createCheckout(quote));
     },
     async syncCheckout(input: { organizationId: string; checkoutId: string }) {

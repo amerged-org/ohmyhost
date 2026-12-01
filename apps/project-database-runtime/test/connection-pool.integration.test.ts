@@ -3,7 +3,7 @@ import { chmod, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { Pool, type PoolClient } from "pg";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({
   // eslint-disable-next-line @typescript-eslint/no-extraneous-class
   RpcTarget: class {},
@@ -21,7 +21,7 @@ vi.mock("cloudflare:workers", () => ({
   },
 }));
 import { ProjectDatabaseEnvironment } from "../src/worker-service.js";
-import { startTestPostgres } from "../../control-api/test/postgres.js";
+import { startTestPostgres, type TestPostgres } from "../../control-api/test/postgres.js";
 import { DatabaseLanePool, pooledClientDependencies } from "../src/connection-pool.js";
 import {
   connectBoundedProjectDatabase,
@@ -30,75 +30,92 @@ import {
 } from "../src/service.js";
 import type { DatabaseBindingScope } from "../src/registry.js";
 
-it("absorbs late backend errors throughout forced pooled termination and discards rejected cleanup", async () => {
-  const db = await startTestPostgres();
-  const pool = new Pool({ ...db.pool.options, max: 1 });
-  pool.on("error", () => undefined);
-  let active: ProjectDatabaseClient | undefined;
-  try {
+describe("forced pooled termination", () => {
+  let db: TestPostgres;
+  let pool: Pool;
+
+  beforeAll(async () => {
+    db = await startTestPostgres();
+    pool = new Pool({ ...db.pool.options, max: 1 });
+    pool.on("error", () => undefined);
     await db.pool.query("CREATE TABLE pool_termination_writes(value int)");
-    for (const rejectEnd of [false, true]) {
-      let leased: PoolClient | undefined;
-      pool.once("acquire", (client: PoolClient) => {
-        leased = client;
-      });
-      const client = pooledClientDependencies(pool).createClient({});
-      active = client;
-      const applicationError = vi.fn();
-      client.on?.("error", applicationError);
-      await client.connect();
-      await client.query({ text: "BEGIN", values: [] });
-      await client.query({ text: "INSERT INTO pool_termination_writes VALUES(1)", values: [] });
-      const backend = await client.query({ text: "SELECT pg_backend_pid() AS pid", values: [] });
-      if (!leased) throw new Error("Expected a real leased PostgreSQL client");
-      const held = leased as PoolClient & { end(): Promise<void> };
-      const release = vi.spyOn(held, "release");
-      const realEnd = held.end.bind(held);
-      let resumeEnd!: () => void;
-      const paused = new Promise<void>((resolve) => {
-        resumeEnd = resolve;
-      });
-      // Only defer transport completion; acquisition, transactions and pool release remain real.
-      vi.spyOn(held, "end").mockImplementationOnce(async () => {
-        await paused;
-        if (rejectEnd) throw new Error("simulated cleanup failure");
-        await realEnd();
-      });
-      const ending = client.terminate?.();
-      const outcome = rejectEnd
-        ? expect(ending).rejects.toThrow("simulated cleanup failure")
-        : expect(ending).resolves.toBeUndefined();
-      try {
-        expect(release).not.toHaveBeenCalled();
-        expect(() =>
-          held.emit(
-            "error",
-            Object.assign(new Error("terminating connection due to idle-in-transaction timeout"), {
-              severity: "FATAL",
-              code: "25P03",
-            }),
-          ),
-        ).not.toThrow();
-        expect(applicationError).not.toHaveBeenCalled();
-      } finally {
-        resumeEnd();
-        await outcome;
-      }
-      expect(release).toHaveBeenCalledExactlyOnceWith(true);
-      expect(held.listeners("error")).not.toContain(applicationError);
-      await client.terminate?.();
-      await expect(client.query({ text: "SELECT 1", values: [] })).rejects.toThrow(
-        "project_database_connection_closed",
-      );
-      const replacement = await pool.query("SELECT pg_backend_pid() AS pid");
-      expect(replacement.rows).not.toEqual(backend.rows);
-      expect((await db.pool.query("SELECT * FROM pool_termination_writes")).rows).toEqual([]);
+  }, 60_000);
+
+  afterAll(async () => {
+    try {
+      await pool?.end();
+    } finally {
+      await db?.stop();
     }
-  } finally {
-    await active?.terminate?.();
-    await pool.end();
-    await db.stop();
-  }
+  }, 60_000);
+
+  it("absorbs late backend errors throughout forced pooled termination and discards rejected cleanup", async () => {
+    let active: ProjectDatabaseClient | undefined;
+    try {
+      for (const rejectEnd of [false, true]) {
+        let leased: PoolClient | undefined;
+        pool.once("acquire", (client: PoolClient) => {
+          leased = client;
+        });
+        const client = pooledClientDependencies(pool).createClient({});
+        active = client;
+        const applicationError = vi.fn();
+        client.on?.("error", applicationError);
+        await client.connect();
+        await client.query({ text: "BEGIN", values: [] });
+        await client.query({ text: "INSERT INTO pool_termination_writes VALUES(1)", values: [] });
+        const backend = await client.query({ text: "SELECT pg_backend_pid() AS pid", values: [] });
+        if (!leased) throw new Error("Expected a real leased PostgreSQL client");
+        const held = leased as PoolClient & { end(): Promise<void> };
+        const release = vi.spyOn(held, "release");
+        const realEnd = held.end.bind(held);
+        let resumeEnd!: () => void;
+        const paused = new Promise<void>((resolve) => {
+          resumeEnd = resolve;
+        });
+        // Only defer transport completion; acquisition, transactions and pool release remain real.
+        vi.spyOn(held, "end").mockImplementationOnce(async () => {
+          await paused;
+          if (rejectEnd) throw new Error("simulated cleanup failure");
+          await realEnd();
+        });
+        const ending = client.terminate?.();
+        const outcome = rejectEnd
+          ? expect(ending).rejects.toThrow("simulated cleanup failure")
+          : expect(ending).resolves.toBeUndefined();
+        try {
+          expect(release).not.toHaveBeenCalled();
+          expect(() =>
+            held.emit(
+              "error",
+              Object.assign(
+                new Error("terminating connection due to idle-in-transaction timeout"),
+                {
+                  severity: "FATAL",
+                  code: "25P03",
+                },
+              ),
+            ),
+          ).not.toThrow();
+          expect(applicationError).not.toHaveBeenCalled();
+        } finally {
+          resumeEnd();
+          await outcome;
+        }
+        expect(release).toHaveBeenCalledExactlyOnceWith(true);
+        expect(held.listeners("error")).not.toContain(applicationError);
+        await client.terminate?.();
+        await expect(client.query({ text: "SELECT 1", values: [] })).rejects.toThrow(
+          "project_database_connection_closed",
+        );
+        const replacement = await pool.query("SELECT pg_backend_pid() AS pid");
+        expect(replacement.rows).not.toEqual(backend.rows);
+        expect((await db.pool.query("SELECT * FROM pool_termination_writes")).rows).toEqual([]);
+      }
+    } finally {
+      await active?.terminate?.();
+    }
+  });
 });
 
 it("guards raw leased clients against late backend errors while a database lane is invalidated", async () => {
@@ -474,7 +491,7 @@ it("reuses verified TLS sockets, bounds queues, and interrupts held and queued w
   }
 });
 
-it("returns a pooled session to the platform statement timeout when a query changed it before the session was released", async () => {
+it("clears temporary objects, prepared statements, and changed settings before the next pooled lease", async () => {
   const db = await startTestPostgres();
   const pool = new Pool({ ...db.pool.options, max: 1, statement_timeout: 10_000 });
   pool.on("error", () => undefined);
@@ -483,6 +500,8 @@ it("returns a pooled session to the platform statement timeout when a query chan
     await first.connect();
     await first.query({ text: "SET statement_timeout = 0", values: [] });
     await first.query({ text: "SET transaction_timeout = 0", values: [] });
+    await first.query({ text: "CREATE TEMP TABLE lease_fixture(value int)", values: [] });
+    await first.query({ text: "PREPARE lease_fixture AS SELECT 1", values: [] });
     await first.end();
 
     const second = pooledClientDependencies(pool).createClient({});
@@ -491,8 +510,14 @@ it("returns a pooled session to the platform statement timeout when a query chan
       text: "SELECT current_setting('statement_timeout') AS statement, current_setting('transaction_timeout') AS transaction",
       values: [],
     });
+    const sessionObjects = await second.query({
+      text: `SELECT to_regclass('pg_temp.lease_fixture') AS temporary_table,
+        EXISTS (SELECT 1 FROM pg_prepared_statements WHERE name = 'lease_fixture') AS prepared`,
+      values: [],
+    });
     await second.end();
     expect(timeouts.rows).toEqual([{ statement: "10s", transaction: "0" }]);
+    expect(sessionObjects.rows).toEqual([{ temporary_table: null, prepared: false }]);
   } finally {
     await pool.end();
     await db.stop();
@@ -515,10 +540,11 @@ it("keeps absorbing late backend errors on a session destroyed because it could 
     // Only the reset fails; the session is then destroyed and must still absorb what its backend reports afterwards.
     const realQuery = held.query.bind(held) as (...args: unknown[]) => unknown;
     vi.spyOn(held, "query").mockImplementation(((...args: unknown[]) =>
-      args[0] === "RESET ALL"
+      args[0] === "DISCARD ALL"
         ? Promise.reject(new Error("simulated reset failure"))
         : realQuery(...args)) as typeof held.query);
     await client.end();
+    expect(pool.totalCount).toBe(0);
     expect(() =>
       held.emit(
         "error",

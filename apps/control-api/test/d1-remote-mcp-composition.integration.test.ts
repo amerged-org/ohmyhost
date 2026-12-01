@@ -279,7 +279,7 @@ it("intersects signed Connect consent, workspace sender grants and browser sessi
         ohmyhost_authorization: { actions: ["projects:read", "mail-domains:read"], ...bounds },
       }),
     );
-    expect(multiPrincipal?.organizationIds).toEqual([f.organizationId, secondOrganization].sort());
+    expect(multiPrincipal?.organizationIds).toEqual([f.organizationId]);
     if (!multiPrincipal) throw new Error("Restricted principal unavailable");
     expect(
       (
@@ -598,6 +598,133 @@ it("persists composition-produced operation authority through the public route a
         operationId: accepted.id,
       }),
     ).rejects.toThrow();
+  } finally {
+    await control.dispose();
+  }
+}, 120000);
+
+it("lets a connector follow a deletion through the public routes: status while deleting, the final operation once deleted, never a write", async () => {
+  const control = await createTestControl();
+  try {
+    const f = await remoteMcpFixture(control);
+    const { createD1ProjectApplication, createD1ProjectAuthorization } = await import(
+      "../src/d1-project-application.js"
+    );
+    const { createD1ProductSurfacePort } = await import("../src/d1-product-surface.js");
+    const { createD1ProductOperationReader } = await import("../src/d1-product-operation.js");
+    const { createUlidFactory, SystemEntropy } = await import("@ohmyhost/platform");
+    const { routeDependencies } = await import("./helpers/app-routes-fixture.js");
+    const clock = { now: () => new Date() };
+    const ids = createUlidFactory({ clock, entropy: new SystemEntropy() });
+    const runtime = f.bindings
+      .CONTROL_RUNTIME as unknown as import("../src/d1-project-persistence.js").D1ProjectRuntime;
+    const defaults = routeDependencies();
+    const composition = createRemoteMcpComposition({
+      persistence: f.persistence,
+      clock,
+      origin: connect.origin,
+      issuer: connect.issuer,
+      jwks: { load: async () => f.jwks },
+      authentication: { authenticate: async () => null },
+      authorization: createD1ProjectAuthorization(runtime),
+      resolveOrganization: async () => f.organizationId,
+      dispatch: async (request) => app.fetch(request),
+    });
+    const app = createD1ProjectApplication({
+      runtime,
+      authentication: { authenticate: async () => null },
+      platform: "development",
+      clock,
+      ids,
+      applicationId: "mcp-deleting-reads-test",
+      persistenceExtras: {
+        getOperation: createD1ProductOperationReader(
+          f.store.productApi as unknown as Parameters<typeof createD1ProductOperationReader>[0],
+        ),
+      },
+      rateLimits: defaults.rateLimits,
+      reporter: defaults.reporter,
+      remote: {
+        internalAuthentication: composition.internalAuthentication,
+        remoteAuthorization: composition.remoteAuthorization,
+        remoteDelegation: composition.remoteDelegation,
+        remoteMailDomainDelegation: composition.remoteMailDomainDelegation,
+      },
+      extended: {
+        productSurface: createD1ProductSurfacePort({
+          runtime: f.store
+            .productApi as unknown as import("../src/d1-product-surface.js").D1ProductSurfaceRuntime,
+          clock,
+          ids,
+          sourceInspector: {} as never,
+          dataChanges: {} as never,
+        }),
+      },
+    });
+    const connected = await composition.authenticate(await f.connectToken());
+    if (!connected) throw new Error("Signed Connect principal unavailable");
+    const call = (path: string, init?: RequestInit) =>
+      composition.dispatch(new Request(`${connect.origin}${path}`, init), connected);
+    const setLifecycle = (state: "deleting" | "deleted") =>
+      control.core
+        .prepare(
+          "UPDATE projects SET lifecycle_state=?3 WHERE organization_id=?1 AND project_id=?2",
+        )
+        .bind(f.organizationId, f.project.projectId, state)
+        .run();
+    const statusPath = `/v1/projects/${f.project.projectId}/status`;
+    const etag = ((await (await call(statusPath)).json()) as { etag: string }).etag;
+    const rename = (key: string) =>
+      call(`/v1/projects/${f.project.projectId}/handle`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", "idempotency-key": key, "if-match": etag },
+        body: JSON.stringify({ handle: "calm-deleting-project" }),
+      });
+    // A real accepted operation of the project stands in for the deletion operation.
+    const accepted = await rename("rename-before-deleting");
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const operationId = ((await accepted.json()) as { id: string }).id;
+
+    await setLifecycle("deleting");
+    const status = await call(statusPath);
+    expect(status.status, await status.clone().text()).toBe(200);
+    expect(((await status.json()) as { lifecycle: string }).lifecycle).toBe("deleting");
+    expect((await call(`/v1/operations/${operationId}`)).status).toBe(200);
+    expect((await rename("rename-while-deleting")).status).toBe(404);
+
+    // Core ends the operation and the project in one transaction: the last answer stays readable.
+    await setLifecycle("deleted");
+    const settled = new Date(Date.now() + 1000).toISOString();
+    for (const [type, state, eventCount] of [
+      ["OperationStarted", "queued", 1],
+      ["OperationSucceeded", "running", 2],
+    ] as const)
+      await f.store.operations.transitionOperation({
+        organizationId: f.organizationId,
+        operationId,
+        expected: { state, eventCount },
+        event: {
+          eventId: newUlid(),
+          type,
+          idempotencyKey: `${type}-settle`,
+          occurredAt: settled,
+        },
+        audit: {
+          auditEventId: newUlid(),
+          projectId: f.project.projectId,
+          operationId,
+          eventType: type,
+          actorType: "system",
+          actorId: "workflow",
+          payload: {},
+          occurredAt: settled,
+        },
+      });
+    const finished = await call(`/v1/operations/${operationId}`);
+    expect(finished.status, await finished.clone().text()).toBe(200);
+    expect(((await finished.json()) as { state: string }).state).toBe("succeeded");
+    expect((await call(statusPath)).status).toBe(404);
+    expect((await rename("rename-after-deleted")).status).toBe(404);
   } finally {
     await control.dispose();
   }

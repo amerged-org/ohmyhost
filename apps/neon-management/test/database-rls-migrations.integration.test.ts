@@ -29,7 +29,7 @@ async function fixture() {
   const owner = projectSqlRoleName("00000000000000000000000003", "migration");
   const runtime = projectSqlRoleName("00000000000000000000000003", "runtime");
   await database.pool.query(
-    `CREATE ROLE ${owner} LOGIN NOBYPASSRLS; CREATE ROLE ${runtime} LOGIN NOBYPASSRLS; GRANT CREATE ON DATABASE postgres TO ${owner}; GRANT USAGE, CREATE ON SCHEMA public TO ${owner}`,
+    `CREATE ROLE ${owner} LOGIN NOBYPASSRLS; CREATE ROLE ${runtime} LOGIN NOBYPASSRLS; DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO %I', current_database(), '${owner}'); END $$; GRANT USAGE, CREATE ON SCHEMA public TO ${owner}`,
   );
   async function connect(role: string) {
     const url = new URL(String(database.pool.options.connectionString));
@@ -313,4 +313,265 @@ CREATE TABLE public.side_effect AS SELECT public.mutate_policy() AS value;`,
       ).toEqual([{ path: first.path }]);
     }
   }
+});
+
+const advisorFunctions = (verb: string, predicate: string) => `
+${verb} FUNCTION public.assert_case_advisor_assignment() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.memberships WHERE id = NEW.advisor_id AND ${predicate}) THEN
+    RAISE EXCEPTION 'Advisor required';
+  END IF;
+  RETURN NEW;
+END;
+$body$;
+${verb} FUNCTION public.prevent_membership_assignment_invalidation() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.cases WHERE advisor_id = NEW.id) AND NOT (${predicate.replace("role", "NEW.role")}) THEN
+    RAISE EXCEPTION 'Advisor still assigned';
+  END IF;
+  RETURN NEW;
+END;
+$body$;`;
+
+it("replaces both assignment functions in one migration with data and existing triggers", async () => {
+  const { migrator, port } = await fixture();
+  const baseline = migration(
+    1,
+    `
+CREATE TABLE public.memberships(id integer PRIMARY KEY, role text NOT NULL);
+CREATE TABLE public.cases(id integer PRIMARY KEY, advisor_id integer NOT NULL);
+${advisorFunctions("CREATE", "role = 'ADVISOR'")}
+CREATE TRIGGER assert_assignment BEFORE INSERT ON public.cases FOR EACH ROW
+  EXECUTE FUNCTION public.assert_case_advisor_assignment();
+CREATE TRIGGER prevent_invalidation BEFORE UPDATE ON public.memberships FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_membership_assignment_invalidation();`,
+  );
+  const replacement = migration(
+    2,
+    advisorFunctions("CREATE OR REPLACE", "role IN ('ADMIN', 'ADVISOR')"),
+  );
+  await executeExpandOnlyMigrations(port, [baseline]);
+  await migrator.query(
+    "INSERT INTO public.memberships VALUES (1, 'ADVISOR'), (2, 'ADMIN'); INSERT INTO public.cases VALUES (1, 1)",
+  );
+  await expect(migrator.query("INSERT INTO public.cases VALUES (2, 2)")).rejects.toMatchObject({
+    code: "P0001",
+  });
+  await expect(
+    migrator.query("UPDATE public.memberships SET role = 'ADMIN' WHERE id = 1"),
+  ).rejects.toMatchObject({ code: "P0001" });
+
+  const fromCatalog =
+    "SELECT oid::text FROM pg_trigger WHERE tgrelid IN ('public.cases'::regclass, 'public.memberships'::regclass) ORDER BY oid";
+  const triggers = (await migrator.query(fromCatalog)).rows;
+  await expect(executeExpandOnlyMigrations(port, [baseline, replacement])).resolves.toMatchObject({
+    appliedPaths: [replacement.path],
+    replayedPaths: [baseline.path],
+  });
+  await expect(executeExpandOnlyMigrations(port, [baseline, replacement])).resolves.toMatchObject({
+    appliedPaths: [],
+    replayedPaths: [baseline.path, replacement.path],
+  });
+  expect((await migrator.query(fromCatalog)).rows).toEqual(triggers);
+  await migrator.query(
+    "INSERT INTO public.cases VALUES (2, 2); UPDATE public.memberships SET role = 'ADMIN' WHERE id = 1",
+  );
+  await expect(
+    migrator.query("UPDATE public.memberships SET role = 'MEMBER' WHERE id = 1"),
+  ).rejects.toMatchObject({ code: "P0001" });
+  expect((await migrator.query("SELECT * FROM public.cases ORDER BY id")).rows).toEqual([
+    { id: 1, advisor_id: 1 },
+    { id: 2, advisor_id: 2 },
+  ]);
+});
+
+it("rolls back function replacements that change identity or privileges, target a foreign owner, or drop a function", async () => {
+  const { database, migrator, port } = await fixture();
+  const baseline = migration(
+    1,
+    `
+CREATE FUNCTION public.owned() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION public.owned(text) RETURNS integer LANGUAGE sql AS $$ SELECT 11 $$;
+CREATE FUNCTION public.precision_owned(float(24), interval day to second) RETURNS integer LANGUAGE sql AS $$ SELECT 12 $$;
+CREATE FUNCTION public.definer() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path TO '' AS $$ SELECT 22 $$;
+CREATE TABLE public.indexed(value integer);
+CREATE FUNCTION public.derived(value integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT value + 1 $$;
+CREATE INDEX on public.indexed(public.derived(value));
+CREATE FUNCTION public.amount_allowed(value integer) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT value >= 0 $$;
+CREATE FUNCTION public.valid_amount(value integer) RETURNS boolean LANGUAGE sql IMMUTABLE RETURN public.amount_allowed(value);
+CREATE TABLE public.payments(amount integer CHECK (public.valid_amount(amount)));
+CREATE FUNCTION foreign_app.owned() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION public.adjust() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;`,
+  );
+  await database.pool.query(
+    `CREATE SCHEMA foreign_app AUTHORIZATION ${projectSqlRoleName("00000000000000000000000003", "migration")}`,
+  );
+  await executeExpandOnlyMigrations(port, [baseline]);
+  await database.pool.query(
+    "CREATE FUNCTION public.foreign_owned() RETURNS integer LANGUAGE sql AS $$ SELECT 3 $$",
+  );
+  await migrator.query(`
+    INSERT INTO public.payments VALUES (0);
+    CREATE FUNCTION public.owned(integer) RETURNS integer LANGUAGE sql AS $$ SELECT 3 $$;
+    CREATE FUNCTION public.precision_owned(double precision, interval) RETURNS integer LANGUAGE sql AS $$ SELECT 13 $$;
+    CREATE TRIGGER external_trigger BEFORE INSERT ON public.payments FOR EACH ROW EXECUTE FUNCTION public.adjust();
+  `);
+  const changesCheck = migration(
+    2,
+    "CREATE OR REPLACE FUNCTION public.amount_allowed(value integer) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT value > 0 $$",
+  );
+  await expect(executeExpandOnlyMigrations(port, [baseline, changesCheck])).rejects.toMatchObject({
+    reason: "not_admitted",
+    path: changesCheck.path,
+  });
+  expect(
+    (await migrator.query("SELECT public.valid_amount(amount) AS valid FROM public.payments")).rows,
+  ).toEqual([{ valid: true }]);
+  const changeOwned =
+    "CREATE OR REPLACE FUNCTION public.owned() RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$;";
+  for (const [sql, reason] of [
+    [
+      "CREATE OR REPLACE FUNCTION public.owned(bigint) RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.owned(text) RETURNS bigint LANGUAGE sql AS $$ SELECT 2 $$",
+      "execution_failed",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.owned() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 2; END; $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.owned() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path TO '' AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.definer() RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.foreign_owned() RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.derived(value integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT value + 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE FUNCTION public.same_file() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$; CREATE OR REPLACE FUNCTION public.same_file() RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE TRIGGER external_trigger BEFORE INSERT ON public.payments FOR EACH ROW EXECUTE FUNCTION public.adjust()",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.owned(integer) RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION foreign_app.owned() RETURNS integer LANGUAGE sql AS $$ SELECT 2 $$",
+      "not_admitted",
+    ],
+    [
+      "CREATE OR REPLACE FUNCTION public.precision_owned(double precision, interval) RETURNS integer LANGUAGE sql AS $$ SELECT 4 $$",
+      "not_admitted",
+    ],
+    ["DROP FUNCTION public.owned()", "not_admitted"],
+  ] as const) {
+    const candidate = migration(2, `${changeOwned}\n${sql};`);
+    await expect(executeExpandOnlyMigrations(port, [baseline, candidate])).rejects.toMatchObject({
+      reason,
+      path: candidate.path,
+    });
+    expect((await migrator.query("SELECT public.owned() AS retained")).rows).toEqual([
+      { retained: 1 },
+    ]);
+    expect((await migrator.query("SELECT path FROM ohmyhost.schema_migrations")).rows).toEqual([
+      { path: baseline.path },
+    ]);
+  }
+  const exact = migration(
+    2,
+    `${changeOwned}
+    ${changeOwned}
+    CREATE OR REPLACE FUNCTION public.precision_owned(real, interval) RETURNS integer LANGUAGE sql AS $$ SELECT 14 $$;
+  `,
+  );
+  await expect(executeExpandOnlyMigrations(port, [baseline, exact])).resolves.toMatchObject({
+    appliedPaths: [exact.path],
+  });
+  expect((await migrator.query("SELECT public.owned('record') AS overload")).rows).toEqual([
+    { overload: 11 },
+  ]);
+  expect(
+    (await migrator.query("SELECT public.precision_owned(1::real, '0'::interval) AS value")).rows,
+  ).toEqual([{ value: 14 }]);
+  const createFresh = migration(
+    3,
+    `
+    CREATE FUNCTION fresh(value int, scale numeric(8,2) DEFAULT 2) RETURNS numeric LANGUAGE sql AS $$ SELECT value * scale $$;
+    CREATE TABLE public.fresh_payments(amount integer);
+    CREATE TRIGGER fresh_trigger BEFORE INSERT ON public.fresh_payments FOR EACH ROW EXECUTE FUNCTION public.adjust();
+  `,
+  );
+  const replaceFresh = migration(
+    4,
+    `
+    CREATE OR REPLACE FUNCTION public.fresh(value integer, scale numeric DEFAULT 2) RETURNS numeric LANGUAGE sql AS $$ SELECT value * scale + 1 $$;
+    CREATE OR REPLACE TRIGGER fresh_trigger AFTER INSERT ON public.fresh_payments FOR EACH ROW EXECUTE FUNCTION public.adjust();
+  `,
+  );
+  await expect(
+    executeExpandOnlyMigrations(port, [baseline, exact, createFresh, replaceFresh]),
+  ).resolves.toMatchObject({
+    appliedPaths: [createFresh.path, replaceFresh.path],
+  });
+  expect((await migrator.query("SELECT public.fresh(3) AS value")).rows).toEqual([{ value: "7" }]);
+});
+
+it("replaces existing user triggers in place or as an adjacent restricted pair", async () => {
+  const { database, migrator, port } = await fixture();
+  const baseline = migration(
+    1,
+    `
+CREATE TABLE public.values_log(value integer);
+CREATE FUNCTION public.increment() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.value := NEW.value+1; RETURN NEW; END $$;
+CREATE FUNCTION public.double_value() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.value := NEW.value*2; RETURN NEW; END $$;
+CREATE TRIGGER Ädjust BEFORE INSERT ON public.values_log FOR EACH ROW EXECUTE FUNCTION public.increment();`,
+  );
+  await executeExpandOnlyMigrations(port, [baseline]);
+  await migrator.query("INSERT INTO public.values_log VALUES (1)");
+  await database.pool.query(
+    "CREATE TABLE public.foreign_log(value integer); CREATE TRIGGER Ädjust BEFORE INSERT ON public.foreign_log FOR EACH ROW EXECUTE FUNCTION public.increment()",
+  );
+  for (const sql of [
+    "CREATE OR REPLACE TRIGGER missing BEFORE INSERT ON public.values_log FOR EACH ROW EXECUTE FUNCTION public.increment()",
+    "CREATE OR REPLACE TRIGGER Ädjust BEFORE INSERT ON public.foreign_log FOR EACH ROW EXECUTE FUNCTION public.increment()",
+    "DROP TRIGGER IF EXISTS Ädjust ON public.values_log",
+    "DROP TRIGGER IF EXISTS Ädjust ON public.values_log CASCADE; CREATE TRIGGER Ädjust BEFORE INSERT ON public.values_log FOR EACH ROW EXECUTE FUNCTION public.increment()",
+    "DROP TRIGGER IF EXISTS Ädjust ON public.values_log; CREATE TRIGGER different BEFORE INSERT ON public.values_log FOR EACH ROW EXECUTE FUNCTION public.increment()",
+  ]) {
+    const candidate = migration(2, sql);
+    await expect(executeExpandOnlyMigrations(port, [baseline, candidate])).rejects.toMatchObject({
+      reason: "not_admitted",
+      path: candidate.path,
+    });
+  }
+  const replace = migration(
+    2,
+    "CREATE OR REPLACE TRIGGER Ädjust BEFORE INSERT ON public.values_log FOR EACH ROW EXECUTE FUNCTION public.double_value();",
+  );
+  const pair = migration(
+    3,
+    "DROP TRIGGER IF EXISTS Ädjust ON public.values_log; CREATE TRIGGER Ädjust BEFORE INSERT ON public.values_log FOR EACH ROW EXECUTE FUNCTION public.increment();",
+  );
+  await executeExpandOnlyMigrations(port, [baseline, replace]);
+  await migrator.query("INSERT INTO public.values_log VALUES (5)");
+  await executeExpandOnlyMigrations(port, [baseline, replace, pair]);
+  await migrator.query("INSERT INTO public.values_log VALUES (20)");
+  expect((await migrator.query("SELECT value FROM public.values_log ORDER BY value")).rows).toEqual(
+    [{ value: 2 }, { value: 10 }, { value: 21 }],
+  );
 });

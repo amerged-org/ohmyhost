@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 
 import { runner } from "node-pg-migrate";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const executeFile = promisify(execFile);
 const migrationsDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../migrations");
@@ -29,16 +29,26 @@ const ids = {
 let postgres: Awaited<ReturnType<typeof startTestPostgres>>;
 let pool: Pool;
 
-beforeAll(async () => {
-  await resetDatabase();
-}, 60_000);
-
-afterAll(async () => {
-  await pool?.end();
-  await postgres?.stop();
-}, 60_000);
-
 describe("customer database binding cutover", () => {
+  beforeEach(async ({ onTestFinished }) => {
+    const database = await startTestPostgres();
+    postgres = database;
+    const testPool = new Pool({
+      connectionString: database.connectionString,
+      options: `-c search_path=${database.schema}`,
+    });
+    pool = testPool;
+    onTestFinished(async () => {
+      try {
+        await testPool.end();
+      } finally {
+        await database.stop();
+      }
+    }, 60_000);
+    await migrate(56);
+    await seedProject();
+  }, 60_000);
+
   it("rewrites Better Auth plans, preserves exact no-auth plans, and enforces the new binding", async () => {
     await insertPlan(ids.oldPlan, betterAuthPlan("HYPERDRIVE"));
     await insertPlan(ids.nonePlan, noAuthPlan());
@@ -97,7 +107,6 @@ describe("customer database binding cutover", () => {
   });
 
   it("aborts before partial mutation when any persisted auth requirement is forged", async () => {
-    await resetDatabase();
     await insertPlan(ids.oldPlan, betterAuthPlan("HYPERDRIVE"));
     await insertPlan(ids.nonePlan, noAuthPlan());
     await pool.query(
@@ -142,18 +151,6 @@ describe("customer database binding cutover", () => {
     ).resolves.toMatchObject({ rowCount: 0 });
   });
 });
-
-async function resetDatabase(): Promise<void> {
-  await pool?.end();
-  await postgres?.stop();
-  postgres = await startTestPostgres();
-  pool = new Pool({
-    connectionString: postgres.connectionString,
-    options: `-c search_path=${postgres.schema}`,
-  });
-  await migrate(56);
-  await seedProject();
-}
 
 async function seedProject(): Promise<void> {
   const client = await pool.connect();
@@ -338,7 +335,7 @@ async function startTestPostgres(): Promise<{
       "-l",
       resolve(directory, "postgres.log"),
       "-o",
-      `-p ${String(port)} -h 127.0.0.1 -k ''`,
+      `-F -p ${String(port)} -h 127.0.0.1 -k ''`,
       "start",
     ]);
     const schema = `database_binding_${process.pid}_${Date.now()}`;

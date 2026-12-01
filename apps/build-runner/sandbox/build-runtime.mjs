@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { Buffer } from "node:buffer";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -7,9 +9,12 @@ import process from "node:process";
 import { TextDecoder } from "node:util";
 import { URL, fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
-import { parse as parseJavaScript } from "acorn";
+import { parse as parseJavaScript, tokenizer } from "acorn";
 import { parse as parseApplicationJavaScript, parseExpression } from "@babel/parser";
 import { initSync, parse as parseModuleSpecifiers } from "es-module-lexer";
+import { isMap, isScalar, parseDocument, visit } from "yaml";
+import { parse as parseJsonc } from "jsonc-parser";
+import { parse as parseToml } from "smol-toml";
 import { parseBrowserPolicy } from "../../../packages/contracts/src/browser-capabilities.ts";
 import { managedCustomerAuthAdmissionIssue } from "../../../packages/contracts/src/customer-auth-admission.ts";
 import { isCustomerEgressOrigin } from "../../../packages/contracts/src/egress-origin.ts";
@@ -25,7 +30,8 @@ import {
 initSync();
 
 const FRAMEWORK_PLAN_SCHEMA_VERSION = "ohmyhost.framework-plan/v5";
-const MAXIMUM_NEXT_WRANGLER_SOURCE_MAP_BYTES = 24 * 1024 * 1024;
+const MAXIMUM_NEXTJS_MODULE_BYTES = 25 * 1024 * 1024;
+const MAXIMUM_NEXT_WRANGLER_SOURCE_MAP_BYTES = 64 * 1024 * 1024;
 const MAXIMUM_NEXT_WRANGLER_METAFILE_BYTES = 8 * 1024 * 1024;
 const MAXIMUM_MIGRATION_FILES = 128;
 const MAXIMUM_MIGRATION_FILE_BYTES = 256 * 1024;
@@ -96,6 +102,8 @@ const RESERVED_BUILD_PATHS = Object.freeze([
   ".ohmyhost-worker",
 ]);
 const TANSTACK_PLATFORM_CONFIG_NAME = ".ohmyhost-tanstack-wrangler.jsonc";
+const TANSTACK_DEFAULT_ENTRY = "virtual:tanstack-start-server-entry";
+const TANSTACK_WRANGLER_SOURCE_CONFIGS = ["wrangler.jsonc", "wrangler.json", "wrangler.toml"];
 const FUNCTIONS_PLATFORM_CONFIG_NAME = ".ohmyhost-functions-wrangler.jsonc";
 const FUNCTIONS_PLATFORM_ENTRY_NAME = ".ohmyhost-functions-entry.ts";
 const FUNCTIONS_OUTPUT_DIRECTORY = ".ohmyhost/functions";
@@ -230,6 +238,20 @@ const TANSTACK_EMPTY_GENERATED_CAPABILITY_FIELDS = Object.freeze([
   "logfwdr",
   "python_modules",
 ]);
+const TANSTACK_UNSUPPORTED_GENERATED_FIELDS = Object.freeze([
+  "account_id",
+  "build",
+  "env",
+  "observability",
+  "placement",
+  "preview_urls",
+  "route",
+  "routes",
+  "unsafe",
+  "upload_source_maps",
+  "workers_dev",
+  "zone_id",
+]);
 const TANSTACK_EMPTY_ARRAY_FIELDS = new Set([
   "workflows",
   "migrations",
@@ -284,16 +306,35 @@ export class PackagingLimitError extends Error {
   }
 }
 
+class TanStackWranglerFieldRefusal extends Error {
+  constructor(detail) {
+    super(`dist/server/wrangler.json ${detail}. Check the Cloudflare Vite build configuration.`);
+  }
+}
+
 /** The customer-safe packaging line of a recognized failure, without customer source or errors. */
 export function packagingFailureLine(error) {
-  if (error instanceof PackagingLimitError) return `${PACKAGING_LINE_PREFIX}${error.message}`;
+  if (error instanceof PackagingLimitError || error instanceof TanStackWranglerFieldRefusal)
+    return `${PACKAGING_LINE_PREFIX}${error.message}`;
   const messages = {
     "TanStack Worker output is invalid":
       "the TanStack Worker output is invalid or incompatible; check the TanStack and Cloudflare Vite build configuration and deploy again",
-    "generated Worker config capability is invalid":
-      "the TanStack Worker output declares an unsupported Cloudflare capability; remove it from the build configuration and deploy again",
-    "generated Worker config metadata is invalid":
-      "the TanStack Worker output has unsupported generated metadata; check the Cloudflare Vite build configuration and deploy again",
+    "TanStack Worker redirect is invalid":
+      ".wrangler/deploy/config.json must point to dist/server/wrangler.json with no auxiliary Workers. Check the Cloudflare Vite build configuration.",
+    "TanStack generated Worker config layout is invalid":
+      "dist/server/wrangler.json must describe index.js and ../client with the platform compatibility settings and ES module rules. Check the Cloudflare Vite build configuration.",
+    "TanStack Worker module inventory is invalid":
+      "dist/server must contain index.js with at most 1,000 JavaScript modules and no alternate server.js or Python modules. Check the TanStack and Cloudflare Vite build configuration.",
+    "TanStack Wrangler main is invalid":
+      "TanStack Wrangler main must name an existing Worker source file inside the application root. Check the Wrangler file and commit the entry before deploying again.",
+    "TanStack generated k2 is invalid":
+      "dist/server/wrangler.json k2 must be an empty array when present. Remove the unsupported binding from the Cloudflare Vite build configuration.",
+    "generated asset exclusion evidence is invalid":
+      "dist/client/.assetsignore must be generated by the Cloudflare Vite plugin and exclude wrangler.json and .dev.vars. Check the Cloudflare Vite build configuration.",
+    "generated Worker config is unsafe":
+      "dist/server/wrangler.json must be a regular file generated by the Cloudflare Vite build.",
+    "TanStack Worker redirect is unsafe":
+      ".wrangler/deploy/config.json must be a regular file generated by the Cloudflare Vite build.",
     "TanStack Worker source maps are unsupported":
       "the TanStack Worker output contains source maps; set environments.ssr.build.sourcemap to false in the Vite configuration and deploy again",
     "compiled output contains a non-root framework asset prefix":
@@ -314,21 +355,294 @@ export class FrameworkVersionRefusal extends Error {
   }
 }
 
+const INSTALL_OUTPUT_READ_BYTES = 64 * 1024;
+const INSTALL_PACKAGE_NAME =
+  "(?:@[a-z0-9][a-z0-9._~-]{0,213}(?:/|%2[fF]))?[a-z0-9][a-z0-9._~-]{0,213}";
+const INSTALL_VERSION_RANGE = "[0-9A-Za-z.*~^<>=|+ -]{1,128}?";
+const PNPM_DRIFT = /^[^\S\r\n]*ERR_PNPM_OUTDATED_LOCKFILE(?:[^\S\r\n]|$)/mu;
+const DEPENDENCY_GROUPS = ["dependencies", "devDependencies", "optionalDependencies"];
+
+export function diagnoseInstallOutput(manager, output) {
+  const text = String(output)
+    .slice(-INSTALL_OUTPUT_READ_BYTES)
+    .replace(TERMINAL_ESCAPE_PATTERN, "");
+  const missing = [
+    new RegExp(`ERR_PNPM_FETCH_404\\s+GET https://[^/\\s]+/(${INSTALL_PACKAGE_NAME}):`, "u"),
+    new RegExp(`npm error 404 Not Found - GET https://[^/\\s]+/(${INSTALL_PACKAGE_NAME}) -`, "u"),
+  ]
+    .map((pattern) => pattern.exec(text)?.[1])
+    .find((name) => name !== undefined);
+  if (missing !== undefined) {
+    return { kind: "package_not_found", package: missing.replace(/%2[fF]/u, "/") };
+  }
+  const range = [
+    new RegExp(
+      `ERR_PNPM_NO_MATCHING_VERSION\\s+No matching version found for (${INSTALL_PACKAGE_NAME})@(${INSTALL_VERSION_RANGE}) while`,
+      "u",
+    ),
+    new RegExp(
+      `^npm error notarget No matching version found for (${INSTALL_PACKAGE_NAME})@(${INSTALL_VERSION_RANGE})\\.[ \\t]*\\r?$`,
+      "mu",
+    ),
+  ]
+    .map((pattern) => pattern.exec(text))
+    .find((match) => match !== null && match !== undefined);
+  if (range) return { kind: "version_not_found", package: range[1], range: range[2] };
+  const outdated = {
+    pnpm: PNPM_DRIFT,
+    npm: /`npm ci` can only install packages when your package\.json and package-lock\.json or npm-shrinkwrap\.json are in sync/u,
+    yarn: /YN0028/u,
+    bun: /lockfile had changes, but lockfile is frozen/u,
+  }[manager];
+  return { kind: outdated?.test(text) ? "lockfile_outdated" : "failed" };
+}
+
+export function installFailureLine(manager, diagnosis) {
+  if (diagnosis.kind === "package_not_found") {
+    return `ohmyho.st build: the package "${diagnosis.package}" is not in the npm registry. Correct its name in package.json and save again.`;
+  }
+  if (diagnosis.kind === "version_not_found") {
+    return `ohmyho.st build: no version of "${diagnosis.package}" matches "${diagnosis.range}" on npm. Write a version that exists in package.json and save again.`;
+  }
+  if (diagnosis.kind === "lockfile_outdated" && manager !== "pnpm") {
+    return "This app's lockfile no longer matches package.json. ohmyho.st updates lockfiles only for pnpm apps. Run this app's package manager locally and commit the updated lockfile.";
+  }
+  return null;
+}
+
+function pnpmLockfileEntries(bytes) {
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const document = parseDocument(text, { prettyErrors: false, uniqueKeys: false });
+  if (
+    document.errors.length ||
+    document.warnings.length ||
+    document.get("lockfileVersion") !== "9.0"
+  )
+    throw new Error("unsupported pnpm lockfile");
+  visit(document, {
+    Alias() {
+      throw new Error("unsupported pnpm lockfile alias");
+    },
+    Map(_, map) {
+      const keys = new Set();
+      for (const { key } of map.items) {
+        if (!isScalar(key) || typeof key.value !== "string" || keys.has(key.value))
+          throw new Error("unsupported pnpm lockfile key");
+        keys.add(key.value);
+      }
+    },
+  });
+  return {
+    entries(node = document.contents) {
+      if (node === null) return new Map();
+      if (!isMap(node)) throw new Error("expected pnpm lockfile mapping");
+      return new Map(
+        node.items.map(({ key, value }) => [
+          key.value,
+          { value, bytes: text.slice(key.range[0], value?.range[2] ?? key.range[2]) },
+        ]),
+      );
+    },
+  };
+}
+
+function pnpmLockfileUpdateAllowed(before, after, manifest) {
+  const oldLock = pnpmLockfileEntries(before);
+  const newLock = pnpmLockfileEntries(after);
+  const oldRoot = oldLock.entries();
+  const newRoot = newLock.entries();
+  const preserved = (oldEntries, newEntries) =>
+    [...oldEntries].every(([key, entry]) => entry.bytes === newEntries.get(key)?.bytes);
+  // Compare both the package metadata and the resolved dependency edges.
+  for (const section of ["packages", "snapshots"]) {
+    if (
+      !preserved(
+        oldLock.entries(oldRoot.get(section)?.value ?? null),
+        newLock.entries(newRoot.get(section)?.value ?? null),
+      )
+    )
+      return false;
+    oldRoot.delete(section);
+    newRoot.delete(section);
+  }
+  const oldImporters = oldLock.entries(oldRoot.get("importers")?.value ?? null);
+  const newImporters = newLock.entries(newRoot.get("importers")?.value ?? null);
+  const oldImporter = oldImporters.get(".");
+  const newImporter = newImporters.get(".");
+  if (!oldImporter || !newImporter) return false;
+  oldImporters.delete(".");
+  newImporters.delete(".");
+  oldRoot.delete("importers");
+  newRoot.delete("importers");
+  if (
+    oldRoot.size !== newRoot.size ||
+    !preserved(oldRoot, newRoot) ||
+    oldImporters.size !== newImporters.size ||
+    !preserved(oldImporters, newImporters)
+  )
+    return false;
+
+  const oldDirect = oldLock.entries(oldImporter.value);
+  const newDirect = newLock.entries(newImporter.value);
+  let changed = false;
+  for (const group of DEPENDENCY_GROUPS) {
+    const oldEntries = oldLock.entries(oldDirect.get(group)?.value ?? null);
+    const newEntries = newLock.entries(newDirect.get(group)?.value ?? null);
+    const declared = new Map(Object.entries(manifest[group] ?? {}));
+    for (const name of new Set([...oldEntries.keys(), ...newEntries.keys(), ...declared.keys()])) {
+      const oldEntry = oldEntries.get(name);
+      const newEntry = newEntries.get(name);
+      const oldSpecifier = isMap(oldEntry?.value) ? oldEntry.value.get("specifier") : undefined;
+      const newSpecifier = isMap(newEntry?.value) ? newEntry.value.get("specifier") : undefined;
+      if (
+        (oldEntry && typeof oldSpecifier !== "string") ||
+        (newEntry && typeof newSpecifier !== "string") ||
+        newSpecifier !== declared.get(name)
+      )
+        return false;
+      if (oldSpecifier === newSpecifier) {
+        if (oldEntry?.bytes !== newEntry?.bytes) return false;
+      } else {
+        changed = true;
+      }
+    }
+    oldDirect.delete(group);
+    newDirect.delete(group);
+  }
+  return changed && oldDirect.size === newDirect.size && preserved(oldDirect, newDirect);
+}
+
+async function runInstall(argv, cwd, log) {
+  // Merge before reading so the customer sees package-manager output in order. Keep one bounded tail.
+  const child = spawn("/bin/sh", ["-c", 'exec "$@" 2>&1', "install", ...argv], {
+    cwd,
+    stdio: ["ignore", "pipe", "inherit"],
+    env: {
+      ...process.env,
+      YARN_NODE_LINKER: "node-modules",
+      pnpm_config_package_import_method: "copy",
+    },
+  });
+  const exit = new Promise((resolve) => {
+    child.once("error", () => resolve(1));
+    child.once("close", (code) => resolve(code ?? 1));
+  });
+  let tail = Buffer.alloc(0);
+  let truncated = false;
+  let drift = false;
+  for await (const chunk of child.stdout) {
+    if (log && !process.stdout.write(chunk)) await once(process.stdout, "drain");
+    const bytes = Buffer.concat([tail, chunk]);
+    const start = truncated ? bytes.indexOf(10) + 1 : 0;
+    const end = bytes.lastIndexOf(10);
+    // The drift code precedes the specifier diff, which can outgrow the retained tail.
+    if (!drift && (!truncated || start > 0) && end > start) {
+      drift = PNPM_DRIFT.test(
+        bytes.toString("utf8", start, end).replace(TERMINAL_ESCAPE_PATTERN, ""),
+      );
+    }
+    truncated ||= bytes.length > INSTALL_OUTPUT_READ_BYTES;
+    tail = bytes.subarray(-INSTALL_OUTPUT_READ_BYTES);
+  }
+  const code = await exit;
+  return { code, drift, output: tail.toString("utf8") };
+}
+
+const INSTALL_FAILURE = Object.freeze({
+  failed: 1,
+  lockfile_outdated: 20,
+  lockfile_update_failed: 21,
+  lockfile_update_refused: 22,
+});
+
+export async function installFrozenDependencies(manager, argv, { cwd, log, run = runInstall }) {
+  const install = await run(argv, cwd, log);
+  if (install.code === 0) return 0;
+  const report = (output, fallback = "failed") => {
+    const diagnosis = diagnoseInstallOutput(manager, output);
+    const line = installFailureLine(manager, diagnosis);
+    if (log && line) process.stdout.write(`${line}\n`);
+    return manager !== "pnpm" && diagnosis.kind === "lockfile_outdated"
+      ? INSTALL_FAILURE.lockfile_outdated
+      : INSTALL_FAILURE[fallback];
+  };
+  const drift =
+    install.drift ?? PNPM_DRIFT.test(install.output.replace(TERMINAL_ESCAPE_PATTERN, ""));
+  if (manager !== "pnpm" || !drift) return report(install.output);
+
+  const lockfile = path.join(cwd, "pnpm-lock.yaml");
+  const refused = () => {
+    if (log)
+      process.stdout.write(
+        "ohmyho.st build: the pnpm lockfile update was refused because it could not preserve the saved dependency pins. Run pnpm locally and commit the refreshed lockfile.\n",
+      );
+    return INSTALL_FAILURE.lockfile_update_refused;
+  };
+  const maxLockfileBytes = 5 * 1024 * 1024;
+  const committedLockfile = fs.lstatSync(lockfile, { throwIfNoEntry: false });
+  if (!committedLockfile?.isFile() || committedLockfile.size > maxLockfileBytes) return refused();
+  const previous = fs.readFileSync(lockfile);
+  const manifest = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8"));
+  // Use the public registry for new packages, including the platform runtime alias.
+  const registry = [
+    "--config.registry=https://registry.npmjs.org/",
+    "--config.@amerged:registry=https://registry.npmjs.org/",
+  ];
+  let accepted = false;
+  try {
+    const update = await run(
+      [
+        ...argv.filter((argument) => argument !== "--frozen-lockfile"),
+        "--lockfile-only",
+        "--no-frozen-lockfile",
+        ...registry,
+      ],
+      cwd,
+      log,
+    );
+    if (update.code !== 0) return report(update.output, "lockfile_update_failed");
+    try {
+      if (
+        fs.statSync(lockfile).size > maxLockfileBytes ||
+        !pnpmLockfileUpdateAllowed(previous, fs.readFileSync(lockfile), manifest)
+      )
+        return refused();
+    } catch {
+      return refused();
+    }
+    const retry = await run([...argv, ...registry], cwd, log);
+    if (retry.code !== 0) return report(retry.output);
+    accepted = true;
+    if (log)
+      process.stdout.write(
+        "ohmyho.st build: the pnpm lockfile was updated for this build. The saved dependency pins were preserved.\n",
+      );
+    return 0;
+  } finally {
+    if (!accepted) fs.writeFileSync(lockfile, previous);
+  }
+}
+
+export const DEPENDENCY_INVENTORY_FILENAME = "resolved-dependencies.json";
+const ROOT_DEPENDENCY_INVENTORY_PATH = `/tmp/ohmyho/${DEPENDENCY_INVENTORY_FILENAME}`;
+
 const USER_BUILD_SCRIPT = `#!/bin/bash
 set -euo pipefail
 cd "$1"
 read -r package_manager package_manager_version < <(node /opt/ohmyho/build-runtime.mjs read-package-manager /tmp/ohmyho/package-manager.json)
 # Yarn 2 and later install node_modules instead of Plug'n'Play; the other managers ignore this.
 export YARN_NODE_LINKER=node-modules
-# Copy pnpm store imports; links created by customer code still fail the packaging checks.
-# Earlier pnpm needs the generic CLI override; pnpm 12.0 also needs the environment setting.
-case "$package_manager:$INSTALL_COMMAND" in
-  'bun:bun install --frozen-lockfile --ignore-scripts') /opt/ohmyhost-platform/bin/bun install --frozen-lockfile --ignore-scripts ;;
-  'npm:npm ci --ignore-scripts') npm exec --yes --ignore-scripts --package="npm@$package_manager_version" -- npm ci --ignore-scripts ;;
-  'pnpm:pnpm install --frozen-lockfile --ignore-scripts') pnpm_config_package_import_method=copy /opt/ohmyhost-platform/bin/corepack "pnpm@$package_manager_version" install --frozen-lockfile --ignore-scripts --config.package-import-method=copy ;;
-  'yarn:yarn install --immutable --mode=skip-build') /opt/ohmyhost-platform/bin/corepack "yarn@$package_manager_version" install --immutable --mode=skip-build ;;
-  *) exit 64 ;;
-esac
+if test "$2" = "install"; then
+  case "$package_manager:$INSTALL_COMMAND" in
+    'bun:bun install --frozen-lockfile --ignore-scripts') command=(/opt/ohmyhost-platform/bin/bun install --frozen-lockfile --ignore-scripts) ;;
+    'npm:npm ci --ignore-scripts') command=(npm exec --yes --ignore-scripts --package="npm@$package_manager_version" -- npm ci --ignore-scripts "--prefix=$PWD") ;;
+    'pnpm:pnpm install --frozen-lockfile --ignore-scripts') command=(/opt/ohmyhost-platform/bin/corepack "pnpm@$package_manager_version" install --frozen-lockfile --ignore-scripts --ignore-pnpmfile --config.package-import-method=copy "--config.lockfile-dir=$PWD" --config.git-branch-lockfile=false) ;;
+    'yarn:yarn install --immutable --mode=skip-build') command=(/opt/ohmyhost-platform/bin/corepack "yarn@$package_manager_version" install --immutable --mode=skip-build) ;;
+    *) exit 64 ;;
+  esac
+  exec node /opt/ohmyho/build-runtime.mjs install "$package_manager" build "\${command[@]}"
+fi
+test "$2" = "build"
 if test "$FRAMEWORK_RUNTIME" != "functions"; then
   build_arguments=()
   if test "$FRAMEWORK_ADAPTER:$FRAMEWORK_RUNTIME" = "nextjs:edge"; then
@@ -378,8 +692,6 @@ if test "$FRAMEWORK_RUNTIME" = "functions" || { test -n "$FUNCTIONS_REQUIREMENT_
   node /opt/ohmyho/build-runtime.mjs finalize-functions
   rm .ohmyhost-functions-wrangler.jsonc .ohmyhost-functions-entry.ts
 fi
-test ! -e .ohmyhost-resolved-dependencies.json
-node /opt/ohmyho/build-runtime.mjs dependency-inventory .ohmyhost-resolved-dependencies.json
 `;
 
 const ROOT_PACKAGE_SCRIPT = `#!/bin/bash
@@ -390,7 +702,7 @@ if test "$FRAMEWORK_ADAPTER:$FRAMEWORK_RUNTIME" = 'nextjs:edge'; then
   rm .ohmyhost-next-metafile.json
 fi
 export OHMYHOST_MIGRATION_SNAPSHOT_ROOT=/tmp/ohmyho/migration-snapshot
-node /opt/ohmyho/build-runtime.mjs package .ohmyhost-next-worker.js.gz
+node /opt/ohmyho/build-runtime.mjs package .ohmyhost-next-worker.js.gz ${ROOT_DEPENDENCY_INVENTORY_PATH}
 test "$(stat -c %s /tmp/ohmyho/bundle/manifest.json)" -le 1048576 || { echo 'ohmyho.st packaging: the deployment manifest is more than 1048576 bytes; fewer static files and Worker modules keep it smaller'; exit 1; }
 test "$(stat -c %s /tmp/ohmyho/bundle/sbom.cdx.json)" -le 4194304 || { echo 'ohmyho.st packaging: the dependency inventory (SBOM) is more than 4194304 bytes; fewer installed packages keep it smaller'; exit 1; }
 `;
@@ -1177,12 +1489,21 @@ function readWorkerModules(
   return { main, modules };
 }
 
+function referencesSocketPrimitive(source) {
+  const specifier = "cloudflare:sockets";
+  if (!source.includes(specifier) && !source.includes("\\")) return false;
+  // Check decoded literals as well as module imports, including CommonJS references.
+  for (const token of tokenizer(source, { ecmaVersion: "latest", sourceType: "module" })) {
+    if (token.value === specifier) return true;
+  }
+  return false;
+}
+
 function copyWorkerModules(
   inventory,
   bundleRoot,
   framework,
-  mainModule = "index.js",
-  namespace = "",
+  { mainModule = "index.js", namespace = "", assetPaths } = {},
 ) {
   const prefixed = (modulePath) => `${namespace}${modulePath}`;
   const multiple = inventory.modules.length > 1;
@@ -1198,8 +1519,11 @@ function copyWorkerModules(
     if (target === "ohmyhost-entry.mjs") throw new Error("reserved Worker module collision");
     let body = module.body;
     if (module.contentType === "application/javascript+module") {
-      assertRootOriginFrameworkAsset(framework, target, body, "worker-module");
+      assertRootOriginFrameworkAsset(framework, target, body, assetPaths, "worker-module");
       const source = body.toString("utf8");
+      if (referencesSocketPrimitive(source)) {
+        throw new Error("Worker module references cloudflare:sockets");
+      }
       const edits = parseModuleSpecifiers(source)[0].flatMap((token) => {
         if (!token.n?.startsWith("./") && !token.n?.startsWith("../")) return [];
         const imported = targets.get(
@@ -1222,7 +1546,7 @@ function copyWorkerModules(
       for (const edit of edits.sort((left, right) => right.start - left.start))
         rewritten = rewritten.slice(0, edit.start) + edit.text + rewritten.slice(edit.end);
       body = Buffer.from(rewritten);
-      assertRootOriginFrameworkAsset(framework, target, body, "worker-module");
+      assertRootOriginFrameworkAsset(framework, target, body, assetPaths, "worker-module");
     }
     const destination = path.join(bundleRoot, "worker", target);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
@@ -1259,10 +1583,6 @@ function readNextTracedRuntimeModules(applicationRoot, executableModules) {
   const files = new Map();
   let traceBytes = 0;
   let moduleBytes = executableModules.reduce((total, module) => total + module.body.length, 0);
-  let compressedBytes = executableModules.reduce(
-    (total, module) => total + zlib.gzipSync(module.body).length,
-    0,
-  );
   const executablePaths = new Set(executableModules.map((module) => module.path));
   for (const trace of traces) {
     const size = fs.statSync(trace).size;
@@ -1341,26 +1661,29 @@ function readNextTracedRuntimeModules(applicationRoot, executableModules) {
       }
       const body = fs.readFileSync(file);
       moduleBytes += body.length;
-      if (moduleBytes > 15_728_640) {
-        throw new PackagingLimitError("the Next.js Worker modules exceed 15728640 bytes together");
+      if (moduleBytes > MAXIMUM_NEXTJS_MODULE_BYTES) {
+        throw new PackagingLimitError(
+          `the Next.js Worker modules exceed ${String(MAXIMUM_NEXTJS_MODULE_BYTES)} bytes together`,
+        );
       }
-      compressedBytes += zlib.gzipSync(body).length;
       files.set(relative, { path: relative, body, contentType: "application/octet-stream" });
       if (files.size + executableModules.length > 1000) {
         throw new PackagingLimitError("the Next.js Worker has more than 1000 modules");
       }
     }
   }
-  if (compressedBytes > 10_485_760) {
-    throw new PackagingLimitError(
-      "the Next.js Worker modules exceed 10485760 gzip-compressed bytes together",
-    );
-  }
   return [...files.values()];
 }
 
 /** Adds the bundled Worker module of declared crons beside an edge framework's own modules. */
-function attachFunctionsWorkerModule(applicationRoot, bundleRoot, env, functions, modules) {
+function attachFunctionsWorkerModule(
+  applicationRoot,
+  bundleRoot,
+  env,
+  functions,
+  modules,
+  assetPaths,
+) {
   if (functions === null) {
     if (fs.existsSync(path.join(applicationRoot, FUNCTIONS_OUTPUT_DIRECTORY))) {
       throw new Error("unexpected functions build output");
@@ -1378,13 +1701,11 @@ function attachFunctionsWorkerModule(applicationRoot, bundleRoot, env, functions
   }
   return [
     ...modules,
-    ...copyWorkerModules(
-      inventory,
-      bundleRoot,
-      env.FRAMEWORK_ADAPTER,
-      FUNCTIONS_WORKER_MODULE,
-      "ohmyhost-functions/",
-    ),
+    ...copyWorkerModules(inventory, bundleRoot, env.FRAMEWORK_ADAPTER, {
+      mainModule: FUNCTIONS_WORKER_MODULE,
+      namespace: "ohmyhost-functions/",
+      assetPaths,
+    }),
   ].sort((left, right) => compareCodePoints(left.path, right.path));
 }
 
@@ -2039,7 +2360,7 @@ export function validateNextCacheSupport({
     assertRegularContainedFile(file, "Next.js application source");
     const size = fs.statSync(file).size;
     sourceBytes += size;
-    if (size > 256 * 1024 || sourceBytes > 8 * 1024 * 1024)
+    if (size > 1024 * 1024 || sourceBytes > 8 * 1024 * 1024)
       throw new Error("Next.js source inventory exceeds limit");
     const tree = parseApplicationJavaScript(fs.readFileSync(file, "utf8"), {
       sourceType: "unambiguous",
@@ -2300,6 +2621,45 @@ function validTanStackEdgeEnvironment(env) {
   );
 }
 
+function readTanStackWorkerEntry(applicationRoot) {
+  const configPath = TANSTACK_WRANGLER_SOURCE_CONFIGS.map((name) =>
+    path.join(applicationRoot, name),
+  ).find((file) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined);
+  if (configPath === undefined) return TANSTACK_DEFAULT_ENTRY;
+  try {
+    assertRegularContainedFile(configPath, "TanStack Wrangler source config");
+    if (fs.statSync(configPath).size > 64 * 1024) throw new Error();
+    const source = fs.readFileSync(configPath, "utf8");
+    const errors = [];
+    const config = configPath.endsWith(".toml")
+      ? parseToml(source)
+      : parseJsonc(source, errors, { allowTrailingComma: true, allowEmptyContent: true });
+    if (
+      errors.length > 0 ||
+      config === null ||
+      Array.isArray(config) ||
+      (config !== undefined && typeof config !== "object")
+    )
+      throw new Error();
+    const main = config && Object.hasOwn(config, "main") ? config.main : undefined;
+    if (main === undefined || main === "@tanstack/react-start/server-entry")
+      return TANSTACK_DEFAULT_ENTRY;
+    if (
+      typeof main !== "string" ||
+      /[\\:\p{Cc}]/u.test(main) ||
+      !/\.(?:m?[jt]s|[jt]sx)$/u.test(main)
+    )
+      throw new Error();
+    assertRegularContainedFile(
+      resolveContained(applicationRoot, main),
+      "TanStack Worker source entry",
+    );
+    return main;
+  } catch {
+    throw new Error("TanStack Wrangler main is invalid");
+  }
+}
+
 export function createTanStackPlatformConfig({
   applicationRoot: applicationRootInput,
   outputPath: outputPathInput,
@@ -2327,7 +2687,7 @@ export function createTanStackPlatformConfig({
   const config = Object.freeze({
     $schema: "./node_modules/wrangler/config-schema.json",
     name: "ohmyhost-platform-tanstack-build",
-    main: "@tanstack/react-start/server-entry",
+    main: readTanStackWorkerEntry(applicationRoot),
     compatibility_date: environment.COMPATIBILITY_DATE,
     compatibility_flags: Object.freeze(["nodejs_compat"]),
   });
@@ -2428,21 +2788,23 @@ export function validateTanStackBuildOutput({
   applicationRoot: applicationRootInput,
   environment,
 }) {
-  let applicationRoot;
+  let failedRule = "TanStack Worker output is invalid";
   try {
-    applicationRoot = fs.realpathSync(applicationRootInput);
+    const applicationRoot = fs.realpathSync(applicationRootInput);
     if (!validTanStackEdgeEnvironment(environment)) throw new Error();
     const assetRoot = resolveContained(applicationRoot, environment.BUILD_OUTPUT_DIRECTORY);
     const serverRoot = resolveContained(applicationRoot, environment.SERVER_OUTPUT_DIRECTORY);
     const entrypoint = resolveContained(applicationRoot, environment.SERVER_ENTRYPOINT);
+    failedRule = "TanStack generated Worker config layout is invalid";
     const generatedConfigPath = resolveContained(applicationRoot, environment.SERVER_CONFIG_PATH);
+    assertRegularContainedFile(generatedConfigPath, "generated Worker config");
+    failedRule = "TanStack Worker redirect is invalid";
     const deployRoot = resolveContained(applicationRoot, ".wrangler/deploy");
     const redirectPath = resolveContained(applicationRoot, TANSTACK_DEPLOY_REDIRECT_PATH);
-    assertRegularContainedFile(generatedConfigPath, "generated Worker config");
     const deployFiles = walk(deployRoot).map((file) => safeRelative(deployRoot, file));
     if (JSON.stringify(deployFiles) !== '["config.json"]') throw new Error();
-    const redirectBody = fs.readFileSync(redirectPath);
     const redirect = readTanStackJson(redirectPath, "TanStack Worker redirect");
+    const redirectBody = fs.readFileSync(redirectPath);
     if (
       Buffer.compare(redirectBody, Buffer.from(JSON.stringify(redirect))) !== 0 ||
       !hasExactKeys(redirect, ["auxiliaryWorkers", "configPath"]) ||
@@ -2453,42 +2815,55 @@ export function validateTanStackBuildOutput({
     ) {
       throw new Error();
     }
-    const generated = readTanStackJson(generatedConfigPath, "generated Worker config");
-    if (generated.upload_source_maps === true)
-      throw new Error("TanStack Worker source maps are unsupported");
-    if (
-      !hasExactKeys(generated, TANSTACK_GENERATED_CONFIG_KEYS) &&
-      !(
-        hasExactKeys(generated, [...TANSTACK_GENERATED_CONFIG_KEYS, "k2"].sort()) &&
-        Array.isArray(generated.k2) &&
-        generated.k2.length === 0
-      )
-    )
-      throw new Error();
-    if (
-      generated.main !== "index.js" ||
-      generated.no_bundle !== true ||
-      generated.compatibility_date !== environment.COMPATIBILITY_DATE ||
-      JSON.stringify(generated.compatibility_flags) !== '["nodejs_compat"]' ||
-      !hasExactKeys(generated.assets, ["directory"]) ||
-      generated.assets.directory !== "../client" ||
-      path.resolve(serverRoot, generated.assets.directory) !== assetRoot ||
-      path.resolve(serverRoot, generated.main) !== entrypoint ||
-      JSON.stringify(generated.rules) !== '[{"type":"ESModule","globs":["**/*.js","**/*.mjs"]}]'
-    ) {
-      throw new Error();
+    failedRule = "TanStack generated Worker config layout is invalid";
+    let generated = readTanStackJson(generatedConfigPath, "generated Worker config");
+    if (generated?.upload_source_maps === true)
+      throw new TanStackWranglerFieldRefusal("upload_source_maps must be disabled");
+    // Cloudflare Vite 1.64 emits k2 by default. Consume only the inert form and
+    // validate the remaining keys against the platform-owned output contract.
+    if (generated && Object.hasOwn(generated, "k2")) {
+      const { k2, ...config } = generated;
+      if (!Array.isArray(k2) || k2.length !== 0)
+        throw new Error("TanStack generated k2 is invalid");
+      generated = config;
     }
-    if (
-      !Array.isArray(generated.definedEnvironments) ||
-      generated.definedEnvironments.length !== 0 ||
-      !hasTanStackGeneratedDevDefaults(generated.dev)
-    ) {
-      throw new Error("generated Worker config metadata is invalid");
+    if (!hasExactKeys(generated, TANSTACK_GENERATED_CONFIG_KEYS)) {
+      if (generated === null || typeof generated !== "object" || Array.isArray(generated))
+        throw new TanStackWranglerFieldRefusal("must contain a Wrangler config object");
+      const unsupported = TANSTACK_UNSUPPORTED_GENERATED_FIELDS.find((field) =>
+        Object.hasOwn(generated, field),
+      );
+      if (unsupported) throw new TanStackWranglerFieldRefusal(`${unsupported} is unsupported`);
+      const missing = TANSTACK_GENERATED_CONFIG_KEYS.find(
+        (field) => !Object.hasOwn(generated, field),
+      );
+      if (missing) throw new TanStackWranglerFieldRefusal(`${missing} is required`);
+      throw new TanStackWranglerFieldRefusal("contains an unsupported field");
+    }
+    const layoutChecks = {
+      main:
+        generated.main === "index.js" && path.resolve(serverRoot, generated.main) === entrypoint,
+      no_bundle: generated.no_bundle === true,
+      compatibility_date: generated.compatibility_date === environment.COMPATIBILITY_DATE,
+      compatibility_flags: JSON.stringify(generated.compatibility_flags) === '["nodejs_compat"]',
+      assets:
+        hasExactKeys(generated.assets, ["directory"]) &&
+        generated.assets.directory === "../client" &&
+        path.resolve(serverRoot, generated.assets.directory) === assetRoot,
+      rules:
+        JSON.stringify(generated.rules) === '[{"type":"ESModule","globs":["**/*.js","**/*.mjs"]}]',
+      definedEnvironments:
+        Array.isArray(generated.definedEnvironments) && generated.definedEnvironments.length === 0,
+      dev: hasTanStackGeneratedDevDefaults(generated.dev),
+    };
+    for (const [field, valid] of Object.entries(layoutChecks)) {
+      if (!valid) throw new TanStackWranglerFieldRefusal(`${field} has an unsupported value`);
     }
     for (const field of TANSTACK_EMPTY_GENERATED_CAPABILITY_FIELDS) {
       if (!isEmptyTanStackCapability(field, generated[field]))
-        throw new Error("generated Worker config capability is invalid");
+        throw new TanStackWranglerFieldRefusal(`${field} must be empty`);
     }
+    failedRule = "TanStack Worker module inventory is invalid";
     const serverFiles = walk(serverRoot);
     if (serverFiles.some((file) => /\.map$/u.test(file))) {
       throw new Error("TanStack Worker source maps are unsupported");
@@ -2505,16 +2880,15 @@ export function validateTanStackBuildOutput({
     return Object.freeze({ assetRoot, serverRoot, entrypoint, generatedConfigPath, redirectPath });
   } catch (error) {
     if (
-      error?.message === "TanStack Worker output is invalid" ||
-      error?.message === "generated Worker config capability is invalid" ||
-      error?.message === "generated Worker config metadata is invalid" ||
+      error instanceof TanStackWranglerFieldRefusal ||
+      error?.message === "TanStack generated k2 is invalid" ||
       error?.message === "TanStack Worker source maps are unsupported" ||
       error?.message === "generated Worker config is unsafe" ||
       error?.message === "TanStack Worker redirect is unsafe"
     ) {
       throw error;
     }
-    throw new Error("TanStack Worker output is invalid");
+    throw new Error(failedRule);
   }
 }
 
@@ -3027,15 +3401,18 @@ export function createDependencyInventory({ applicationRoot: applicationRootInpu
     path.basename(requestedOutput),
   );
   if (
-    path.dirname(resolvedOutput) !== applicationRoot ||
-    path.basename(resolvedOutput) !== ".ohmyhost-resolved-dependencies.json" ||
+    (requestedOutput !== ROOT_DEPENDENCY_INVENTORY_PATH &&
+      (path.dirname(resolvedOutput) !== applicationRoot ||
+        path.basename(resolvedOutput) !== ".ohmyhost-resolved-dependencies.json")) ||
     fs.existsSync(resolvedOutput)
   ) {
     throw new Error("dependency inventory output is invalid");
   }
   const nodeModules = path.join(applicationRoot, "node_modules");
   const components = new Map();
-  if (fs.existsSync(nodeModules)) {
+  const modulesStatus = fs.lstatSync(nodeModules, { throwIfNoEntry: false });
+  if (modulesStatus) {
+    if (!modulesStatus.isDirectory()) throw new Error("dependency inventory root is unsafe");
     const pending = [nodeModules];
     let visited = 0;
     while (pending.length > 0) {
@@ -3091,12 +3468,11 @@ export function createDependencyInventory({ applicationRoot: applicationRootInpu
   return inventory;
 }
 
-function createCycloneDxSbom(applicationRoot, dependencyEvidencePath, operationId) {
+function createCycloneDxSbom(applicationRoot, dependencyEvidence, operationId) {
   const packageJsonPath = resolveContained(applicationRoot, "package.json");
   assertRegularContainedFile(packageJsonPath, "application package.json");
-  assertRegularContainedFile(dependencyEvidencePath, "dependency evidence");
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
-  const evidence = JSON.parse(fs.readFileSync(dependencyEvidencePath, "utf8"));
+  const evidence = JSON.parse(dependencyEvidence.toString("utf8"));
   const components = new Map();
   const purlName = (name) =>
     name.startsWith("@")
@@ -3165,11 +3541,23 @@ function createCycloneDxSbom(applicationRoot, dependencyEvidencePath, operationI
   );
 }
 
+export function installedLockfileEvidence(applicationRoot, packageManager) {
+  const shrinkwrap = path.join(applicationRoot, "npm-shrinkwrap.json");
+  const lockfile =
+    packageManager.manager === "npm" && fs.statSync(shrinkwrap, { throwIfNoEntry: false })?.size > 0
+      ? "npm-shrinkwrap.json"
+      : packageManager.lockfile;
+  const file = path.join(applicationRoot, lockfile);
+  assertRegularContainedFile(file, "installed lockfile");
+  return { lockfile, lockfileSha256: digest(fs.readFileSync(file)).slice("sha256:".length) };
+}
+
 export function packageBuildArtifact({
   applicationRoot: applicationRootInput,
   bundleRoot,
   dependencyEvidencePath: dependencyEvidencePathInput,
   packageManagerReceiptPath,
+  installedLockfile,
   compressedWorkerPath,
   migrationSnapshotRoot,
   environment,
@@ -3194,7 +3582,10 @@ export function packageBuildArtifact({
   const assetRoot = functionsRuntime
     ? null
     : resolveContained(applicationRoot, env.BUILD_OUTPUT_DIRECTORY);
-  const dependencyEvidencePath = resolveContained(applicationRoot, dependencyEvidencePathInput);
+  const dependencyEvidencePath =
+    dependencyEvidencePathInput === ROOT_DEPENDENCY_INVENTORY_PATH
+      ? ROOT_DEPENDENCY_INVENTORY_PATH
+      : resolveContained(applicationRoot, dependencyEvidencePathInput);
   const packageManager = readPackageManagerReceipt(packageManagerReceiptPath);
   const currentPackageManager = readBuildPackageManagerEvidence(applicationRoot, env);
   if (JSON.stringify(packageManager) !== JSON.stringify(currentPackageManager)) {
@@ -3232,6 +3623,7 @@ export function packageBuildArtifact({
     throw new Error("unexpected static asset control file");
   }
   const assetFiles = allAssetFiles.filter((file) => file !== assetIgnore);
+  const assetPaths = new Set(assetFiles.map((file) => `/${safeRelative(assetRoot, file)}`));
   if (
     env.FRAMEWORK_ADAPTER === "astro" &&
     assetFiles.some((file) =>
@@ -3277,7 +3669,7 @@ export function packageBuildArtifact({
         );
       }
       copyBuildOutputFile(assetRoot, file, path.join(bundleRoot, "assets"));
-      assertRootOriginFrameworkAsset(env.FRAMEWORK_ADAPTER, relative, body);
+      assertRootOriginFrameworkAsset(env.FRAMEWORK_ADAPTER, relative, body, assetPaths);
       return { path: `/${relative}`, digest: digest(body), size: body.length };
     })
     .sort((left, right) => compareCodePoints(left.path, right.path));
@@ -3316,7 +3708,7 @@ export function packageBuildArtifact({
       "2025-01-01",
       "Vite companion",
     );
-    modules = copyWorkerModules(inventory, bundleRoot, env.FRAMEWORK_ADAPTER);
+    modules = copyWorkerModules(inventory, bundleRoot, env.FRAMEWORK_ADAPTER, { assetPaths });
     verifiedFunctions = requestedFunctions;
     runtime = {
       kind: "cloudflare-worker",
@@ -3363,6 +3755,7 @@ export function packageBuildArtifact({
       readWorkerModules(serverRoot, moduleFiles, entrypoint, "TanStack"),
       bundleRoot,
       env.FRAMEWORK_ADAPTER,
+      { assetPaths },
     );
     modules = attachFunctionsWorkerModule(
       applicationRoot,
@@ -3370,6 +3763,7 @@ export function packageBuildArtifact({
       env,
       requestedFunctions,
       modules,
+      assetPaths,
     );
     verifiedFunctions = requestedFunctions;
     runtime = {
@@ -3405,22 +3799,22 @@ export function packageBuildArtifact({
       throw new Error("Next.js Wrangler dry-run output is invalid");
     }
     const main = fs.readFileSync(entrypoint);
-    const readmeSize = fs.statSync(path.join(serverRoot, "README.md")).size;
-    const sourceMapSize = fs.statSync(path.join(serverRoot, "worker.js.map")).size;
-    if (
-      readmeSize < 1 ||
-      readmeSize > 4096 ||
-      sourceMapSize < 1 ||
-      sourceMapSize > MAXIMUM_NEXT_WRANGLER_SOURCE_MAP_BYTES
-    ) {
-      throw new Error("Next.js Wrangler evidence exceeds limit");
-    }
     const compressedPath = resolveContained(applicationRoot, compressedWorkerPath);
     assertRegularContainedFile(compressedPath, "compressed Worker evidence");
     const compressed = fs.readFileSync(compressedPath);
-    if (main.length > 15_728_640 || compressed.length > 10_485_760) {
+    if (main.length > MAXIMUM_NEXTJS_MODULE_BYTES || compressed.length > 10_485_760) {
       throw new PackagingLimitError(
-        `the Next.js Worker is ${String(main.length)} bytes, ${String(compressed.length)} gzip-compressed; it may be at most 15728640 bytes, 10485760 gzip-compressed`,
+        `the Next.js Worker is ${String(main.length)} bytes, ${String(compressed.length)} gzip-compressed; it may be at most ${String(MAXIMUM_NEXTJS_MODULE_BYTES)} bytes, 10485760 gzip-compressed`,
+      );
+    }
+    const readmeSize = fs.statSync(path.join(serverRoot, "README.md")).size;
+    const sourceMapSize = fs.statSync(path.join(serverRoot, "worker.js.map")).size;
+    if (readmeSize < 1 || readmeSize > 4096 || sourceMapSize < 1) {
+      throw new Error("Next.js Wrangler evidence exceeds limit");
+    }
+    if (sourceMapSize > MAXIMUM_NEXT_WRANGLER_SOURCE_MAP_BYTES) {
+      throw new PackagingLimitError(
+        `the Next.js Worker source map is ${String(sourceMapSize)} bytes; it may be at most ${String(MAXIMUM_NEXT_WRANGLER_SOURCE_MAP_BYTES)} bytes`,
       );
     }
     if (!main.length || !compressed.length) throw new Error("Next.js Worker module is empty");
@@ -3431,7 +3825,7 @@ export function packageBuildArtifact({
       entrypoint,
       "Next.js",
       false,
-      15_728_640,
+      MAXIMUM_NEXTJS_MODULE_BYTES,
     );
     inventory.modules.push(...readNextTracedRuntimeModules(applicationRoot, inventory.modules));
     modules = copyWorkerModules(inventory, bundleRoot, env.FRAMEWORK_ADAPTER);
@@ -3442,6 +3836,26 @@ export function packageBuildArtifact({
       requestedFunctions,
       modules,
     );
+    // Validate the exact bytes the broker will read, including scheduled functions and import rewrites.
+    if (modules.length > 1000) {
+      throw new PackagingLimitError("the Next.js Worker has more than 1000 modules");
+    }
+    const totalBytes = modules.reduce((total, module) => total + module.size, 0);
+    if (totalBytes > MAXIMUM_NEXTJS_MODULE_BYTES) {
+      throw new PackagingLimitError(
+        `the packaged Next.js Worker modules total ${totalBytes} bytes including scheduled functions. Reduce the combined size to ${String(MAXIMUM_NEXTJS_MODULE_BYTES)} bytes or less`,
+      );
+    }
+    const compressedBytes = modules.reduce(
+      (total, module) =>
+        total + zlib.gzipSync(fs.readFileSync(path.join(bundleRoot, "worker", module.path))).length,
+      0,
+    );
+    if (compressedBytes > 10_485_760) {
+      throw new PackagingLimitError(
+        "the Next.js Worker modules exceed 10485760 gzip-compressed bytes together",
+      );
+    }
     verifiedFunctions = requestedFunctions;
     runtime = {
       kind: "cloudflare-worker",
@@ -3462,10 +3876,10 @@ export function packageBuildArtifact({
   ) {
     throw new Error("static build received edge configuration");
   }
-  const dependencyInventorySha256 = digest(fs.readFileSync(dependencyEvidencePath)).slice(
-    "sha256:".length,
-  );
-  const sbom = createCycloneDxSbom(applicationRoot, dependencyEvidencePath, env.OPERATION_ID);
+  assertRegularContainedFile(dependencyEvidencePath, "dependency evidence");
+  const dependencyEvidence = fs.readFileSync(dependencyEvidencePath);
+  const dependencyInventorySha256 = digest(dependencyEvidence).slice("sha256:".length);
+  const sbom = createCycloneDxSbom(applicationRoot, dependencyEvidence, env.OPERATION_ID);
   fs.writeFileSync(path.join(bundleRoot, "sbom.cdx.json"), sbom);
   fs.unlinkSync(dependencyEvidencePath);
   const applicationRootEvidence = validateApplicationRoot(env.APPLICATION_ROOT);
@@ -3509,10 +3923,8 @@ export function packageBuildArtifact({
     frozenInstall: Object.freeze({
       packageManager: packageManager.manager,
       packageManagerVersion: packageManager.version,
-      lockfile: packageManager.lockfile,
-      lockfileSha256: digest(
-        fs.readFileSync(path.join(applicationRoot, packageManager.lockfile)),
-      ).slice("sha256:".length),
+      lockfile: installedLockfile.lockfile,
+      lockfileSha256: installedLockfile.lockfileSha256,
       installCommandSha256: digest(Buffer.from(packageManager.installCommand)).slice(
         "sha256:".length,
       ),
@@ -3717,8 +4129,6 @@ const VITE_MAP_DEPS_TABLE = new RegExp(
   "gu",
 );
 const GENERATED_SOURCE_REGION_LINE = new RegExp(`^//#region src/${GENERATED_ASSET_PATH}\\r?$`, "u");
-const RETURNED_HTML_IMAGE =
-  /<img\s+src="(https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/(?:[A-Za-z0-9._~-]+\/)*assets\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+\.(?:png|jpe?g|gif|webp|svg))"(?=[\s/>])/giu;
 
 function maskGeneratedViteMapDeps(source) {
   const definitions = [...source.matchAll(VITE_MAP_DEPS_DEFINITION)];
@@ -3734,9 +4144,8 @@ function maskGeneratedViteMapDeps(source) {
 
 function maskTanStackWorkerMetadata(source) {
   const comments = [];
-  let program;
   try {
-    program = parseJavaScript(source, {
+    parseJavaScript(source, {
       ecmaVersion: "latest",
       sourceType: "module",
       onComment: comments,
@@ -3755,37 +4164,6 @@ function maskTanStackWorkerMetadata(source) {
       ranges.push([comment.start, comment.end]);
     }
   }
-  // A complete HTML template directly returned by a function can contain an external content
-  // image, including in an email or an HTTP page. It is not Vite's client asset base. Mask only
-  // literal HTTPS image src values in that template; scripts, styles, other URLs, incomplete
-  // templates and generated asset constants remain subject to the same asset-prefix check.
-  const pending = [program];
-  while (pending.length > 0) {
-    const node = pending.pop();
-    if (node === null || typeof node !== "object") continue;
-    if (Array.isArray(node)) {
-      for (const item of node) pending.push(item);
-      continue;
-    }
-    if (
-      node.type === "ReturnStatement" &&
-      node.argument?.type === "TemplateLiteral" &&
-      node.argument.quasis[0]?.value.raw.startsWith("<!doctype html><html") &&
-      node.argument.quasis.at(-1)?.value.raw.endsWith("</html>")
-    ) {
-      for (const quasi of node.argument.quasis) {
-        for (const match of quasi.value.raw.matchAll(RETURNED_HTML_IMAGE)) {
-          const url = match[1];
-          const start = quasi.start + match.index + match[0].indexOf(url);
-          ranges.push([start, start + url.length]);
-        }
-      }
-    }
-    for (const value of Object.values(node)) {
-      if (value !== null && typeof value === "object") pending.push(value);
-    }
-  }
-  ranges.sort((left, right) => left[0] - right[0]);
   let masked = "";
   let offset = 0;
   for (const [start, end] of ranges) {
@@ -3796,7 +4174,38 @@ function maskTanStackWorkerMetadata(source) {
   return ranges.length === 0 ? source : masked + source.slice(offset);
 }
 
-function assertRootOriginFrameworkAsset(adapter, relativePath, body, outputKind = "public-asset") {
+function maskExternalViteAssetUrls(source, assetPaths) {
+  return source.replace(
+    /(["'\x60])(https?:\/\/[^\s"'<>\x60\\/][^\s"'<>\x60\\]*)\1|(\(\s*)(https?:\/\/[^\s"'<>\x60\\/()][^\s"'<>\x60\\()]*)|(^|[\s"'=:\x60])(https?:\/\/[^\s"'<>\x60\\/][^\s"'<>\x60\\]*)/giu,
+    (match, quote, quotedUrl, cssBoundary, cssUrl, boundary, unquotedUrl) => {
+      const url = URL.parse(quotedUrl ?? cssUrl ?? unquotedUrl);
+      if (url === null) return match;
+      // The hostname is assigned at publication. An /assets/ suffix in the bundle
+      // identifies an app asset even when the URL adds a host or mount prefix.
+      let decodedPath;
+      try {
+        decodedPath = decodeURIComponent(url.pathname);
+      } catch {
+        decodedPath = url.pathname;
+      }
+      for (const pathname of [url.pathname, decodedPath]) {
+        for (const marker of pathname.matchAll(/\/(?=assets\/)/gu)) {
+          if (assetPaths?.has(pathname.slice(marker.index)))
+            throw new Error("compiled output contains a non-root framework asset prefix");
+        }
+      }
+      return quote ? quote + quote : (cssBoundary ?? boundary);
+    },
+  );
+}
+
+function assertRootOriginFrameworkAsset(
+  adapter,
+  relativePath,
+  body,
+  assetPaths,
+  outputKind = "public-asset",
+) {
   const marker = adapter === "nextjs" ? "_next" : adapter === "astro" ? "_astro" : "assets";
   const segments = relativePath.split("/");
   const markerIndex = segments.indexOf(marker);
@@ -3822,6 +4231,9 @@ function assertRootOriginFrameworkAsset(adapter, relativePath, body, outputKind 
     }
   } else if (outputKind === "worker-module") {
     contentToScan = maskRelativeEsmModuleSpecifiers(contentToScan, marker);
+  }
+  if (marker === "assets") {
+    contentToScan = maskExternalViteAssetUrls(contentToScan, assetPaths);
   }
   const nonRootReference = new RegExp(
     `(?:https?:)?//[^\\s"'<>]+/${marker}/|/(?:[A-Za-z0-9._~-]+/)+${marker}/|(?:^|[\\s"'(=:\\x60])(?:\\.\\.?/|[A-Za-z0-9._~-]+/)*${marker}/`,
@@ -4012,7 +4424,22 @@ export async function main() {
     process.stdout.write(`${receipt.manager} ${receipt.version}\n`);
     return;
   }
+  if (command === "installed-lockfile") {
+    const receipt = readPackageManagerReceipt(arguments_[0]);
+    process.stdout.write(JSON.stringify(installedLockfileEvidence(process.cwd(), receipt)));
+    return;
+  }
+  if (command === "install") {
+    const [manager, mode, ...argv] = arguments_;
+    process.exitCode = await installFrozenDependencies(manager, argv, {
+      cwd: process.cwd(),
+      log: mode === "build",
+    });
+    return;
+  }
   if (command === "dependency-inventory") {
+    if (arguments_[0] !== ROOT_DEPENDENCY_INVENTORY_PATH)
+      throw new Error("dependency inventory output is invalid");
     createDependencyInventory({ applicationRoot: process.cwd(), outputPath: arguments_[0] });
     return;
   }
@@ -4055,11 +4482,14 @@ export async function main() {
     return;
   }
   if (command === "package") {
+    if (arguments_[1] !== ROOT_DEPENDENCY_INVENTORY_PATH)
+      throw new Error("dependency inventory input is invalid");
     packageBuildArtifact({
       applicationRoot: process.cwd(),
       bundleRoot: "/tmp/ohmyho/bundle",
-      dependencyEvidencePath: ".ohmyhost-resolved-dependencies.json",
+      dependencyEvidencePath: arguments_[1],
       packageManagerReceiptPath: "/tmp/ohmyho/package-manager.json",
+      installedLockfile: JSON.parse(fs.readFileSync("/tmp/ohmyho/installed-lockfile.json", "utf8")),
       compressedWorkerPath: arguments_[0],
       ...(process.env.OHMYHOST_MIGRATION_SNAPSHOT_ROOT === undefined
         ? {}

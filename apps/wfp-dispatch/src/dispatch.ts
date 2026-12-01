@@ -1,5 +1,6 @@
 import {
   buildEgressContext,
+  dispatchRuntimeLimit,
   WFP_DISPATCH_LIMITS,
   type WfpEgressContext,
 } from "@ohmyhost/contracts/wfp-dispatch";
@@ -7,7 +8,7 @@ import {
   DEV_ACCESS_SESSION_TTL_SECONDS,
   verifyDevAccessSession,
 } from "@ohmyhost/dev-access-tokens";
-import { refusesPlatformCookie } from "./browser-security.js";
+import { isBrowserMutationAllowed, refusesPlatformCookie } from "./browser-security.js";
 
 const PUBLIC_SECURITY_HEADERS = Object.freeze({
   "content-security-policy":
@@ -151,6 +152,7 @@ const securePublicResponse = (
 ): Response => {
   const upstreamCookies = removeCorsAuthority ? response.headers.getSetCookie() : [];
   const headers = new Headers(response.headers);
+  headers.delete("x-ohmyhost-error");
   const edge = headers.get("x-ohmyhost-runtime") === "edge-v1";
   headers.delete("x-ohmyhost-runtime");
   if (removeCorsAuthority) {
@@ -246,8 +248,11 @@ const dispatchFailureResponse = (error: unknown): Response => {
   if (error instanceof Error && error.message.startsWith("Worker not found")) {
     return noStoreResponse("", 404);
   }
-  if (error instanceof Error && error.message.includes("CPU time limit")) {
-    return noStoreResponse("Runtime limit exceeded", 429);
+  const failure = dispatchRuntimeLimit(error);
+  if (failure !== null) {
+    const response = noStoreResponse(failure.message, failure.status);
+    response.headers.set("x-ohmyhost-error", failure.code.toLowerCase());
+    return response;
   }
   return noStoreResponse("Upstream unavailable", 502);
 };
@@ -491,7 +496,11 @@ export const createProjectIsolatedGatewayWorker = (
       }
       dispatchRequest = withoutPlatformCookie(request);
     }
-    if (browserMutationIsForbidden(dispatchRequest, gateway.publicOrigin)) {
+    if (
+      (request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
+        !isBrowserMutationAllowed(request)) ||
+      browserMutationIsForbidden(dispatchRequest, gateway.publicOrigin)
+    ) {
       return noStoreResponse("Forbidden", 403);
     }
     try {

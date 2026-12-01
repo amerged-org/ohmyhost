@@ -38,6 +38,9 @@ interface HealthStub {
 interface Bindings {
   GROWTH_HEALTH: { idFromName(name: string): unknown; get(id: unknown): HealthStub };
 }
+const DAY_MS = 86_400_000;
+const PRUNE_BATCH_SIZE = 1000;
+const CATCH_UP_MS = 5000;
 
 /** Independent of the Growth queue/D1: counts acknowledgements, not proven event loss. */
 export class GrowthTelemetryHealth extends DurableObject {
@@ -48,7 +51,7 @@ export class GrowthTelemetryHealth extends DurableObject {
     this.state = ctx;
     this.healthEnvironment = env;
     ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS health_seen(event_id TEXT NOT NULL,outcome TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(event_id,outcome)); CREATE TABLE IF NOT EXISTS health_minutes(minute INTEGER PRIMARY KEY,offered INTEGER NOT NULL DEFAULT 0,unconfirmed INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS health_seen(event_id TEXT NOT NULL,outcome TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(event_id,outcome)); CREATE INDEX IF NOT EXISTS health_seen_at_idx ON health_seen(at); CREATE TABLE IF NOT EXISTS health_minutes(minute INTEGER PRIMARY KEY,offered INTEGER NOT NULL DEFAULT 0,unconfirmed INTEGER NOT NULL DEFAULT 0)",
     );
   }
   async record(input: GrowthHealthRecord): Promise<void> {
@@ -67,7 +70,7 @@ export class GrowthTelemetryHealth extends DurableObject {
       throw new TypeError("growth_health_invalid");
     const at = Date.parse(input.occurred_at),
       now = Date.now(),
-      horizon = now - 30 * 86400000;
+      horizon = now - 30 * DAY_MS;
     if (
       !Number.isFinite(at) ||
       new Date(at).toISOString() !== input.occurred_at ||
@@ -92,15 +95,16 @@ export class GrowthTelemetryHealth extends DurableObject {
           input.outcome === "gap" ? 1 : 0,
         );
       }
-      sql.exec("DELETE FROM health_seen WHERE at<?", horizon);
-      sql.exec("DELETE FROM health_minutes WHERE minute<?", horizon);
     });
     if (this.state.storage.setAlarm && (await this.state.storage.getAlarm?.()) == null)
-      await this.state.storage.setAlarm(Date.now() + 5000);
+      await this.state.storage.setAlarm(Date.now() + CATCH_UP_MS);
   }
   async alarm(): Promise<void> {
+    let backlog = false;
     try {
-      const snapshot = await this.read({ hours: 24 });
+      const now = new Date();
+      backlog = this.prune(now.getTime(), 5);
+      const snapshot = this.snapshot(now, 24);
       const result = await this.healthEnvironment.GROWTH_ANALYTICS?.collectSourceHealth({
         ...snapshot,
         schema_version: 1,
@@ -110,7 +114,7 @@ export class GrowthTelemetryHealth extends DurableObject {
     } catch {
       console.warn("growth source health publication unavailable");
     } finally {
-      await this.state.storage.setAlarm?.(Date.now() + 300000);
+      await this.state.storage.setAlarm?.(Date.now() + (backlog ? CATCH_UP_MS : 300000));
     }
   }
   async read(input: { hours: number }): Promise<GrowthHealthSnapshot> {
@@ -122,16 +126,31 @@ export class GrowthTelemetryHealth extends DurableObject {
       input.hours > 720
     )
       throw new TypeError("growth_health_window_invalid");
-    const now = new Date(),
-      since = new Date(now.getTime() - input.hours * 3600000);
-    this.state.storage.sql.exec(
-      "DELETE FROM health_seen WHERE at<?",
-      now.getTime() - 30 * 86400000,
-    );
-    this.state.storage.sql.exec(
-      "DELETE FROM health_minutes WHERE minute<?",
-      now.getTime() - 30 * 86400000,
-    );
+    const now = new Date();
+    this.prune(now.getTime(), 1);
+    return this.snapshot(now, input.hours);
+  }
+  private prune(now: number, maxBatches: number): boolean {
+    const sql = this.state.storage.sql;
+    for (let batch = 0; batch < maxBatches; batch++) {
+      sql.exec(
+        "DELETE FROM health_seen WHERE rowid IN (SELECT rowid FROM health_seen WHERE at < ? LIMIT ?)",
+        now - DAY_MS,
+        PRUNE_BATCH_SIZE,
+      );
+      const seen = sql.exec<{ n: number }>("SELECT changes() n").toArray()[0]?.n ?? 0;
+      sql.exec(
+        "DELETE FROM health_minutes WHERE minute IN (SELECT minute FROM health_minutes WHERE minute < ? LIMIT ?)",
+        now - 30 * DAY_MS,
+        PRUNE_BATCH_SIZE,
+      );
+      const minutes = sql.exec<{ n: number }>("SELECT changes() n").toArray()[0]?.n ?? 0;
+      if (seen < PRUNE_BATCH_SIZE && minutes < PRUNE_BATCH_SIZE) return false;
+    }
+    return true;
+  }
+  private snapshot(now: Date, hours: number): GrowthHealthSnapshot {
+    const since = new Date(now.getTime() - hours * 3600000);
     const row = this.state.storage.sql
       .exec<{
         offered: number;

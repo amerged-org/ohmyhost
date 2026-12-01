@@ -7,6 +7,18 @@ inputs:
   opentofu:
     description: Install the pinned OpenTofu binary for integration tests.
     default: "false"
+  pnpm-cache:
+    description: Restore and save the pnpm store through GitHub Actions.
+    default: "true"
+  turbo-cache:
+    description: Restore the newest compiled Turbo task outputs.
+    default: "true"
+  preview-worker:
+    description: Install preview spike worker dependencies when present.
+    default: "true"
+  contracts-build:
+    description: Build @ohmyhost/contracts during workspace setup.
+    default: "true"
 outputs:
   turbo-cache-key:
     description: The key under which the build job saves this commit's compiled task outputs.
@@ -17,19 +29,18 @@ outputs:
 runs:
   using: composite
   steps:
-    # The MacBook runner image bakes the ordinary npm pnpm package of the same version, because the
-    # standalone launcher fails on wrangler's `--env-file /dev/null`.
     - name: Install pnpm
       uses: pnpm/action-setup@ff378ebe6b225b0680b81c1ad4498ae0d1d3a5e3
       with:
         version: 10.28.2
         run_install: false
 
-    - name: Install Node.js and restore the pnpm store
+    - name: Install Node.js and optionally restore the pnpm store
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
       with:
         node-version: 24.6.0
-        cache: pnpm
+        cache: ${{ inputs.pnpm-cache == 'true' && 'pnpm' || '' }}
+        package-manager-cache: false
         cache-dependency-path: pnpm-lock.yaml
 
     - name: Read the toolchain versions that scope the cache key
@@ -45,6 +56,7 @@ runs:
     # Turbo still hashes every task input and runs what no restored entry matches, so a restored
     # entry from an older commit only makes an identical build faster.
     - name: Restore compiled task outputs
+      if: inputs.turbo-cache == 'true'
       id: turbo
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
@@ -59,6 +71,7 @@ runs:
       run: pnpm install --frozen-lockfile
 
     - name: Install preview spike worker dependencies
+      if: inputs.preview-worker == 'true'
       shell: bash
       run: |
         if test -f scripts/preview-spike/worker/package-lock.json; then
@@ -66,11 +79,24 @@ runs:
         fi
 
     - name: Build Product CLI contracts
+      if: inputs.contracts-build == 'true'
       shell: bash
       run: pnpm --filter @ohmyhost/contracts build
 
-    - name: Install OpenTofu
+    - name: Check preinstalled OpenTofu
       if: inputs.opentofu == 'true'
+      id: tofu-check
+      shell: bash
+      run: |
+        tofu_version="$(command -v tofu >/dev/null 2>&1 && tofu version 2>/dev/null || true)"
+        if printf '%s\n' "$tofu_version" | sed -n '1p' | grep -Fxq 'OpenTofu v1.12.6'; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install OpenTofu
+      if: inputs.opentofu == 'true' && steps.tofu-check.outputs.present != 'true'
       uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4
       with:
         tofu_version: 1.12.6

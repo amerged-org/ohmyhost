@@ -853,4 +853,81 @@ describe("Resend gateway Worker boundary", () => {
       vi.useRealTimers();
     }
   });
+
+  it("handles MailLocalBridgeEntrypoint.send validation, scope checks, and accepted sends", async () => {
+    const { MailLocalBridgeEntrypoint } = await import("../src/resend-worker.js");
+    const scope = {
+      organizationId: ids.organization,
+      projectId: ids.project,
+      environmentId: ids.environment,
+      domain: "mail.customer.example",
+    };
+    const configuredEnv = {
+      RUNTIME_CONFIGURATION_STATE: "configured",
+      RESEND_API_KEY: "re_test_key",
+      MAIL_SEND_RUNTIME: {},
+    };
+    const bridge = new MailLocalBridgeEntrypoint({} as never, configuredEnv as never);
+    expect(
+      (await bridge.send(new Request("https://mail.test/v1/send", { method: "GET" }), scope))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await bridge.send(
+          new Request("https://mail.test/v1/send", {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": "k1" },
+            body: JSON.stringify({
+              project_id: ids.organization,
+              to: "a@b.test",
+              subject: "Hi",
+              text: "Hello",
+            }),
+          }),
+          scope,
+        )
+      ).status,
+    ).toBe(401);
+    const accepted = await bridge.send(
+      new Request("https://mail.test/v1/send", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "k2" },
+        body: JSON.stringify({
+          project_id: ids.project,
+          to: "a@b.test",
+          subject: "Hi",
+          text: "Hello",
+        }),
+      }),
+      scope,
+    );
+    expect(accepted.status).toBe(202);
+    const badDownload = await bridge.downloadAttachment(
+      new Request("https://mail.test/v1/attachments/download", { method: "GET" }),
+      scope,
+    );
+    expect(badDownload.status).toBe(404);
+    const unconfigured = new MailLocalBridgeEntrypoint(
+      {} as never,
+      { RUNTIME_CONFIGURATION_STATE: "unconfigured" } as never,
+    );
+    expect(
+      (
+        await unconfigured.send(
+          new Request("https://mail.test/v1/send", {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": "k3" },
+            body: JSON.stringify({
+              project_id: ids.project,
+              to: "a@b.test",
+              subject: "Hi",
+              text: "Hello",
+            }),
+          }),
+          scope,
+        )
+      ).status,
+    ).toBe(503);
+  });
 });

@@ -434,13 +434,13 @@ describe("the monthly allowance", () => {
     ]);
   });
 
-  it("renews a Paid organization with 1000 credits until its coverage or the month ends", async () => {
+  it("renews manual and granted Paid access with 1000 credits until its coverage or the month ends", async () => {
     const org = (await newOrganization(control)).organizationId;
     await runRenew(org, OCT);
     const paid = await runSetPaid(
       org,
       "2026-12-20T00:00:00.000Z",
-      "stripe",
+      "manual",
       "2026-11-05T00:00:00.000Z",
     );
     expect(paid).toEqual({ changed: true });

@@ -36,6 +36,9 @@ export type CustomerRuntimeErrorCode =
   | "database_rls_transaction_failed"
   | "database_transaction_outcome_unknown"
   | "database_unavailable"
+  | "guest_database_limit_exceeded"
+  | "runtime_env_invalid"
+  | "runtime_env_unavailable"
   | "scheduled_context_invalid";
 
 export class CustomerRuntimeError extends Error {

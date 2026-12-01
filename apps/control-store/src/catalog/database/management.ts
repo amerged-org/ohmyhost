@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { CatalogContext } from "../common.js";
 import { instant, ulid } from "../common.js";
-import { CLAIM_SQL, currentDataEnvironment, claimParams } from "./authority.js";
+import { PLACEMENT_AUTHORITY_SQL, currentDataEnvironment, claimParams } from "./authority.js";
 import {
   DatabaseProviderConflictError,
   parseRegistration,
@@ -21,7 +21,7 @@ export async function resolveDatabaseManagementClaim(context: CatalogContext, ra
       `SELECT scope.physical_environment_id,scope.region FROM(
  SELECT ${currentDataEnvironment("e.organization_id", "e.project_id", "e.environment_id")} physical_environment_id,p.region FROM environments e JOIN projects p ON p.organization_id=e.organization_id AND p.project_id=e.project_id
  WHERE e.organization_id=?1 AND e.project_id=?2 AND e.environment_id=?3 AND e.name IN('dev','prod') AND p.owner_state='active' AND p.lifecycle_state IN('active','deleting')) scope
- WHERE EXISTS(${CLAIM_SQL.replaceAll("?3", "scope.physical_environment_id")})`,
+ WHERE EXISTS(${PLACEMENT_AUTHORITY_SQL.replaceAll("?3", "scope.physical_environment_id")})`,
     )
     .bind(
       input.organizationId,
@@ -51,7 +51,7 @@ export async function readDatabasePlacementPaidAccess(
   const input = placementPaidInput.parse(raw),
     db = (await context.router.routeOrganization(input.organizationId)).db;
   const claim = await db
-    .prepare(CLAIM_SQL)
+    .prepare(PLACEMENT_AUTHORITY_SQL)
     .bind(...claimParams(input))
     .all();
   if (claim.results.length !== 1) throw new DatabaseProviderConflictError();

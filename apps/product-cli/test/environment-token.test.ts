@@ -46,6 +46,7 @@ it("uses the supplied user token through the SDK without reading, refreshing or 
   const previous = getGlobalDispatcher();
   setGlobalDispatcher(transport);
   class SavedLoginsMustStayUnused implements ProfileRegistry {
+    readonly kind = "native";
     async list(): Promise<never> {
       throw new Error("Unexpected saved-login read");
     }
@@ -60,6 +61,12 @@ it("uses the supplied user token through the SDK without reading, refreshing or 
     }
     async remove(): Promise<never> {
       throw new Error("Unexpected saved-login deletion");
+    }
+    async prove(): Promise<never> {
+      throw new Error("Unexpected saved-login probe");
+    }
+    async owning(): Promise<never> {
+      throw new Error("Unexpected saved-login ownership");
     }
   }
   try {

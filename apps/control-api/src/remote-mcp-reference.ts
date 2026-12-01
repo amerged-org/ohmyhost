@@ -129,7 +129,7 @@ export function readApiReference(input: z.input<typeof apiReferenceInputSchema>)
     },
     availability:
       "This is server contract coverage. Use only tools actually exposed by your current host; documented API operations are not automatically callable MCP tools. " +
-      "See https://github.com/amerged-org/ohmyhost for the ohmyho.st hosting platform (OMH) and https://github.com/amerged-org/cloudflare-postgres for its PostgreSQL infrastructure (PGCF).",
+      "Trace builds and deployments in the public platform source at https://github.com/amerged-org/ohmyhost and database infrastructure at https://github.com/amerged-org/cloudflare-postgres. Your application source stays in your project.",
     operations: [],
     next_cursor: null,
   };

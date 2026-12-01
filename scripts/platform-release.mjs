@@ -220,6 +220,11 @@ export async function validateReleaseSecretsFile({ path, repositoryRoot }) {
     if (!/^[A-Za-z0-9+/]{43}=$/u.test(encoded) || Buffer.from(encoded, "base64").byteLength !== 32)
       throw new Error("Database registry key is invalid");
   }
+  if (Object.hasOwn(values, "JOB_APP_TOKEN_SECRET")) {
+    const secret = values.JOB_APP_TOKEN_SECRET;
+    if (typeof secret !== "string" || !/^[\x21-\x7e]{32,5120}$/u.test(secret))
+      throw new Error("Job app token secret is invalid");
+  }
   return Object.freeze({ contents, names: Object.freeze(Object.keys(values).sort()) });
 }
 
@@ -647,7 +652,7 @@ export async function releaseWorker({
   if (nativeAtomicMode === "v1" && rehearsal === undefined)
     throw new Error("Native atomic snapshot mode requires a validated Core-first train rehearsal");
   if (allowContainerBootstrap && rehearsal === undefined)
-    throw new Error("Preview Container bootstrap requires an approved train rehearsal");
+    throw new Error("Container bootstrap requires an approved train rehearsal");
   if (coreWorker && rehearsal === undefined)
     assertControlCoreStandaloneLaunchPolicy(
       core === undefined
@@ -888,15 +893,18 @@ export async function releaseWorker({
       throw new Error("version readback did not match the uploaded version");
     // Service props and D1 IDs confer authority; an upload receipt cannot prove those capabilities.
     verifyDeclaredVersionBindings(
-      {
-        services: configuration.services,
-        d1_databases: configuration.d1_databases,
-        ...(coreWorker || devAtomicMode === "v1"
-          ? { vars: configuration.vars }
-          : nativeAtomicMode === "v1"
-            ? { vars: { NATIVE_AUTH_ATOMIC_SNAPSHOT_MODE: "v1" } }
-            : {}),
-      },
+      /^ohmyho-job-publisher-(?:poc-private-fullstack|production)$/u.test(workerName)
+        ? configuration
+        : {
+            name: configuration.name,
+            services: configuration.services,
+            d1_databases: configuration.d1_databases,
+            ...(coreWorker || devAtomicMode === "v1"
+              ? { vars: configuration.vars }
+              : nativeAtomicMode === "v1"
+                ? { vars: { NATIVE_AUTH_ATOMIC_SNAPSHOT_MODE: "v1" } }
+                : {}),
+          },
       view.resources?.bindings ?? [],
     );
 
@@ -1195,6 +1203,14 @@ export async function verifyWorkerReleaseReceipt({
   verifyDeclaredVersionBindings(deployedConfiguration, version.resources?.bindings ?? []);
   await verifyEgressObservability({ configuration, run, wrangler, fetch, env });
   await verifyControlApiInvocationLogs({ configuration, run, wrangler, fetch, env });
+  await requireAttachedCustomDomains({
+    configuration,
+    workerName: receipt.workerName,
+    accountId: configuration.account_id,
+    run,
+    wrangler,
+    fetch,
+  });
   await verifyContainerReleaseReceipt({
     configuration,
     receipt,
@@ -1241,6 +1257,32 @@ export function verifyDeclaredVersionBindings(configuration, bindings) {
     )
       throw new Error("Completed Worker Durable Object binding drifted");
   }
+  if (
+    /^ohmyho-job-publisher-(?:poc-private-fullstack|production)$/u.test(configuration.name ?? "")
+  ) {
+    named("CLOUDFLARE_JOB_PUBLISH_TOKEN", "secret_text");
+    named("JOB_APP_TOKEN_SECRET", "secret_text");
+    const workflow = named("JOB_PUBLICATIONS", "workflow");
+    if (
+      workflow.workflow_name !== configuration.workflows?.[0]?.name ||
+      workflow.class_name !== "JobPublication"
+    )
+      throw new Error("Completed Job Publisher Workflow binding drifted");
+    for (const declaration of configuration.ratelimits ?? []) {
+      const observed = named(declaration.name, "ratelimit");
+      if (
+        String(observed.namespace_id) !== String(declaration.namespace_id) ||
+        observed.simple?.limit !== declaration.simple?.limit ||
+        observed.simple?.period !== declaration.simple?.period
+      )
+        throw new Error("Completed Job Publisher rate-limit binding drifted");
+    }
+  }
+  if (
+    /^ohmyho-wfp-management-(?:poc-private-fullstack|production)$/u.test(configuration.name ?? "")
+  ) {
+    named("JOB_APP_TOKEN_SECRET", "secret_text");
+  }
   for (const declaration of configuration.d1_databases ?? [])
     if (named(declaration.binding, "d1").id !== declaration.database_id)
       throw new Error("Completed Worker D1 binding drifted");
@@ -1263,7 +1305,7 @@ export function verifyDeclaredVersionBindings(configuration, bindings) {
 
 export async function verifyEgressObservability({ configuration, run, wrangler, fetch, env }) {
   if (
-    !/^ohmyho-wfp-egress-(?:poc-private-fullstack|production|v3-poc-private-fullstack)$/u.test(
+    !/^ohmyho-wfp-egress-(?:poc-private-fullstack|production|v3-poc-private-fullstack|v4-poc-private-fullstack)$/u.test(
       configuration.name,
     )
   )

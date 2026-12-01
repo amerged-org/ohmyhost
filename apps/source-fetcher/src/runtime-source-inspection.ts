@@ -1,7 +1,11 @@
-import { FrameworkConversionDiagnosticError } from "@ohmyhost/contracts";
+import {
+  FrameworkConversionDiagnosticError,
+  MAXIMUM_RUNTIME_SOURCE_BYTES,
+} from "@ohmyhost/contracts";
 import { SOCKET_PRIMITIVE_SPECIFIER } from "@ohmyhost/contracts/framework-source-rules";
 import {
   inspectWorkerRuntimeImports,
+  isNextTestSourcePath,
   NextRuntimeSourceSyntaxError,
   NextWorkersIncompatibleError,
 } from "@ohmyhost/adapter-next";
@@ -39,6 +43,7 @@ export class RuntimeSourceInspectionLimitError extends Error {
 export function inspectReachableRuntimeSources(
   plan: FrameworkPlan,
   archive: ReadonlyMap<string, Uint8Array | null>,
+  oversizedPaths?: ReadonlySet<string>,
 ) {
   const prefix = plan.applicationRoot === "." ? "" : `${plan.applicationRoot}/`;
   const files = new Map<string, Uint8Array | null>(
@@ -46,15 +51,21 @@ export function inspectReachableRuntimeSources(
       .filter(([name]) => name.startsWith(prefix))
       .map(([name, body]) => [name.slice(prefix.length), body]),
   );
+  const oversized = new Set<string>(
+    [...(oversizedPaths ?? [])]
+      .filter((name) => name.startsWith(prefix))
+      .map((name) => name.slice(prefix.length)),
+  );
   const sources = new Map<string, string>();
   if (plan.runtime === "static") return { sources, socketPath: null, socketPrimitivePath: null };
   const pending = [...files.keys()].filter((name) =>
     plan.adapter === "astro"
-      ? /^(?:src\/(?:pages\/|middleware(?:\.|\/))|src\/components\/)/u.test(name) &&
+      ? /^src\/(?:pages\/|components\/|actions\/|middleware(?:\.|\/))/u.test(name) &&
         SOURCE.test(name)
       : plan.adapter === "nextjs"
-        ? /^(?:(?:src\/)?(?:app|pages)\/|(?:src\/)?(?:middleware|proxy)\.)/u.test(name) &&
-          SOURCE.test(name)
+        ? /^(?:src\/)?(?:(?:app|pages)\/|(?:middleware|proxy|instrumentation)\.)/u.test(name) &&
+          SOURCE.test(name) &&
+          !isNextTestSourcePath(name)
         : plan.adapter === "tanstack-start"
           ? /^(?:src\/routes\/|src\/(?:server|start|ssr)\.)/u.test(name) && SOURCE.test(name)
           : name ===
@@ -73,9 +84,21 @@ export function inspectReachableRuntimeSources(
     if (name === undefined || sources.has(name)) continue;
     const body = files.get(name);
     if (body === undefined || !SOURCE.test(name)) continue;
-    if (body === null) throw new RuntimeSourceInspectionLimitError();
+    if (body === null) {
+      if (oversized.has(name))
+        throw new FrameworkConversionDiagnosticError({
+          code: "runtime_source_file_too_large",
+          path: name,
+        });
+      throw new RuntimeSourceInspectionLimitError();
+    }
     total += body.byteLength;
-    if (body.byteLength > 256 * 1024 || total > 8 * 1024 * 1024 || sources.size >= 2_000)
+    if (body.byteLength > MAXIMUM_RUNTIME_SOURCE_BYTES)
+      throw new FrameworkConversionDiagnosticError({
+        code: "runtime_source_file_too_large",
+        path: name,
+      });
+    if (total > 8 * 1024 * 1024 || sources.size >= 2_000)
       throw new RuntimeSourceInspectionLimitError();
     let source: string;
     try {
@@ -103,7 +126,16 @@ export function inspectReachableRuntimeSources(
           code: "astro_template_import_unsupported",
           path: name,
         });
-      source = fences.map((fence) => fence[1]).join("\n");
+      // Retain each frontmatter block's original line and column for parser locations.
+      let cursor = 0;
+      let frontmatter = "";
+      for (const fence of fences) {
+        const openingEnd = source.indexOf("\n", fence.index) + 1;
+        const body = fence[1] ?? "";
+        frontmatter += source.slice(cursor, openingEnd).replace(/[^\r\n]/gu, " ") + body;
+        cursor = openingEnd + body.length;
+      }
+      source = frontmatter;
     }
     sources.set(name, source);
     const inspected = inspectWorkerRuntimeImports(name, source);

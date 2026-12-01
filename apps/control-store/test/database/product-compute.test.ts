@@ -20,6 +20,7 @@ import {
 import { revokeMcpConsent } from "../../src/catalog/identity/mcp-delegations.js";
 import { readProductDatabaseOperation } from "../../src/catalog/database/product-writes.js";
 import { seedProductRuntimeFixture } from "../support/product-runtime-fixture.js";
+import { openMigrationJob } from "../support/migration-job-fixture.js";
 import { createTestControl, coreRouter, type TestControl } from "../support/control-d1.js";
 import { exhaust, grantOneTime, makePaid } from "../support/credit-fixtures.js";
 import { OVERRUN_CEILING_MICROS } from "../../src/catalog/credit/index.js";
@@ -91,6 +92,12 @@ it("accepts, claims and reserves a compute change and completes it with a confir
     physicalEnvironmentId: f.physical,
     target: { databaseId: f.database, targetVersion: 1 },
   });
+  // A resize waits for an unfinished database migration job of the project.
+  const endJob = await openMigrationJob(control.core, f);
+  await expect(acceptProductCompute(f.context, input)).rejects.toMatchObject({
+    code: "compute_change_pending",
+  });
+  await endJob();
   expect(await acceptProductCompute(f.context, input)).toEqual({
     outcome: "created",
     operationId: input.operationId,

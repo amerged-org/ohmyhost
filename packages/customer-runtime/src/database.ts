@@ -14,6 +14,20 @@ const MAX_RESULT_NODES = 10_000;
 const MAX_RESULT_BYTES = 1024 * 1024;
 const MAX_VALUE_DEPTH = 8;
 
+/** Client- and gateway-enforced Postgres query, parameter, transaction and result limits. */
+export const DATABASE_CLIENT_LIMITS = Object.freeze({
+  maxQueryBytes: MAX_QUERY_BYTES,
+  maxParameters: MAX_PARAMETERS,
+  maxParameterBytes: MAX_PARAMETER_BYTES,
+  maxJsonParameterBytes: MAX_JSON_PARAMETER_BYTES,
+  maxKeyBytes: MAX_KEY_BYTES,
+  maxTransactionQueries: MAX_TRANSACTION_QUERIES,
+  maxResultRows: MAX_RESULT_ROWS,
+  maxResultNodes: MAX_RESULT_NODES,
+  maxResultBytes: MAX_RESULT_BYTES,
+  maxValueDepth: MAX_VALUE_DEPTH,
+} as const);
+
 export type CustomerDatabaseJson =
   | string
   | number
@@ -42,6 +56,21 @@ export interface CustomerDatabaseBinding {
   openRls?(
     identity: CustomerDatabaseRlsIdentity | null,
   ): Promise<CustomerDatabaseRlsConnectionStub>;
+}
+
+export interface CustomerPasswordUnavailable {
+  readonly status: 503;
+  readonly code: "password_hash_unavailable";
+  readonly retry_after_seconds: number;
+}
+
+/** The deployed Dev/Prod database binding includes password hashing. Live Preview is SQL-only. */
+export interface CustomerPasswordBinding extends CustomerDatabaseBinding {
+  hashPassword(password: string): Promise<string | CustomerPasswordUnavailable>;
+  verifyPassword(input: {
+    hash: string;
+    password: string;
+  }): Promise<boolean | CustomerPasswordUnavailable>;
 }
 
 /** Private lifecycle RPC. Only query is exposed to the application callback. */
@@ -113,7 +142,7 @@ export function createPrivateDatabaseClient(
       if (typeof binding.open !== "function") throw unavailable();
       let stub: CustomerDatabaseConnectionStub;
       try {
-        stub = await binding.open();
+        stub = await settled(binding.open());
       } catch {
         throw unavailable();
       }
@@ -142,7 +171,7 @@ export function createPrivateDatabaseClient(
       const parsed = validateQuery(input);
       let raw: unknown;
       try {
-        raw = await binding.query(parsed);
+        raw = await settled(binding.query(parsed));
       } catch {
         throw unavailable();
       }
@@ -153,7 +182,7 @@ export function createPrivateDatabaseClient(
       const parsed = validateTransaction(queries);
       let raw: unknown;
       try {
-        raw = await binding.transaction(parsed);
+        raw = await settled(binding.transaction(parsed));
       } catch {
         throw unavailable();
       }
@@ -183,7 +212,7 @@ async function runRlsTransaction<Result>(
   if (typeof binding.openRls !== "function") throw unavailable();
   let stub: CustomerDatabaseRlsConnectionStub;
   try {
-    stub = await binding.openRls(wireIdentity);
+    stub = await settled(binding.openRls(wireIdentity));
   } catch {
     throw unavailable();
   }
@@ -271,7 +300,22 @@ function throwRlsFailure(value: unknown, duringCommit = false): void {
 }
 
 function throwStatementFailure(value: unknown): void {
-  if (!isRecord(value) || value["type"] !== "ohmyhost.database-error/v1") return;
+  if (!isRecord(value)) return;
+  if (value["type"] === "ohmyhost.database-query-error/v1") {
+    const reason = value["reason"];
+    if (
+      Object.keys(value).sort().join(",") !== "reason,type" ||
+      (reason !== "payload_too_large" && reason !== "query_invalid")
+    ) {
+      invalidResponse();
+    }
+    invalidQuery(
+      reason === "payload_too_large"
+        ? "database gateway rejected the request payload as too large (HTTP 413)"
+        : "database gateway rejected the query as invalid (HTTP 400)",
+    );
+  }
+  if (value["type"] !== "ohmyhost.database-error/v1") return;
   const sqlstate = value["sqlstate"];
   if (
     Object.keys(value).sort().join(",") !== "sqlstate,type" ||
@@ -279,6 +323,13 @@ function throwStatementFailure(value: unknown): void {
     !/^[0-9A-Z]{5}$/u.test(sqlstate)
   )
     invalidResponse();
+  if (sqlstate === "OH001") {
+    throw new CustomerRuntimeError(
+      "guest_database_limit_exceeded",
+      false,
+      "Temporary guest preview databases are limited to 5 tables and 5 MiB. Claim your preview and sign up at ohmyho.st to unlock full Postgres databases.",
+    );
+  }
   throw new CustomerDatabaseError(sqlstate);
 }
 
@@ -288,17 +339,24 @@ function validateQuery(
   inConnection = false,
   inRls = false,
 ): CustomerDatabaseQuery {
-  if (!isRecord(value) || Object.keys(value).sort().join(",") !== "text,values") invalidQuery();
+  if (!isRecord(value) || Object.keys(value).sort().join(",") !== "text,values") {
+    invalidQuery("query must have exact keys text and values");
+  }
   const text = value["text"];
   const values = value["values"];
-  if (
-    typeof text !== "string" ||
-    text.trim().length === 0 ||
-    new TextEncoder().encode(text).byteLength > MAX_QUERY_BYTES ||
-    !Array.isArray(values) ||
-    values.length > MAX_PARAMETERS
-  ) {
-    invalidQuery();
+  if (typeof text !== "string" || text.trim().length === 0) {
+    invalidQuery("query text must be a non-empty string");
+  }
+  if (new TextEncoder().encode(text).byteLength > MAX_QUERY_BYTES) {
+    invalidQuery(`query text exceeds maxQueryBytes (${MAX_QUERY_BYTES})`);
+  }
+  if (!Array.isArray(values)) {
+    invalidQuery("query values must be an array");
+  }
+  if (values.length > MAX_PARAMETERS) {
+    invalidQuery(
+      `parameter count exceeds maxParameters (${MAX_PARAMETERS}); batch writes or use array parameters with UNNEST`,
+    );
   }
   validateSql(text, inConnection, inRls);
   const budget = aggregateBudget ?? { nodes: 1, bytes: 2 };
@@ -309,8 +367,9 @@ function validateQuery(
       (Array.isArray(parsed) ||
         (isRecord(parsed) && !(parsed instanceof Date) && !(parsed instanceof Uint8Array))) &&
       workerJsonParameterBytes(parsed) > MAX_JSON_PARAMETER_BYTES
-    )
-      invalidQuery();
+    ) {
+      invalidQuery(`JSON parameter exceeds maxJsonParameterBytes (${MAX_JSON_PARAMETER_BYTES})`);
+    }
     return parsed;
   });
   return Object.freeze({
@@ -321,13 +380,17 @@ function validateQuery(
 
 function validateTransaction(value: unknown): readonly CustomerDatabaseQuery[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_TRANSACTION_QUERIES) {
-    invalidQuery();
+    invalidQuery(
+      `transaction must contain 1 to maxTransactionQueries (${MAX_TRANSACTION_QUERIES}) queries`,
+    );
   }
   const budget = { nodes: 1, bytes: 2 };
   const queries = value.map((query, index) => {
     if (index > 0) consume(budget, 1, MAX_PARAMETER_BYTES, invalidQuery);
     budget.nodes += 1;
-    if (budget.nodes > MAX_RESULT_NODES) invalidQuery();
+    if (budget.nodes > MAX_RESULT_NODES) {
+      invalidQuery(`parameter graph exceeds maxResultNodes (${MAX_RESULT_NODES})`);
+    }
     consume(budget, 2, MAX_PARAMETER_BYTES, invalidQuery);
     return validateQuery(query, budget);
   });
@@ -479,10 +542,15 @@ function validateStructured(
   budget: { nodes: number; bytes: number },
   depth: number,
   maximumBytes: number,
-  invalid: () => never,
+  invalid: (detail?: string) => never,
 ): unknown {
   budget.nodes += 1;
-  if (budget.nodes > MAX_RESULT_NODES || depth > MAX_VALUE_DEPTH) invalid();
+  if (budget.nodes > MAX_RESULT_NODES) {
+    invalid(`payload exceeds maxResultNodes (${MAX_RESULT_NODES})`);
+  }
+  if (depth > MAX_VALUE_DEPTH) {
+    invalid(`value nesting exceeds maxValueDepth (${MAX_VALUE_DEPTH})`);
+  }
   if (value === null || typeof value === "boolean") {
     consume(budget, value === null ? 4 : value ? 4 : 5, maximumBytes, invalid);
     return value;
@@ -563,26 +631,38 @@ function unavailable(): CustomerRuntimeError {
   return new CustomerRuntimeError("database_unavailable", true);
 }
 
+/** A call the binding never answers fails as unavailable after this long instead of holding the caller's request. */
+const CALL_DEADLINE_MS = 30_000;
+function settled<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(unavailable()), CALL_DEADLINE_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function consume(
   budget: { bytes: number },
   bytes: number,
   maximum: number,
-  invalid: () => never,
+  invalid: (detail?: string) => never,
 ): void {
   budget.bytes += bytes;
-  if (budget.bytes > maximum) invalid();
+  if (budget.bytes > maximum) invalid(`payload exceeds byte limit (${maximum})`);
 }
 
 function jsonStringBytes(value: string): number {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
-function invalidQuery(): never {
-  throw new CustomerRuntimeError("database_query_invalid", false);
+function invalidQuery(detail?: string): never {
+  throw new CustomerRuntimeError("database_query_invalid", false, detail);
 }
 
-function invalidResponse(): never {
-  throw new CustomerRuntimeError("database_response_invalid", false);
+function invalidResponse(detail?: string): never {
+  throw new CustomerRuntimeError("database_response_invalid", false, detail);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

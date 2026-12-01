@@ -5,7 +5,7 @@ import { createCreditCommands, setProjectBudget } from "../../src/catalog/credit
 import { bucketOf, SharedCoreRouter } from "../../src/router.js";
 import { createTestControl, type TestControl } from "../support/control-d1.js";
 import { seedCandidate } from "../support/provisioning-cleanup-fixtures.js";
-import type { CreditCore, Dependencies } from "../../../credit-service/src/port.js";
+import type { CreditCore, Dependencies, UsageLine } from "../../../credit-service/src/port.js";
 import { runPgcf } from "../../../credit-service/src/pgcf.js";
 import { runR2 } from "../../../credit-service/src/r2.js";
 import { readUsage } from "../../../credit-service/src/report.js";
@@ -373,18 +373,31 @@ describe("the credit service over the real Core", () => {
 });
 
 describe("a window beyond the Core's input cap over the real Core", () => {
-  it("is booked in the layout it began with, with real ids, whichever side of 2000 lines a retry falls", async () => {
-    const p = await newOrganization(control);
-    const lineOf = (index: number) => ({
+  let p: Awaited<ReturnType<typeof newOrganization>>;
+  let atCap: UsageLine[];
+  let aboveCap: UsageLine[];
+  beforeAll(async () => {
+    p = await newOrganization(control);
+    const candidates = Array.from({ length: 20_000 }, (_, index) => ({
       projectId: p.projectId,
-      environmentId: ulidOf("window-environment", index),
+      environmentId: ulidOf("window-environment", index + 1),
       meter: "wfp.requests",
       quantity: "1",
       unit: "request",
       rateCardId: "usage-2026-10-v1",
       chargeMicros: 2,
-    });
-    const lines = (count: number) => Array.from({ length: count }, (_, index) => lineOf(index + 1));
+    }));
+    // Four populated parts exercise partial success and retry without dozens of D1 round trips.
+    const parts = splitParts(candidates)
+      .filter(({ lines }) => lines.length > 500)
+      .slice(0, 4);
+    atCap = parts.flatMap(({ lines }) => lines.slice(0, 500));
+    const extra = parts[0]?.lines[500];
+    if (atCap.length !== 2000 || !extra) throw new Error("Expected four populated posting parts");
+    aboveCap = [...atCap, extra];
+  }, 60_000);
+
+  it("is booked in the layout it began with, with real ids, whichever side of 2000 lines a retry falls", async () => {
     const deps = (commands: CreditCore): Dependencies => ({
       core: commands,
       usageLogs: new MemoryBucket(),
@@ -395,12 +408,12 @@ describe("a window beyond the Core's input cap over the real Core", () => {
       now: () => NOW,
       log: () => undefined,
     });
-    const post = (commands: CreditCore, window: string, count: number) =>
+    const post = (commands: CreditCore, window: string, lines: readonly UsageLine[]) =>
       postOrganizations(
         deps(commands),
         newReport("wfp"),
         window,
-        new Map([[p.organizationId, lines(count)]]),
+        new Map([[p.organizationId, lines]]),
       );
     const usageOf = async (window: string) =>
       (await core.readLogsToday({ organizationId: p.organizationId })).filter(
@@ -411,7 +424,7 @@ describe("a window beyond the Core's input cap over the real Core", () => {
 
     // Split, then fewer lines: the last part fails once; the retry follows the booked layout and books it.
     const split = "2026-10-30T10:00:00.000Z";
-    const last = Math.max(...splitParts(lines(2001)).map((part) => part.part));
+    const last = Math.max(...splitParts(aboveCap).map((part) => part.part));
     let lost = true;
     const flaky: CreditCore = {
       ...core,
@@ -420,13 +433,14 @@ describe("a window beyond the Core's input cap over the real Core", () => {
         return core.postUsage(input);
       },
     };
-    await expect(post(flaky, split, 2001)).rejects.toThrow("lost");
+    await expect(post(flaky, split, aboveCap)).rejects.toThrow("lost");
     lost = false;
-    await post(flaky, split, 2000);
+    await post(flaky, split, atCap);
     const parts = await usageOf(split);
     const environments = booked(parts).map((line) => line.environmentId);
-    expect(new Set(environments).size).toBe(environments.length);
-    for (const line of lines(2000)) expect(environments).toContain(line.environmentId);
+    const bookedEnvironments = new Set<string | null>(environments);
+    expect(bookedEnvironments.size).toBe(environments.length);
+    expect(atCap.filter((line) => !bookedEnvironments.has(line.environmentId))).toEqual([]);
     expect(parts.every((row) => (row.detail as { split?: boolean }).split === true)).toBe(true);
     expect(await all(control.core, "SELECT 1 FROM usage_post_failure")).toEqual([]);
     expect(parts.every((row) => row.key.startsWith(`usage:wfp:${p.organizationId}:`))).toBe(true);
@@ -434,13 +448,13 @@ describe("a window beyond the Core's input cap over the real Core", () => {
       200_000_000 - 2 * environments.length,
     );
     const again = newReport("wfp");
-    await postOrganizations(deps(core), again, split, new Map([[p.organizationId, lines(2000)]]));
+    await postOrganizations(deps(core), again, split, new Map([[p.organizationId, atCap]]));
     expect(again).toMatchObject({ posted: 0, duplicates: parts.length });
 
     // Whole, then one more line: the window stays what it was, and the extra line is a late line of a booked key.
     const whole = "2026-10-30T11:00:00.000Z";
-    await post(core, whole, 2000);
-    await post(core, whole, 2001);
+    await post(core, whole, atCap);
+    await post(core, whole, aboveCap);
     const one = await usageOf(whole);
     expect(one).toHaveLength(1);
     expect(booked(one)).toHaveLength(2000);

@@ -46,7 +46,10 @@ function fixture(response: Response) {
     quickAction: vi.fn<BrowserBinding["quickAction"]>(async () => response),
   };
   const limiter = { limit: vi.fn(async () => ({ success: true })) };
-  const journal = { record: vi.fn(async () => undefined) };
+  const journal = {
+    record: vi.fn(async () => undefined),
+    clear: vi.fn<(reservationId: string) => Promise<void>>(async () => undefined),
+  };
   return {
     runtime,
     browser,
@@ -184,6 +187,7 @@ describe("Browser gateway", () => {
     "<embed\t src='https://observer.example'>",
     "</ PoRtAl>",
     "<fencedframe/> that must not be forwarded",
+    "<MeTa HTTP-EQUIV=content-type content=plain>",
   ])("rejects resource hints and nested browsing contexts before Browser Run: %s", async (html) => {
     const f = fixture(new Response(Uint8Array.from(await pdf(1)).buffer));
     const response = await f.gateway.fetch(request(html));
@@ -226,7 +230,10 @@ describe("Browser gateway", () => {
         html: "<h1>hello</h1>",
         cacheTTL: 0,
         setJavaScriptEnabled: false,
-        allowRequestPattern: ["^data:"],
+        allowRequestPattern: [
+          "^data:image/(?:png|jpeg|gif|webp|avif);",
+          "^data:font/(?:woff|woff2);",
+        ],
         actionTimeout: expect.any(Number),
         gotoOptions: { timeout: expect.any(Number) },
         pdfOptions: {
@@ -246,11 +253,13 @@ describe("Browser gateway", () => {
       reservationId,
       browserMs: "123",
     });
+    expect(f.journal.clear).toHaveBeenCalledWith(reservationId);
     const fractional = fixture(
       new Response(Uint8Array.from(bytes).buffer, {
         headers: { "x-browser-ms-used": "1393.57373046875" },
       }),
     );
+    fractional.journal.clear.mockRejectedValueOnce(new Error("journal unavailable"));
     expect((await fractional.gateway.fetch(request("x"))).status).toBe(200);
     expect(fractional.runtime.settle).toHaveBeenCalledWith({
       scope: billScope,
@@ -676,8 +685,14 @@ describe("Browser gateway", () => {
     await providerStart;
     controller.abort();
     expect((await aborted).status).toBe(499);
+    const cancel = vi.fn(async () => {
+      throw new Error("provider stream disconnected");
+    });
+    const pull = vi.fn((stream: ReadableStreamDefaultController<Uint8Array>) => stream.close());
     finishProvider(
-      new Response(Uint8Array.from(slowBytes).buffer, { headers: { "x-browser-ms-used": "55" } }),
+      new Response(new ReadableStream<Uint8Array>({ pull, cancel }, { highWaterMark: 0 }), {
+        headers: { "x-browser-ms-used": "55" },
+      }),
     );
     await Promise.all(tasks);
     expect(dispatched.runtime.settle).toHaveBeenCalledTimes(1);
@@ -687,5 +702,7 @@ describe("Browser gateway", () => {
       browserMs: "55",
     });
     expect(dispatched.runtime.release).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(pull).not.toHaveBeenCalled();
   });
 });

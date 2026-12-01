@@ -1,3 +1,4 @@
+import { GUEST_POOL_ORGANIZATION_ID } from "@ohmyhost/contracts/previews";
 import type { D1Database, D1PreparedStatement, D1Result } from "../../d1-types.js";
 import { storedTimestamp } from "../../timestamps.js";
 import {
@@ -62,7 +63,8 @@ export function runtimeDecision(facts: RuntimeFacts): RuntimeDecision {
   const used = project !== null && project.period === monthPeriod(now) ? project.usedMicros : 0;
   const reason: RuntimeDenial | null = !facts.active
     ? "project_unavailable"
-    : account.availableMicros === 0 &&
+    : account.organizationId !== GUEST_POOL_ORGANIZATION_ID &&
+        account.availableMicros === 0 &&
         (account.graceLapsed || account.overrunMonthMicros >= OVERRUN_CEILING_MICROS)
       ? "insufficient_organization_credits"
       : project !== null &&

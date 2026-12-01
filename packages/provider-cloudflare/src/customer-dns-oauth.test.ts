@@ -212,7 +212,10 @@ describe("Cloudflare customer DNS OAuth", () => {
       .mockResolvedValueOnce(new Response(null, { status: 200 }));
     const provider = providerWith(fetch);
 
-    await expect(provider.exchangeAuthorizationCode("authorization-code-1")).resolves.toEqual({
+    const verifier = "v".repeat(43);
+    await expect(
+      provider.exchangeAuthorizationCode("authorization-code-1", verifier),
+    ).resolves.toEqual({
       accessToken: TOKEN,
       refreshToken: REFRESH_TOKEN,
       tokenType: "Bearer",
@@ -229,7 +232,7 @@ describe("Cloudflare customer DNS OAuth", () => {
     const refresh = fetch.mock.calls[1];
     expect(new Headers(exchange?.[1]?.headers).get("authorization")).toMatch(/^Basic /u);
     expect(String(exchange?.[1]?.body)).toBe(
-      `code=authorization-code-1&grant_type=authorization_code&redirect_uri=${encodeURIComponent(REDIRECT_URI)}`,
+      `code=authorization-code-1&grant_type=authorization_code&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&code_verifier=${verifier}`,
     );
     expect(String(refresh?.[1]?.body)).toBe(
       `grant_type=refresh_token&refresh_token=${REFRESH_TOKEN}`,
@@ -394,7 +397,7 @@ describe("Cloudflare customer DNS OAuth", () => {
     const legacyFreeRecord = {
       ...freeRecord,
       id: "d".repeat(32),
-      content: "customers.poc.aixyte.com",
+      content: "customers.poc.installation.example.test",
     };
     const legacyFree = [legacyFreeRecord];
     const migrationFetch = vi
@@ -804,7 +807,7 @@ describe("Cloudflare customer DNS OAuth", () => {
       {
         type: "CNAME" as const,
         name: "app.example.com",
-        content: "customers.poc.aixyte.com",
+        content: "customers.poc.installation.example.test",
         ttl: 1,
         proxied: true,
         comment: "ohmyhost:01ARZ3NDEKTSV4RRFFQ69G5FAV:traffic:v1",
@@ -966,7 +969,7 @@ describe("Cloudflare customer DNS OAuth", () => {
     const desired = {
       type: "CNAME" as const,
       name: "app.example.com",
-      content: "customers.poc.aixyte.com",
+      content: "customers.poc.installation.example.test",
       ttl: 1,
       proxied: true,
       comment: "ohmyhost:01ARZ3NDEKTSV4RRFFQ69G5FAV:traffic:v1",

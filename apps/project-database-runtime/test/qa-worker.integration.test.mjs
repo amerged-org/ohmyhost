@@ -201,7 +201,7 @@ it("executes the actual QA entrypoint through workerd and a PostgreSQL socket wi
       });
     expect((await send("prepare", registration)).status).toBe(200);
     expect((await send("mode", "normal")).status).toBe(204);
-    expect((await execute("CREATE TEMP TABLE preview_qa_notes(id integer)")).status).toBe(200);
+    expect((await execute("CREATE TABLE preview_qa_notes(id integer)")).status).toBe(200);
     expect((await execute("INSERT INTO preview_qa_notes VALUES (1)")).status).toBe(200);
     expect(
       (

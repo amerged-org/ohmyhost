@@ -32,9 +32,9 @@ const PENDING = ["frozen_install", "framework_build", "reachable_runtime_sources
 const COMPANION = "export default { fetch() { return new Response('ok'); } };\n";
 const MIGRATION_REASON = {
   destructive:
-    "It contains DROP, TRUNCATE, INSERT, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, CREATE OR REPLACE, or ALTER TABLE other than ADD; move row changes to 'ohmyhost database write'.",
+    "Use additive DDL or a supported replacement of a migrator-owned function or trigger. Keep the target signature and function properties, and put a restricted trigger drop immediately before its matching create. Move row changes to 'ohmyhost database write'.",
   unsupported:
-    "It has a statement other than CREATE TABLE, TYPE, DOMAIN, SEQUENCE, VIEW, MATERIALIZED VIEW, TRIGGER, INDEX or FUNCTION, ALTER TABLE ... ADD, COMMENT ON, CREATE SCHEMA IF NOT EXISTS auth|extensions|private or CREATE EXTENSION IF NOT EXISTS pgcrypto|btree_gist|unaccent; or a function not in LANGUAGE sql or plpgsql, SECURITY DEFINER without SET search_path, or the word ohmyhost, comments included.",
+    "Check the hosted migration rules and use schema-qualified targets for replacements. An existing function replacement must preserve its properties and use SECURITY INVOKER and the same SQL or PL/pgSQL language.",
 } as const;
 
 const temporaryDirectories: string[] = [];
@@ -199,6 +199,7 @@ describe("repository initialization", () => {
       source: "./src/preview-transport.ts",
       types: "./dist/preview-transport.d.ts",
       import: "./dist/preview-transport.js",
+      default: "./dist/preview-transport.js",
     });
     expect(runtimeSource).not.toContain("ohmyho.st/releases");
   });
@@ -1652,12 +1653,12 @@ describe("repository initialization", () => {
       {
         code: "migration_sql_not_admitted",
         path: "postgres/migrations/20260823000000_foundation.sql",
-        message: `PostgreSQL migration '20260823000000_foundation.sql' is not admitted (unsupported): ${MIGRATION_REASON.unsupported} Migrations are expand-only. Fix the file before its first deployment; never edit a migration a deployment already applied.`,
+        message: `PostgreSQL migration '20260823000000_foundation.sql' is not admitted (unsupported): ${MIGRATION_REASON.unsupported} statement 'SET SEARCH_PATH' is not in the expand-only DDL allowlist. Migrations are expand-only. Fix the file before its first deployment; never edit a migration a deployment already applied.`,
       },
       {
         code: "migration_sql_not_admitted",
         path: "postgres/migrations/20260823010000_seed.sql",
-        message: `PostgreSQL migration '20260823010000_seed.sql' is not admitted (destructive): ${MIGRATION_REASON.destructive} Migrations are expand-only. Fix the file before its first deployment; never edit a migration a deployment already applied.`,
+        message: `PostgreSQL migration '20260823010000_seed.sql' is not admitted (destructive): ${MIGRATION_REASON.destructive} statement 'INSERT' is not admitted; migrations are expand-only DDL without data writes or manual transactions. Migrations are expand-only. Fix the file before its first deployment; never edit a migration a deployment already applied.`,
       },
     ]);
     await expect(initializeRepository({ directory, dryRun: false })).rejects.toMatchObject({
@@ -2020,8 +2021,7 @@ describe("repository initialization", () => {
         );
         return;
       }
-      // The same catalog sentence planning answers with; only for ohmyhost.yaml init, which
-      // planning sends the agent to, names the exact field instead.
+      // Init renders the configuration issue locally and uses planning's catalog for other refusals.
       expect(result.blockers[0]).toEqual({
         code: diagnostic.code,
         path: diagnostic.path,
@@ -2263,14 +2263,13 @@ describe("repository initialization", () => {
 
     const result = await initializeRepository({ directory, dryRun: true });
 
-    // Planning refuses the same file and sends the agent here for the exact field. Nothing else
-    // is judged against a configuration that does not parse.
+    // Planning and init both name the invalid field and its allowed values.
     expect(result.blockers).toEqual([
       {
         code: "repository_configuration_invalid",
         path: "ohmyhost.yaml",
         message:
-          "ohmyhost.yaml is invalid: /runtime/mode must be equal to one of the allowed values. Fix that in ohmyhost.yaml and run init again; init never rewrites an existing ohmyhost.yaml, so do not delete it.",
+          'ohmyhost.yaml is invalid. /runtime/mode: "static", "edge", "functions", or "auto". Fix that in ohmyhost.yaml and run init again; init never rewrites an existing ohmyhost.yaml, so do not delete it.',
       },
     ]);
     expect(result.compatibility.frameworks).toEqual([]);
@@ -2661,3 +2660,115 @@ it.each(["static", "edge"] as const)(
     });
   },
 );
+
+it("reports runtime_source_file_too_large when a functions Worker module exceeds 1 MiB and admits 540 KiB modules", async () => {
+  const directory = await repository({
+    name: "zeitfeed",
+    packageManager: "npm@11.6.0",
+  });
+  await writeFile(join(directory, "package-lock.json"), '{"lockfileVersion":3,"packages":{}}');
+  await mkdir(join(directory, "src/ohmyhost"), { recursive: true });
+  await writeFile(
+    join(directory, "src/ohmyhost/worker.ts"),
+    'import { data } from "./assets.js"; export default { fetch: () => new Response(data) };\n',
+  );
+  await writeFile(
+    join(directory, "src/ohmyhost/assets.ts"),
+    `export const data = "${"a".repeat(540 * 1024)}";\n`,
+  );
+  const medium = await initializeRepository({ directory, dryRun: true });
+  expect(medium.blockers).toEqual([]);
+
+  await writeFile(
+    join(directory, "src/ohmyhost/assets.ts"),
+    `export const data = "${"a".repeat(1024 * 1024 + 16)}";\n`,
+  );
+  const oversized = await initializeRepository({ directory, dryRun: true });
+  expect(oversized.blockers).toEqual([
+    blocker("runtime_source_file_too_large", "src/ohmyhost/assets.ts"),
+  ]);
+});
+
+it("honors .gitignore during repository scanning and skips test/script files in databaseContractBlockers", async () => {
+  const directory = await repository({
+    name: "gitignore-and-tests",
+    packageManager: "pnpm@10.28.2",
+    scripts: { build: "next build" },
+    dependencies: { next: "16.4.5", react: "19.2.8", "react-dom": "19.2.8" },
+  });
+  await writeFile(join(directory, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+  await writeFile(join(directory, "next.config.ts"), "export default {};\n", "utf8");
+  await mkdir(join(directory, "postgres/migrations"), { recursive: true });
+  await writeFile(
+    join(directory, "postgres/migrations/20261129120000_init.sql"),
+    "CREATE TABLE public.items (id TEXT PRIMARY KEY);\n",
+    "utf8",
+  );
+  await writeFile(
+    join(directory, "ohmyhost.yaml"),
+    `version: 1
+project: gitignore-and-tests
+build:
+  install: pnpm install --frozen-lockfile
+  command: pnpm run build
+  output: .open-next
+runtime:
+  mode: edge
+  healthcheck: /
+database:
+  enabled: true
+  migrations: postgres/migrations
+`,
+    "utf8",
+  );
+  await writeFile(
+    join(directory, ".gitignore"),
+    "# local caches\n.local-venv/\n*.tmp\n!keep.tmp\n/ignored-root.ts\n**/generated-junk\na/*.gen.ts\n",
+    "utf8",
+  );
+  // Ignored directory with pg driver must not be scanned at all.
+  await mkdir(join(directory, ".local-venv/pkg"), { recursive: true });
+  await writeFile(join(directory, ".local-venv/pkg/bad.ts"), 'import pg from "pg";\n', "utf8");
+  await mkdir(join(directory, "generated-junk"), { recursive: true });
+  await writeFile(join(directory, "generated-junk/bad.ts"), 'import pg from "pg";\n', "utf8");
+  await mkdir(join(directory, "a/nested"), { recursive: true });
+  await writeFile(join(directory, "a/skip.gen.ts"), 'import pg from "pg";\n', "utf8");
+  await writeFile(join(directory, "ignored-root.ts"), 'import pg from "pg";\n', "utf8");
+  await writeFile(join(directory, "scratch.tmp"), "ignore me\n", "utf8");
+  await writeFile(join(directory, "keep.tmp"), "keep me\n", "utf8");
+  // Nested .gitignore scopes rules to its own subdirectory.
+  await mkdir(join(directory, "sub"), { recursive: true });
+  await writeFile(join(directory, "sub/.gitignore"), "local-*.ts\n", "utf8");
+  await writeFile(join(directory, "sub/local-helper.ts"), 'import pg from "pg";\n', "utf8");
+  // Test & script modules using pg / DATABASE_URL are not flagged by init --dry-run.
+  await mkdir(join(directory, "tests"), { recursive: true });
+  await writeFile(
+    join(directory, "tests/db-helper.ts"),
+    'import { Pool } from "pg"; export const url = process.env.DATABASE_URL;\n',
+    "utf8",
+  );
+  await mkdir(join(directory, "scripts"), { recursive: true });
+  await writeFile(
+    join(directory, "scripts/seed.ts"),
+    'import { Pool } from "pg"; export const p = new Pool({ connectionString: process.env.DATABASE_URL });\n',
+    "utf8",
+  );
+  await mkdir(join(directory, "src/lib"), { recursive: true });
+  await writeFile(
+    join(directory, "src/lib/queries.test.ts"),
+    'import { Pool } from "pg"; export const x = Pool;\n',
+    "utf8",
+  );
+
+  const clean = await initializeRepository({ directory, dryRun: true });
+  expect(clean.blockers).toEqual([]);
+
+  // App runtime code importing pg is still blocked.
+  await writeFile(
+    join(directory, "src/lib/db.ts"),
+    'import { Pool } from "pg"; export const p = Pool;\n',
+    "utf8",
+  );
+  const blocked = await initializeRepository({ directory, dryRun: true });
+  expect(blocked.blockers).toEqual([blocker("database_driver_unsupported", "src/lib/db.ts")]);
+});

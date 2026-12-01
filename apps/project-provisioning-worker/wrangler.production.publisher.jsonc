@@ -11,16 +11,27 @@
   "vars": {
     "RUNTIME_CONFIGURATION_STATE": "configured",
   },
-  "queues": {
-    "producers": [
-      {
-        "binding": "PROJECT_PROVISIONING_QUEUE",
-        "queue": "ohmyho-project-provisioning-production",
-      },
-    ],
-  },
+  "workflows": [
+    {
+      "name": "ohmyho-project-provisioning-v1-production",
+      "binding": "PROJECT_PROVISIONING_WORKFLOW",
+      "class_name": "ProjectProvisioningWorkflow",
+      "script_name": "ohmyho-project-provisioning-workflow-production",
+    },
+    {
+      "name": "ohmyho-deployment-workflow-v1-production",
+      "binding": "DEPLOYMENT_WORKFLOW",
+      "class_name": "DeploymentWorkflow",
+      "script_name": "ohmyho-deployment-workflow-production",
+    },
+  ],
   "triggers": { "crons": ["*/1 * * * *"] },
   "services": [
+    {
+      "binding": "MANAGED_SOURCE_PROCESSOR",
+      "service": "ohmyho-control-api-production",
+      "entrypoint": "ManagedSourceProcessor",
+    },
     {
       "binding": "PROJECT_DISPATCH_RUNTIME",
       "service": "ohmyho-control-store-production",

@@ -1,5 +1,45 @@
 // Generated from packages/contracts/generated/openapi.json; contains no request data.
 export const USAGE_OPERATIONS: readonly (readonly [string, string, string])[] = [
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions",
+    "publishContainerJobVersion",
+  ],
+  [
+    "GET",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions/{version_id}",
+    "getContainerJobVersion",
+  ],
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-quotes",
+    "quoteContainerJobRun",
+  ],
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-runs",
+    "startContainerJobRun",
+  ],
+  [
+    "GET",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}",
+    "getContainerJobRun",
+  ],
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/cancel",
+    "cancelContainerJobRun",
+  ],
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-inputs",
+    "createContainerJobUpload",
+  ],
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/outputs/{file_id}/download",
+    "createContainerJobDownload",
+  ],
   ["GET", "/v1/projects/{project_id}/preview", "getProjectPreview"],
   ["POST", "/v1/projects/{project_id}/preview", "openProjectPreview"],
   ["DELETE", "/v1/projects/{project_id}/preview", "stopProjectPreview"],
@@ -16,6 +56,16 @@ export const USAGE_OPERATIONS: readonly (readonly [string, string, string])[] = 
     "GET",
     "/v1/organizations/{organization_id}/connections/{grant_id}/catalog",
     "discoverConnection",
+  ],
+  [
+    "POST",
+    "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests",
+    "createMakeCredentialRequest",
+  ],
+  [
+    "GET",
+    "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests/{request_id}",
+    "getMakeCredentialRequest",
   ],
   [
     "POST",
@@ -267,6 +317,7 @@ export const USAGE_OPERATIONS: readonly (readonly [string, string, string])[] = 
     "/v1/projects/{project_id}/deployments/{deployment_id}/logs/events",
     "streamDeploymentLogs",
   ],
+  ["POST", "/v1/projects/{project_id}/database/migrations", "migrateDatabase"],
   ["POST", "/v1/projects/{project_id}/database/compute", "changeDatabaseCompute"],
   ["GET", "/v1/projects/{project_id}/database/compute", "getDatabaseCompute"],
   ["POST", "/v1/projects/{project_id}/database/write", "writeProjectDatabase"],
@@ -379,6 +430,16 @@ export const USAGE_OPERATIONS: readonly (readonly [string, string, string])[] = 
     "POST",
     "/v1/projects/{project_id}/environments/{environment_id}/secrets/{secret_name}/rotate",
     "rotateEnvironmentSecret",
+  ],
+  [
+    "POST",
+    "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests",
+    "createSecretInputRequest",
+  ],
+  [
+    "GET",
+    "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests/{request_id}",
+    "getSecretInputRequest",
   ],
   ["GET", "/v1/operations/{operation_id}", "getOperation"],
   ["POST", "/v1/operations/{operation_id}:reconcile", "reconcileOperation"],

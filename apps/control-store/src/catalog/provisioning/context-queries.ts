@@ -140,10 +140,14 @@ export const ARTIFACT = `SELECT build.provider_build_id,build.build_project_name
 export const ARCHIVES = `SELECT bucket_name,object_key,object_version_id,object_etag,CAST(byte_length AS TEXT) byte_length,operation_id,source_sha256 sha256
  FROM product_source_archive_objects WHERE organization_id=?1 AND project_id=?2 AND environment_id=?3
  ORDER BY operation_id,bucket_name,object_key,object_version_id`;
+const CLEANUP_SCOPE = `attempt.organization_id=inventory.organization_id AND attempt.project_id=inventory.project_id AND attempt.operation_id=inventory.operation_id
+ AND attempt.provider=inventory.provider AND attempt.resource_kind=inventory.resource_kind AND attempt.external_ref_hash=inventory.external_ref_hash`;
 export const INVENTORY = `SELECT inventory.resource_record_id,inventory.provider,inventory.resource_kind,inventory.external_ref_hash,inventory.cleanup_locator,
- (SELECT attempt.outcome FROM run_cleanup_attempts attempt WHERE attempt.organization_id=inventory.organization_id AND attempt.project_id=inventory.project_id AND attempt.operation_id=inventory.operation_id
- AND attempt.provider=inventory.provider AND attempt.resource_kind=inventory.resource_kind AND attempt.external_ref_hash=inventory.external_ref_hash
- ORDER BY attempt.attempted_at DESC,attempt.cleanup_attempt_id DESC LIMIT 1) cleanup_outcome
+ CASE WHEN inventory.provider='cloudflare' AND inventory.resource_kind IN('managed-source-blob','managed-source-repository')
+ THEN (SELECT attempt.outcome FROM run_cleanup_attempts attempt WHERE ${CLEANUP_SCOPE} AND attempt.outcome IN('removed','not_found')
+ ORDER BY attempt.attempted_at DESC,attempt.cleanup_attempt_id DESC LIMIT 1)
+ ELSE (SELECT attempt.outcome FROM run_cleanup_attempts attempt WHERE ${CLEANUP_SCOPE}
+ ORDER BY attempt.attempted_at DESC,attempt.cleanup_attempt_id DESC LIMIT 1) END cleanup_outcome
  FROM run_resource_inventory inventory WHERE inventory.organization_id=?1 AND inventory.project_id=?2 AND inventory.operation_id=?3
  ORDER BY inventory.provider,inventory.resource_kind,inventory.external_ref_hash`;
 export const DELETION_ARTIFACTS = `SELECT artifact.artifact_id,artifact.build_execution_id,build.operation_id,artifact.artifact_sha256,artifact.object_version_ref

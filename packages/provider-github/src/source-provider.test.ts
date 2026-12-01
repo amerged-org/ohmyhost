@@ -237,7 +237,7 @@ describe("GitHub SourceArchiveProvider", () => {
       "archive_content_length_invalid",
     ],
     ["zero", archiveResponse(new Uint8Array(), 0), "archive_content_length_invalid"],
-    ["oversized", archiveResponse(ARCHIVE, 1_025), "archive_content_length_invalid"],
+    ["oversized", archiveResponse(ARCHIVE, 1_025), "archive_stream_too_large"],
     ["mismatched", archiveResponse(ARCHIVE, 1), "archive_content_length_mismatch"],
     ["chunked oversize", chunkedArchiveResponse(new Uint8Array(1_025)), "archive_stream_too_large"],
   ])("fails closed for %s archive length", async (_name, response, code) => {
@@ -280,12 +280,22 @@ describe("GitHub SourceArchiveProvider", () => {
 
   it("aborts the sink when its writer fails", async () => {
     const target = sink();
-    vi.mocked(target.writer.write).mockRejectedValueOnce(new Error("sink unavailable"));
-    const provider = createGitHubSourceArchiveProvider(dependencies());
-    await expect(provider.acquireExact(acquireInput(), target.value)).rejects.toThrow(
-      "sink unavailable",
+    const writeFailure = new Error("sink unavailable");
+    vi.mocked(target.writer.write).mockRejectedValueOnce(writeFailure);
+    const cancel = vi.fn().mockRejectedValue(new Error("archive transport already closed"));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(ARCHIVE);
+      },
+      cancel,
+    });
+    const provider = createGitHubSourceArchiveProvider(
+      dependencies(successfulFetch(new Response(body))),
     );
+    await expect(provider.acquireExact(acquireInput(), target.value)).rejects.toBe(writeFailure);
+    expect(cancel).toHaveBeenCalledOnce();
     expect(target.writer.abort).toHaveBeenCalledOnce();
+    expect(target.writer.commit).not.toHaveBeenCalled();
   });
 
   it("does not abort after an uncertain commit failure", async () => {

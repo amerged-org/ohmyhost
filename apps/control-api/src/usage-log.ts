@@ -119,21 +119,6 @@ export function startUsage(
         /* never affect product */
       }
     };
-    write({
-      ...base,
-      record_id: crypto.randomUUID(),
-      phase: "started",
-      occurred_at: startedAt,
-      account_id: input.scope.accountId,
-      organization_id: input.scope.organizationId,
-      project_id: input.scope.projectId,
-      operation_id: null,
-      operation_status: null,
-      outcome: "started",
-      duration_ms: null,
-      http_status: null,
-      error_code: null,
-    });
     return {
       invocation,
       finish(

@@ -1,8 +1,10 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   createUlidFactory,
   SystemClock,
   SystemEntropy,
   type AiGatewayRuntime,
+  type AiKeyScope,
 } from "@ohmyhost/platform";
 import { createAiGateway, type AiGateway, type Limiter, type WaitUntilContext } from "./gateway.js";
 import { warnLine } from "./log.js";
@@ -65,6 +67,18 @@ export function gatewayFromEnvironment(env: unknown): AiGateway | null {
     newReservationId: () => ids.next(),
     wait: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
   });
+}
+
+/** Bound only by Control API's Owner-authenticated local runtime bridge. */
+export class AiLocalBridgeEntrypoint extends WorkerEntrypoint<unknown> {
+  public async fetchTrusted(request: Request, scope: AiKeyScope): Promise<Response> {
+    const gateway = gatewayFromEnvironment(this.env);
+    if (gateway === null) {
+      warnLine("ai_gateway_outcome", { outcome: "unconfigured" });
+      return aiError("ai_unavailable", "The AI gateway is unavailable right now.");
+    }
+    return gateway.fetchTrusted(request, this.ctx, scope);
+  }
 }
 
 export default {

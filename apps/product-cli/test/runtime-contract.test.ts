@@ -1,3 +1,5 @@
+import { publicOperationFailure } from "@ohmyhost/contracts/operation-failure";
+import { frameworkConversionDiagnosticFromDetail } from "@ohmyhost/contracts/framework-admission";
 import { APPLICATION_ROOT_CONFORMANCE_CORPUS } from "@ohmyhost/contracts";
 import { describe, expect, it } from "vitest";
 
@@ -755,7 +757,38 @@ describe("Product CLI response boundary", () => {
         code: "framework_conversion_required",
         retryable: false,
         suggestedAction: detail,
+        frameworkDiagnostic: frameworkConversionDiagnosticFromDetail(detail),
       });
+    const syntax = {
+      ...conversion,
+      code: "source_syntax_error",
+      detail: '"app/page.tsx" does not parse at line 2, column 34.',
+    };
+    expect(parseSafeProblem(syntax)).toMatchObject({
+      code: "source_syntax_error",
+      frameworkDiagnostic: {
+        code: "source_syntax_error",
+        path: "app/page.tsx",
+        line: 2,
+        column: 34,
+      },
+    });
+    expect(
+      parseSafeProblem({
+        ...PROBLEM,
+        status: 400,
+        code: "invalid_request",
+        invalid_fields: ["commit_sha"],
+      }),
+    ).toMatchObject({ invalidFields: ["commit_sha"] });
+    expect(() =>
+      parseSafeProblem({
+        ...PROBLEM,
+        status: 400,
+        code: "invalid_request",
+        invalid_fields: ["commit_sha", "commit_sha"],
+      }),
+    ).toThrow(ResponseContractError);
     for (const detail of [
       '"package-lock.json" resolves next 16.4.0, which ohmyho.st does not admit; use next 16.4.1 or a later stable release.',
       '"../package-lock.json" resolves next 16.4.0, which ohmyho.st does not admit; use next 16.4.1 or a later stable release, update package.json and the lockfile, commit and push the change, then plan the new commit.',
@@ -916,7 +949,42 @@ describe("Product CLI response boundary", () => {
     );
   });
 
-  it("requires the queued five-field answer for project creation", () => {
+  it("accepts the work of an operation and its wait reason only while it runs", () => {
+    const base = {
+      id: "01K2F3G4H5J6K7M8N9P0QRSTVW",
+      created_at: "2026-08-18T00:00:00.000Z",
+      updated_at: "2026-08-18T00:00:01.000Z",
+    };
+    const work = {
+      kind: "deployment",
+      step: "building",
+      age_seconds: 30,
+      usual_duration_seconds: 600,
+    };
+    const running = {
+      ...base,
+      state: "running",
+      work: { ...work, wait_reason: "building", next_step: "Read operation_get again shortly." },
+    };
+    expect(parseOperation(running)).toEqual(running);
+    const finished = {
+      ...base,
+      state: "succeeded",
+      work,
+      next_step: "Open and verify the live app at https://example.check.omh.st.",
+      say_to_user: "Your app is live at https://example.check.omh.st.",
+    };
+    expect(parseOperation(finished)).toEqual(finished);
+    expect(() => parseOperation({ ...finished, work: running.work })).toThrow(
+      ResponseContractError,
+    );
+    expect(() => parseOperation({ ...running, work })).toThrow(ResponseContractError);
+    expect(() =>
+      parseOperation({ ...running, work: { ...running.work, kind: "unknown_kind" } }),
+    ).toThrow(ResponseContractError);
+  });
+
+  it("requires the queued answer for project creation and accepts its guidance", () => {
     const accepted = {
       id: "01K2F3G4H5J6K7M8N9P0QRSTVW",
       project_id: "01K2F3G4H5J6K7M8N9P0QRSTVX",
@@ -929,6 +997,11 @@ describe("Product CLI response boundary", () => {
         .soft(() => parseProjectCreateAccepted({ ...accepted, ...fields }))
         .toThrow(ResponseContractError);
     }
+    const nextStep = "Call preview_open to show the starter.";
+    expect(parseProjectCreateAccepted({ ...accepted, next_step: nextStep })).toMatchObject({
+      project_id: accepted.project_id,
+      next_step: nextStep,
+    });
   });
 
   it("accepts only the provider-neutral reconciliation attempt schema", () => {
@@ -1012,6 +1085,15 @@ describe("Product CLI response boundary", () => {
       statement_index: 2,
       sqlstate: "42P01",
     };
+    const changedCatalog = {
+      reason: "catalog_changed",
+      file: "migrations/20261125000000_schema.sql",
+    };
+    for (const code of ["database_migration_failed", "database_migrate_failed"]) {
+      const canonical = publicOperationFailure(code, changedCatalog);
+      expect(parseOperation({ ...failed, error: canonical }).error).toStrictEqual(canonical);
+      expect(canonical.migration).toEqual(changedCatalog);
+    }
     const migrationError = { ...rejected, code: "database_migration_failed", migration };
     expect(parseOperation({ ...failed, error: migrationError }).error).toMatchObject({
       code: "database_migration_failed",

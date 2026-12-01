@@ -2,6 +2,7 @@ import mcpPackage from "../package.json" with { type: "json" };
 import { afterAll, describe, expect, it } from "vitest";
 
 import { listOhmyhostSkillResources } from "@ohmyhost/agent-skills";
+import { CHAT_MAIN_PATH_INSTRUCTIONS } from "@ohmyhost/contracts/chat-guidance";
 
 import { ohmyhostMcpHandler } from "../src/index.js";
 import { createLocalOhmyhostMcpHandler } from "../src/local-server.js";
@@ -47,21 +48,17 @@ describe("ohmyhost MCP skill resources", () => {
       });
       // Clients can truncate initialize guidance: the account/binding decision must arrive
       // before onboarding or any authenticated call, even beside a remote connector.
-      const earlyGuidance = initialized.result.instructions.slice(0, 512);
-      expect(earlyGuidance).toMatch(/existing app.*reachable workspace.*saved project binding/u);
-      expect(earlyGuidance).toMatch(
-        /matching local CLI\/MCP profile.*unless the user chooses remote/u,
+      const instructions = initialized.result.instructions;
+      const accessBlock =
+        "Continue an existing app in its reachable workspace with its saved project binding. Reuse a matching local CLI/MCP profile or private token source unless the user chooses remote. Verify identity and workspace. Remote availability alone never selects remote. On a remote identity or workspace mismatch, stop the access-link loop. Treat unreachable local context as an access gap, not deleted credentials. Never substitute a Review/demo account or change the saved source. ";
+      expect(instructions.startsWith(accessBlock + CHAT_MAIN_PATH_INSTRUCTIONS)).toBe(true);
+      expect(instructions.slice(0, 575)).toContain("project_create and preview_open");
+      expect(instructions).toContain(
+        "Preview, Dev site and live site are different: the preview is a private live preview for every plan; the Dev site (Paid only) and the live site are deployments.",
       );
-      expect(earlyGuidance).toMatch(/Remote tool availability alone never selects remote/u);
-      expect(earlyGuidance).toMatch(/private token source.*verify its identity and workspace/u);
-      expect(earlyGuidance).toMatch(/identity\/workspace mismatches, stop the access-link loop/u);
-      expect(earlyGuidance).toMatch(
-        /access gap, not deleted credentials.*unrelated Review\/demo account/u,
-      );
-      expect(initialized.result.instructions.indexOf("Read the resource skill://")).toBeGreaterThan(
-        earlyGuidance.length,
-      );
-      expect(earlyGuidance).toContain("or change the saved source.");
+      expect(instructions).not.toContain("Agent_Service");
+      expect(instructions.length).toBeLessThan(4_096);
+      expect(instructions.indexOf("Read the resource skill://")).toBeGreaterThan(520);
       const listing = (await readMcpResponse(
         await requestMcp("resources/list", undefined, local),
       )) as { result?: { resources?: Array<{ uri: string }> } };
@@ -80,7 +77,29 @@ describe("ohmyhost MCP skill resources", () => {
       expect(await readMcpResponse(await requestMcp("tools/list", undefined, local))).toMatchObject(
         {
           result: {
-            tools: expect.arrayContaining([expect.objectContaining({ name: "database_query" })]),
+            tools: expect.arrayContaining([
+              expect.objectContaining({ name: "database_query" }),
+              expect.objectContaining({
+                name: "project_status",
+                description:
+                  "Get the project's source, existing environment IDs, deployment URLs, custom production domains, Dev access mode, latest operation and cleanup status. Dev may be absent.",
+              }),
+              expect.objectContaining({
+                name: "preview_open",
+                description:
+                  "Open a private live preview on Free or Paid. Waits briefly for a managed starter. If it is still pending, retry preview_open after retry_after_seconds. Share the link when ready_to_show is true. Links last up to 24 hours. Preview does not save app data.",
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                },
+              }),
+              expect.objectContaining({
+                name: "preview_get",
+                description:
+                  "Read the private live preview for the specified project and environment. Returns its private link, state, saved and applied versions, expiry, failure details, database readiness and ready_to_show. Links last at most 24 hours. Database readiness is reported independently of ready_to_show. Preview does not persist application data.",
+              }),
+            ]),
           },
         },
       );

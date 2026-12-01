@@ -193,7 +193,7 @@ export interface DatabaseRegistryKeyRing {
   readonly previous?: DatabaseRegistryKey;
 }
 
-/** Reads the registry key ring from the Worker's secrets; the version defaults to 1, the first key. */
+/** Reads registry keys from the Worker secrets. Only the first current key defaults to version 1. */
 export function databaseRegistryKeyRing(environment: {
   readonly DATABASE_REGISTRY_KEY: string;
   readonly DATABASE_REGISTRY_KEY_VERSION?: string;
@@ -210,12 +210,13 @@ export function databaseRegistryKeyRing(environment: {
     keyBase64: environment.DATABASE_REGISTRY_KEY,
   };
   if (environment.DATABASE_REGISTRY_KEY_PREVIOUS === undefined) return { current };
+  const previousVersion = environment.DATABASE_REGISTRY_KEY_PREVIOUS_VERSION;
+  if (previousVersion === undefined) throw unavailable();
+  const keyVersion = version(previousVersion);
+  if (keyVersion >= current.keyVersion) throw unavailable();
   return {
     current,
-    previous: {
-      keyVersion: version(environment.DATABASE_REGISTRY_KEY_PREVIOUS_VERSION),
-      keyBase64: environment.DATABASE_REGISTRY_KEY_PREVIOUS,
-    },
+    previous: { keyVersion, keyBase64: environment.DATABASE_REGISTRY_KEY_PREVIOUS },
   };
 }
 
@@ -250,16 +251,22 @@ export function createDatabaseRegistry(input: {
   let ready: Promise<void> | undefined;
   let pending = Promise.resolve();
   const load = () =>
-    (ready ??= input.storage.get<StoredRegistration>("registration").then((stored) => {
-      if (stored !== undefined) {
-        const receipt = readDatabaseRegistrationReceipt(stored.receipt);
-        if (receipt.region !== input.region || typeof stored.fingerprint !== "string")
-          throw unavailable();
-        // Existing durable receipts permitted only their exact generation; that is their floor.
-        const authorizedSince = readAuthorizedSince(stored.authorizedSince, receipt);
-        current = { ...stored, receipt, authorizedSince };
-      }
-    }));
+    (ready ??= input.storage
+      .get<StoredRegistration>("registration")
+      .then((stored) => {
+        if (stored !== undefined) {
+          const receipt = readDatabaseRegistrationReceipt(stored.receipt);
+          if (receipt.region !== input.region || typeof stored.fingerprint !== "string")
+            throw unavailable();
+          // Existing durable receipts permitted only their exact generation; that is their floor.
+          const authorizedSince = readAuthorizedSince(stored.authorizedSince, receipt);
+          current = { ...stored, receipt, authorizedSince };
+        }
+      })
+      .catch((error: unknown) => {
+        ready = undefined;
+        throw error;
+      }));
   const serialize = <T>(work: () => Promise<T>): Promise<T> => {
     const result = pending.then(work);
     pending = result.then(
@@ -296,25 +303,26 @@ export function createDatabaseRegistry(input: {
       transitionalEnvironments = undefined;
     }
   };
+  const activeRegistration = (scope: DatabaseBindingScope) => {
+    const registered = current;
+    if (
+      (transitionalEnvironments && !transitionalEnvironments.includes(scope.environmentId)) ||
+      !registered ||
+      registered.receipt.status !== "active" ||
+      registered.receipt.registrationVersion < scope.registrationVersion ||
+      (registered.authorizedSince[scope.environmentId] ?? Number.POSITIVE_INFINITY) >
+        scope.registrationVersion ||
+      !registered.receipt.authorizedEnvironmentIds.includes(scope.environmentId) ||
+      !sameScope(scope, registered.receipt)
+    )
+      return undefined;
+    return registered;
+  };
   const authorizeConnection = async (value: DatabaseBindingScope) => {
     const scope = readDatabaseBindingScope(value, input.region);
     await load();
-    const authorized = () => {
-      const registered = current;
-      if (
-        (transitionalEnvironments && !transitionalEnvironments.includes(scope.environmentId)) ||
-        !registered ||
-        registered.receipt.status !== "active" ||
-        registered.receipt.registrationVersion < scope.registrationVersion ||
-        (registered.authorizedSince[scope.environmentId] ?? Number.POSITIVE_INFINITY) >
-          scope.registrationVersion ||
-        !registered.receipt.authorizedEnvironmentIds.includes(scope.environmentId)
-      )
-        throw unavailable();
-      assertSameScope(scope, registered.receipt);
-      return registered;
-    };
-    const registered = authorized();
+    const registered = activeRegistration(scope);
+    if (registered === undefined) throw unavailable();
     const opener = openers.get(registered.credential.keyVersion);
     if (opener === undefined) throw unavailable();
     const uri = await opener.decrypt({
@@ -331,7 +339,8 @@ export function createDatabaseRegistry(input: {
         if (current === registered) await persist({ ...registered, credential });
       });
     }
-    const latest = authorized();
+    const latest = activeRegistration(scope);
+    if (latest === undefined) throw unavailable();
     if (latest !== registered) {
       assertSameTarget(latest.receipt, registered.receipt);
       if (
@@ -512,6 +521,11 @@ export function createDatabaseRegistry(input: {
     async authorize(value: DatabaseBindingScope): Promise<string> {
       return (await authorizeConnection(value)).uri;
     },
+    async isActive(value: DatabaseBindingScope): Promise<boolean> {
+      const scope = readDatabaseBindingScope(value, input.region);
+      await load();
+      return activeRegistration(scope) !== undefined;
+    },
     authorizeConnection,
     async inspect(value: unknown): Promise<DatabaseRegistrationReceipt | null> {
       const scope = readDatabasePhysicalScope(value, input.region);
@@ -616,13 +630,15 @@ function physicalScope(
   });
 }
 function assertSameScope(left: DatabasePhysicalScope, right: DatabasePhysicalScope): void {
-  if (
-    left.organizationId !== right.organizationId ||
-    left.projectId !== right.projectId ||
-    left.physicalEnvironmentId !== right.physicalEnvironmentId ||
-    left.region !== right.region
-  )
-    throw unavailable();
+  if (!sameScope(left, right)) throw unavailable();
+}
+function sameScope(left: DatabasePhysicalScope, right: DatabasePhysicalScope): boolean {
+  return (
+    left.organizationId === right.organizationId &&
+    left.projectId === right.projectId &&
+    left.physicalEnvironmentId === right.physicalEnvironmentId &&
+    left.region === right.region
+  );
 }
 function sameTarget(
   left: DatabaseRegistrationReceipt,

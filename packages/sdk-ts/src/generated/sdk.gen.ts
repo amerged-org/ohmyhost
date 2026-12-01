@@ -24,6 +24,8 @@ import type {
   AuthorizeWorkspaceMailDomainDnsResponses,
   BeginConnectionErrors,
   BeginConnectionResponses,
+  CancelContainerJobRunErrors,
+  CancelContainerJobRunResponses,
   ChangeDatabaseComputeErrors,
   ChangeDatabaseComputeResponses,
   ChangeManagedSourceErrors,
@@ -58,11 +60,17 @@ import type {
   CreateCloudflareDnsAuthorizationErrors,
   CreateCloudflareDnsAuthorizationRequest,
   CreateCloudflareDnsAuthorizationResponses,
+  CreateContainerJobDownloadErrors,
+  CreateContainerJobDownloadResponses,
+  CreateContainerJobUploadErrors,
+  CreateContainerJobUploadResponses,
   CreateDeploymentErrors,
   CreateDeploymentRequest,
   CreateDeploymentResponses,
   CreateMakeActionBindingErrors,
   CreateMakeActionBindingResponses,
+  CreateMakeCredentialRequestErrors,
+  CreateMakeCredentialRequestResponses,
   CreateManagedSourceUploadErrors,
   CreateManagedSourceUploadResponses,
   CreateNativeAuthUserErrors,
@@ -89,6 +97,9 @@ import type {
   CreateProjectExportResponses,
   CreateProjectRequest,
   CreateProjectResponses,
+  CreateSecretInputRequest,
+  CreateSecretInputRequestErrors,
+  CreateSecretInputRequestResponses,
   CreateUserApiKeyErrors,
   CreateUserApiKeyResponses,
   CreateWorkspaceMailDomainErrors,
@@ -147,6 +158,10 @@ import type {
   GetCloudflareDnsAuthorizationStatusResponses,
   GetConnectionRequestErrors,
   GetConnectionRequestResponses,
+  GetContainerJobRunErrors,
+  GetContainerJobRunResponses,
+  GetContainerJobVersionErrors,
+  GetContainerJobVersionResponses,
   GetCurrentIdentityErrors,
   GetCurrentIdentityResponses,
   GetDatabaseComputeErrors,
@@ -163,6 +178,8 @@ import type {
   GetFeedbackResponses,
   GetGithubOrganizationConnectionErrors,
   GetGithubOrganizationConnectionResponses,
+  GetMakeCredentialRequestErrors,
+  GetMakeCredentialRequestResponses,
   GetManagedMailAttachmentErrors,
   GetManagedMailAttachmentResponses,
   GetManagedMailDomainErrors,
@@ -219,6 +236,8 @@ import type {
   GetProjectStatusResponses,
   GetPublicDeploymentStatsErrors,
   GetPublicDeploymentStatsResponses,
+  GetSecretInputRequestErrors,
+  GetSecretInputRequestResponses,
   GetWorkspaceMailDomainDnsAuthorizationErrors,
   GetWorkspaceMailDomainDnsAuthorizationResponses,
   GetWorkspaceMailDomainErrors,
@@ -227,6 +246,10 @@ import type {
   ImportConnectionResponses,
   InitializeManagedSourceErrors,
   InitializeManagedSourceResponses,
+  JobPublishRequest,
+  JobQuoteRequest,
+  JobStartRequest,
+  JobUploadRequest,
   LinkProjectSourceErrors,
   LinkProjectSourceRequest,
   LinkProjectSourceResponses,
@@ -273,6 +296,7 @@ import type {
   MailRevisionRequest,
   MakeActionBindingRequest,
   MakeActionRunRequest,
+  MakeCredentialRequestCreate,
   ManagedMailDomainRequest,
   ManagedMailWebhookRequest,
   ManagedSourceBlobRequest,
@@ -283,6 +307,8 @@ import type {
   ManagedSourceRestoreRequest,
   ManagedSourceSwitchRequest,
   ManagedSourceUploadRequest,
+  MigrateDatabaseErrors,
+  MigrateDatabaseResponses,
   NativeAuthConfigurationUpdate,
   NativeAuthProviderUpdateWritable,
   NativeAuthUserCreate,
@@ -311,6 +337,8 @@ import type {
   ProjectMailDomainBindingRequest,
   PromoteDeploymentErrors,
   PromoteDeploymentResponses,
+  PublishContainerJobVersionErrors,
+  PublishContainerJobVersionResponses,
   PutEnvironmentSecretErrors,
   PutEnvironmentSecretRequest,
   PutEnvironmentSecretResponses,
@@ -320,6 +348,8 @@ import type {
   PutProjectMailDomainBindingResponses,
   QueryProjectDatabaseErrors,
   QueryProjectDatabaseResponses,
+  QuoteContainerJobRunErrors,
+  QuoteContainerJobRunResponses,
   ReactivateNativeAuthUserErrors,
   ReactivateNativeAuthUserResponses,
   ReconcileOperationErrors,
@@ -384,6 +414,8 @@ import type {
   SetProjectPoweredByFlagErrors,
   SetProjectPoweredByFlagResponses,
   SharedMailDnsAuthorizationRequest,
+  StartContainerJobRunErrors,
+  StartContainerJobRunResponses,
   StopProjectPreviewErrors,
   StopProjectPreviewResponses,
   StreamDeploymentLogsErrors,
@@ -435,9 +467,450 @@ export type Options<
 };
 
 /**
+ * Publish a finite job version
+ *
+ * Publish one project job from its immutable saved source revision. Supply its build context, Dockerfile, argv and maximum accepted build charge in microcredits. Returns a queued build. Reuse the idempotency key only for this request.
+ */
+export const publishContainerJobVersion = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    "Idempotency-Key": string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    name: string;
+    jobPublishRequest: JobPublishRequest;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  PublishContainerJobVersionResponses,
+  PublishContainerJobVersionErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "headers", key: "Idempotency-Key" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { in: "path", key: "name" },
+          { key: "jobPublishRequest", map: "body" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    PublishContainerJobVersionResponses,
+    PublishContainerJobVersionErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
+ * Read a finite job version
+ *
+ * Read this project's job version and build status. A ready version can be quoted for execution.
+ */
+export const getContainerJobVersion = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    name: string;
+    version_id: Ulid;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  GetContainerJobVersionResponses,
+  GetContainerJobVersionErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { in: "path", key: "name" },
+          { in: "path", key: "version_id" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).get<
+    GetContainerJobVersionResponses,
+    GetContainerJobVersionErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions/{version_id}",
+    ...options,
+    ...params,
+  });
+};
+
+/**
+ * Quote a finite job run
+ *
+ * Return the expiring maximum run charge in microcredits for a ready version, ordered private file IDs and optional parameters file. Quoting is free.
+ */
+export const quoteContainerJobRun = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    jobQuoteRequest: JobQuoteRequest;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  QuoteContainerJobRunResponses,
+  QuoteContainerJobRunErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { key: "jobQuoteRequest", map: "body" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    QuoteContainerJobRunResponses,
+    QuoteContainerJobRunErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-quotes",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
+ * Start a finite job run
+ *
+ * Accept a previously quoted job, reserve up to the specified microcredits and queue its isolated container. A retry with the same idempotency key returns the original acceptance.
+ */
+export const startContainerJobRun = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    "Idempotency-Key": string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    jobStartRequest: JobStartRequest;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  StartContainerJobRunResponses,
+  StartContainerJobRunErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "headers", key: "Idempotency-Key" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { key: "jobStartRequest", map: "body" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    StartContainerJobRunResponses,
+    StartContainerJobRunErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
+ * Read a finite job run
+ *
+ * Read the job state, confirmed cost and ordered output file IDs. Poll at the returned interval. Output IDs become available on success.
+ */
+export const getContainerJobRun = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    run_id: Ulid;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<GetContainerJobRunResponses, GetContainerJobRunErrors, ThrowOnError, "data"> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { in: "path", key: "run_id" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).get<
+    GetContainerJobRunResponses,
+    GetContainerJobRunErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}",
+    ...options,
+    ...params,
+  });
+};
+
+/**
+ * Cancel a finite job run
+ *
+ * Request cancellation of exactly one run. A queued job incurs no run cost. A running job settles measured duration up to its cap. Poll for confirmation.
+ */
+export const cancelContainerJobRun = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    run_id: Ulid;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  CancelContainerJobRunResponses,
+  CancelContainerJobRunErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { in: "path", key: "run_id" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    CancelContainerJobRunResponses,
+    CancelContainerJobRunErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/cancel",
+    ...options,
+    ...params,
+  });
+};
+
+/**
+ * Request a private job input upload
+ *
+ * Create a short-lived PUT grant for one bounded private input or parameters file. Upload the exact bytes with the declared Content-Type. The file ID is then available for a quote.
+ */
+export const createContainerJobUpload = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    jobUploadRequest: JobUploadRequest;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  CreateContainerJobUploadResponses,
+  CreateContainerJobUploadErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { key: "jobUploadRequest", map: "body" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    CreateContainerJobUploadResponses,
+    CreateContainerJobUploadErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-inputs",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
+ * Request a private job result download
+ *
+ * Get a short-lived GET grant for one committed output of a successful run. Anyone holding this temporary URL can download that file until its expiry.
+ */
+export const createContainerJobDownload = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    run_id: Ulid;
+    file_id: Ulid;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  CreateContainerJobDownloadResponses,
+  CreateContainerJobDownloadErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { in: "path", key: "run_id" },
+          { in: "path", key: "file_id" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    CreateContainerJobDownloadResponses,
+    CreateContainerJobDownloadErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/outputs/{file_id}/download",
+    ...options,
+    ...params,
+  });
+};
+
+/**
  * Stop a project environment preview
  *
- * Stops the runtime and removes its backups while preserving the stable URL. Repeat uncertain calls with the same idempotency key.
+ * Stops the runtime and removes its backups while preserving the URL until its deadline. Repeat uncertain calls with the same idempotency key.
  */
 export const stopProjectPreview = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -529,7 +1002,7 @@ export const getProjectPreview = <ThrowOnError extends boolean = true>(
 /**
  * Open or create a project environment preview
  *
- * Requires project write permission. Returns the existing stable URL or creates one. Opening its URL starts a sleeping preview; source saves update it independently of deployments.
+ * Requires project write permission. Returns a private preview URL, which expires after 24 hours. When the managed starter is being prepared, waits within a shared 45-second budget for preparation and preview startup. If preparation remains pending, call preview_open again after retry_after_seconds. When a start fails, follow the failure's next step.
  */
 export const openProjectPreview = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -856,6 +1329,117 @@ export const discoverConnection = <ThrowOnError extends boolean = true>(
       },
     ],
     url: "/v1/organizations/{organization_id}/connections/{grant_id}/catalog",
+    ...options,
+    ...params,
+  });
+};
+
+/**
+ * Create a native Make Credential Request
+ *
+ * Uses the workspace owner's Make grant to create a private Make authorization link for selected standard app modules or Endpoints. Retry the same logical request with the same idempotency key and selections. Treat an uncertain result as pending investigation.
+ */
+export const createMakeCredentialRequest = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    "Idempotency-Key": string;
+    organization_id: Ulid;
+    grant_id: Ulid;
+    makeCredentialRequestCreate: MakeCredentialRequestCreate;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  CreateMakeCredentialRequestResponses,
+  CreateMakeCredentialRequestErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "headers", key: "Idempotency-Key" },
+          { in: "path", key: "organization_id" },
+          { in: "path", key: "grant_id" },
+          { key: "makeCredentialRequestCreate", map: "body" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    CreateMakeCredentialRequestResponses,
+    CreateMakeCredentialRequestErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
+ * Read native Make Credential Request status
+ *
+ * Reads the current Make status for the owning workspace grant. The private authorization link is available in the create response.
+ */
+export const getMakeCredentialRequest = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    organization_id: Ulid;
+    grant_id: Ulid;
+    request_id: string;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  GetMakeCredentialRequestResponses,
+  GetMakeCredentialRequestErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "organization_id" },
+          { in: "path", key: "grant_id" },
+          { in: "path", key: "request_id" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).get<
+    GetMakeCredentialRequestResponses,
+    GetMakeCredentialRequestErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests/{request_id}",
     ...options,
     ...params,
   });
@@ -2162,7 +2746,7 @@ export const detachProjectMailDomainBinding = <ThrowOnError extends boolean = tr
 /**
  * Read project sender settings
  *
- * Explicit workspace sender authority and target project authority are checked independently. Shared sending requires current verified application identity with the same registrable main domain. Receiving and mailbox routing remain separate.
+ * Explicit workspace sender authority and target project authority are checked independently. Shared sending requires current verified application identity with the same registrable main domain. Receiving and mailbox routing remain separate. Callers without sender read access receive 404 whether or not a binding exists.
  */
 export const getProjectMailDomainBinding = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -3276,6 +3860,41 @@ export const createUserApiKey = <ThrowOnError extends boolean = true>(
     "Idempotency-Key": string;
     organization_id: Ulid;
     name: string;
+    permissions?: Array<
+      | "feedback:create"
+      | "credits:read"
+      | "billing:manage"
+      | "projects:create"
+      | "projects:read"
+      | "projects:write"
+      | "projects:dev-access"
+      | "projects:rollback-plan"
+      | "projects:rollback"
+      | "projects:promote-plan"
+      | "projects:promote"
+      | "projects:delete-plan"
+      | "projects:delete"
+      | "sources:link"
+      | "sources:read"
+      | "deployments:plan"
+      | "deployments:create"
+      | "deployments:read"
+      | "operations:read"
+      | "operations:reconcile"
+      | "logs:read"
+      | "integrations:read"
+      | "integrations:manage"
+      | "auth:read"
+      | "auth:manage"
+      | "secrets:read"
+      | "secrets:write"
+      | "secrets:delete"
+      | "audit:read"
+      | "mail-domains:read"
+      | "mail-domains:use"
+      | "mail-domains:admin"
+      | "runtime:use"
+    >;
   },
   options?: Options<never, ThrowOnError>,
 ): RequestResult<CreateUserApiKeyResponses, CreateUserApiKeyErrors, ThrowOnError, "data"> => {
@@ -3288,6 +3907,7 @@ export const createUserApiKey = <ThrowOnError extends boolean = true>(
           { in: "headers", key: "Idempotency-Key" },
           { in: "path", key: "organization_id" },
           { in: "body", key: "name" },
+          { in: "body", key: "permissions" },
         ],
       },
     ],
@@ -3506,7 +4126,7 @@ export const completeGithubSourceAuthorization = <ThrowOnError extends boolean =
 /**
  * Complete one Cloudflare DNS authorization
  *
- * Successful callbacks require code and state and complete one previously authenticated project authorization, only in a browser signed in to the portal as the user who started it; without that session the callback answers a confirmation problem and consumes nothing. Provider rejection instead supplies error and optional error_description, error_uri and state; it returns a static actionable problem without completing authorization or reflecting provider input. Success and error parameters cannot be combined. This callback grants no general unauthenticated product access.
+ * Successful callbacks require code and state. A project DNS authorization completes in the same browser that confirmed the ohmyho.st handoff, with no ohmyho.st sign-in required. The exchange uses S256 PKCE. A missing or invalid browser confirmation consumes nothing. The project callback explains whether to reopen the same link, request a new link, or revoke the Cloudflare authorization after a failed cleanup. Separate application identity and workspace sender authorizations require the initiating user's portal session. Provider rejection instead supplies error and optional error_description, error_uri and state; it returns a static actionable problem without completing authorization or reflecting provider input. Success and error parameters cannot be combined. This callback grants no general unauthenticated product access.
  */
 export const completeCloudflareDnsAuthorization = <ThrowOnError extends boolean = true>(
   parameters?: {
@@ -3553,7 +4173,7 @@ export const completeCloudflareDnsAuthorization = <ThrowOnError extends boolean 
 /**
  * Get the current authenticated identity
  *
- * Returns the stable ohmyhost actor, the current user's or API-key owner's email, and the credential's organization scope with current display names. Machine-to-machine credentials have a null email. Organizations match organization_ids in the same order.
+ * Returns the stable ohmyhost actor, the current user's or API-key owner's email, and the credential's organization scope with current display names. Machine-to-machine credentials have a null email. Organizations match organization_ids in the same order. Each workspace includes plan and remaining credits when authorized and available. Includes first-app guidance when the caller can read projects and has none in scope.
  */
 export const getCurrentIdentity = <ThrowOnError extends boolean = true>(
   parameters?: {
@@ -3883,9 +4503,9 @@ export const getBillingRecharge = <ThrowOnError extends boolean = true>(
 };
 
 /**
- * Enable or disable explicitly authorized auto-recharge
+ * Enable or disable auto-recharge
  *
- * Owner-only. An agent must obtain explicit approval for off-session charges and the gross monthly spending cap before enabling. Each refill costs USD 9 before tax for 1000 top-up credits when available credits fall below 100. Active Paid access is required to enable recharge and initiate a payment; bought credits never expire, also after a downgrade to Free. A saved Stripe card is required; follow setup_url if returned. Current revision prevents stale edits; retry the original Idempotency-Key and payload after uncertainty. Disable prevents new charge initiation; already initiated payments may complete. No subscription or Paid features are created.
+ * Owner-only. Enabling records the Owner's consent to off-session charges and the gross monthly spending cap. Each refill costs USD 9 before tax for 1000 top-up credits when available credits fall below 100. Active Paid access is required to enable recharge and initiate a payment; bought credits never expire, also after a downgrade to Free. A saved Stripe card is required; follow setup_url if returned. Current revision prevents stale edits; retry the original Idempotency-Key and payload after uncertainty. Disable prevents new charge initiation; already initiated payments may complete. No subscription or Paid features are created.
  */
 export const configureBillingRecharge = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -4296,7 +4916,7 @@ export const setProjectCreditBudget = <ThrowOnError extends boolean = true>(
 /**
  * List projects visible to the current authenticated identity
  *
- * Returns a stable ULID-ordered page across only the caller's authorized organizations. A session that selected no workspace can see nothing and returns organization_required (409) instead of an empty page; select a workspace and repeat.
+ * Returns a stable ULID-ordered page across only the caller's authorized organizations. A session that selected no workspace can see nothing and returns organization_required (409) instead of an empty page; select a workspace and repeat. An empty initial page includes first-app guidance.
  */
 export const listProjects = <ThrowOnError extends boolean = true>(
   parameters?: {
@@ -4341,12 +4961,12 @@ export const listProjects = <ThrowOnError extends boolean = true>(
 /**
  * Create a project
  *
- * Atomically records the project and a durable operation for asynchronous processing. The accepted answer and an identical idempotent replay both return the new project_id.
+ * Atomically records the project and a durable operation. A single visible workspace is selected automatically. With zero or several workspaces, supply organization_id. The accepted answer and an identical replay with the same key both return the new project_id.
  */
 export const createProject = <ThrowOnError extends boolean = true>(
   parameters: {
     "X-Request-Id"?: string;
-    "Idempotency-Key": string;
+    "Idempotency-Key"?: string;
     createProjectRequest: CreateProjectRequest;
   },
   options?: Options<never, ThrowOnError>,
@@ -4578,7 +5198,7 @@ export const setProjectNotes = <ThrowOnError extends boolean = true>(
 /**
  * Add Dev to a production-only project
  *
- * Creates a Dev environment without changing Prod. Shared data reuses the current Prod data assignment; isolated data receives its own assignment. An identical idempotent retry returns the original accepted operation. Projects that already have Dev return development_environment_exists.
+ * Requires a Paid workspace. Shared data reuses the current Prod data assignment; isolated data receives its own assignment. An identical idempotent retry returns the original accepted operation. Projects that already have Dev return development_environment_exists.
  */
 export const addProjectDevelopmentEnvironment = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -5129,7 +5749,7 @@ export const planProjectDeletion = <ThrowOnError extends boolean = true>(
 /**
  * Link a GitHub source repository
  *
- * Uses the workspace GitHub connection to admit a source-link operation without another browser authorization or a build. The caller must have current sources:link permission and the connected installation must cover the repository. If the workspace is not connected, run github connect first; if repository access is missing, update the installation through its settings URL. Repeat identical arguments and key after uncertainty.
+ * Uses the workspace GitHub connection to admit a source-link operation without another browser authorization or a build. The caller must have current sources:link permission and the connected installation must cover the repository. If the workspace is not connected, run github connect first; if repository access is missing, update the installation through its settings URL. A project bound to managed source returns 409 source_switch_unsupported once the link reaches Core. Repeat identical arguments and key after uncertainty.
  */
 export const linkProjectSource = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -5901,7 +6521,7 @@ export const configureProjectSourceAutoDeploy = <ThrowOnError extends boolean = 
 /**
  * Start project-scoped Cloudflare DNS authorization
  *
- * Creates or replays one short-lived authorization URL for the customer Cloudflare zone bound to the project's Paid domain. Pending requests replay the original handoff. Expired or consumed requests return cloudflare_authorization_closed (409); read current DNS authorization status and reuse a valid matching grant, or request a fresh authorization with a new key. No provider credential is returned.
+ * Creates or replays one private 24-hour ohmyho.st confirmation link for the exact customer Cloudflare zone bound to the project's proven Paid hostname or declared mail sender. The requester needs a verified ohmyho.st account email. Send the link privately and tell the DNS administrator the verification code through a channel they trust. The admin checks the verified requester and code, then approves at Cloudflare in the same browser without an ohmyho.st session. Pending requests replay the original handoff. Expired or consumed requests return cloudflare_authorization_closed (409); read current DNS authorization status and reuse a valid matching grant, or request a fresh authorization with a new key. No provider credential is returned.
  */
 export const createCloudflareDnsAuthorization = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6006,7 +6626,7 @@ export const getCloudflareDnsAuthorizationStatus = <ThrowOnError extends boolean
 /**
  * Move a project to a chosen address
  *
- * Starts a durable operation that re-publishes the project's Dev and Prod gateways at the chosen address and stores it only once both serve it. The previous address stops answering and returns to the pool for any project to claim. Ask GET /v1/project-handles/{handle} first; a taken, unusable or unchanged address is refused before any gateway moves, and a project with an operation in flight is refused until it finishes.
+ * Starts a durable operation that re-publishes the project's Dev and Prod gateways at the chosen address and stores it only once both serve it. The previous address stops answering and is held for 30 days against other organizations; the same organization may take it back at once. Ask GET /v1/project-handles/{handle} first; a taken, unusable or unchanged address is refused before any gateway moves, and a project with an operation in flight is refused until it finishes.
  */
 export const changeProjectHandle = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6268,7 +6888,7 @@ export const getPaidProjectDomain = <ThrowOnError extends boolean = true>(
 /**
  * Apply one Paid customer-owned hostname
  *
- * Requires Paid access (a Stripe period or a grant) or, for a Free workspace, a project that currently shows the powered-by flag, and no expired credit-exhaustion grace. Returns paid_plan_required otherwise, or insufficient_organization_credits after seven days with no available credits, without provider mutation. Top-ups lift a credit-exhaustion block but never start or extend Paid access. Without an active Prod deployment, apply declares the hostname as awaiting_deployment, enabling Cloudflare consent without provider resources, DNS changes or domain charges. After a successful Prod deployment, replay the same hostname and idempotency key to activate it. A key already used for this connection returns idempotency_key_reused (409) when its request changed or its connection has since ended. The same member's fresh key for this hostname's live connection is answered with that connection as it stands and provisions nothing; only the original key activates an awaiting_deployment connection. A fresh key for another hostname, or for a connection another member configured, answers domain_already_configured (409); the project's one connection must be deleted first to replace it. A connection still being deleted answers domain_deleting (409) until its deletion finishes.
+ * Requires Paid access (a Stripe period or a grant) or, for a Free workspace, a project that currently shows the powered-by flag, and no expired credit-exhaustion grace. Returns paid_plan_required otherwise, or insufficient_organization_credits after seven days with no available credits, without provider mutation. Top-ups lift a credit-exhaustion block but never start or extend Paid access. Without an active Prod deployment, apply declares the hostname as awaiting_deployment, enabling Cloudflare consent without provider resources, DNS changes or domain charges. DNS authorization and publishing the live site are separate customer decisions. Ask before starting a Prod deployment. Once Prod is healthy, replay the same hostname and idempotency key to activate it. A key already used for this connection returns idempotency_key_reused (409) when its request changed or its connection has since ended. The same member's fresh key for this hostname's live connection is answered with that connection as it stands and provisions nothing; only the original key activates an awaiting_deployment connection. A fresh key for another hostname, or for a connection another member configured, answers domain_already_configured (409); the project's one connection must be deleted first to replace it. A connection still being deleted answers domain_deleting (409) until its deletion finishes.
  */
 export const applyPaidProjectDomain = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6325,7 +6945,7 @@ export const applyPaidProjectDomain = <ThrowOnError extends boolean = true>(
 /**
  * Plan a deployment
  *
- * Resolves immutable inputs and estimates effects without provider mutation or billable work. An omitted `environment` selects Dev when it exists, otherwise Prod. A Prod plan builds straight into Prod, including for a project with shared data; database migrations then affect both environments when Dev exists. Managed mail requires a confirmed Paid service period; it is checked again before build reservation. Selecting the managed Better Auth bridge does not require managed mail or Paid access. An old sender configuration is not Paid authority. A commit the platform does not admit answers 409 with a nonretryable problem code; for framework_conversion_required, detail is a fixed catalog sentence that names the file, the rule and the required change whenever the refusal is typed.
+ * Resolves immutable inputs and estimates effects without provider mutation or billable work. An omitted `environment` selects Dev when it exists, otherwise Prod. A Prod plan builds straight into Prod, including for a project with shared data; database migrations then affect both environments when Dev exists. Managed mail requires a confirmed Paid service period; it is checked again before build reservation. Selecting the managed Better Auth bridge does not require managed mail or Paid access. An old sender configuration is not Paid authority. Native Auth requires rollout approval for this workspace and project; a missing approval returns 409 native_auth_launch_unavailable before a build is reserved. A source refusal returns a nonretryable 409 with suggested_action. A missing or changed planning source returns deployment_source_not_ready or deployment_source_changed. GitHub installation access can be refused with github_source_access_denied. An archive exceeding inspection limits returns source_archive_too_large. Unsupported tar structure returns source_archive_unsupported. Temporary provider failures, incomplete or corrupt gzip downloads, and an exceeded 27-second server planning deadline return a retryable 503. For framework_conversion_required, detail names the rule when the refusal is typed. An invalid ohmyhost.yaml includes configuration_diagnostic and, when its framework and package manager are identified, valid_example. For source_syntax_error, detail names the file and its one-based line and column without including a source excerpt.
  */
 export const planDeployment = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6420,7 +7040,7 @@ export const listDeployments = <ThrowOnError extends boolean = true>(
 /**
  * Create a deployment
  *
- * Reserves the quoted build credits from the shared organization pool and starts the exact reviewed plan as one durable operation. Insufficient available credits or an explicit project stop budget rejects before operation creation or provider work. Repeating the accepted request never reserves twice.
+ * Reserves the quoted build credits from the shared organization pool and starts the exact reviewed plan as one durable operation. Insufficient available credits or an explicit project stop budget rejects before operation creation or provider work. Repeating the accepted request never reserves twice. Native Auth rollout access is checked again before accepting a new request. A pre-provider loss of access during initial Native setup ends the operation with native_auth_launch_unavailable.
  */
 export const createDeployment = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6514,6 +7134,8 @@ export const getDeployment = <ThrowOnError extends boolean = true>(
 
 /**
  * List normalized deployment diagnostics
+ *
+ * CPU_LIMIT_EXCEEDED records a matching Cloudflare Tail CPU outcome. The gateway returns HTTP 503 for a dispatch resource limit. RUNTIME_RESOURCE_LIMIT_EXCEEDED reports a possible CPU or memory limit in the deployment log. Either code can include a known literal path without a query string.
  */
 export const getDeploymentLogs = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6607,9 +7229,65 @@ export const streamDeploymentLogs = <ThrowOnError extends boolean = true>(
 };
 
 /**
+ * Apply the saved migration files to a database
+ *
+ * Requires deployment access to the project and explicit confirmation of where the tables are created. Reads the migration files of the saved commit, creates the environment's database when it has none exactly as the first deployment would, and applies the files that the database ledger does not hold, expand-only and in order. It never builds, deploys or publishes. Dev and Prod change together when the project shares one database between them. Dev needs an active Paid workspace, and Prod or a Dev that shares its database with Prod needs publication permission on an MCP connection. A project change that is still running, or a deployment that is queued, refuses the request. The response is an operation that starts within about a minute; poll it until it succeeds or names the failed file in error.migration. One attempt runs per job; if it ends unavailable, repeat the request.
+ */
+export const migrateDatabase = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    "Idempotency-Key": string;
+    project_id: Ulid;
+    environment: "dev" | "prod";
+    commit_sha: string;
+    confirm: true;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<MigrateDatabaseResponses, MigrateDatabaseErrors, ThrowOnError, "data"> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "headers", key: "Idempotency-Key" },
+          { in: "path", key: "project_id" },
+          { in: "body", key: "environment" },
+          { in: "body", key: "commit_sha" },
+          { in: "body", key: "confirm" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    MigrateDatabaseResponses,
+    MigrateDatabaseErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/database/migrations",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
  * Read actual managed database compute configuration
  *
- * Project readers can observe current Dev or Prod compute without receiving provider IDs or credentials and without executing SQL or waking the database. Explicitly shared data resolves to the same physical database for both environments. A null database means the owned environment has no confirmed managed placement. Provider failures return a problem, never invented defaults. Configuration describes observed settings, not a completed resize operation. suspend_timeout_seconds is the configured provider value; 0 means provider default and -1 means never suspend.
+ * Project readers can observe current Dev or Prod compute without receiving provider IDs or credentials and without executing SQL or waking the database. Explicitly shared data resolves to the same physical database for both environments. An owned environment without a confirmed placement returns not_set_up with guidance to wait for active provisioning or to set up the database. A missing environment returns 404. Provider failures return a problem, never invented defaults. Configuration describes observed settings, not a completed resize operation. suspend_timeout_seconds is the configured provider value; 0 means provider default and -1 means never suspend.
  */
 export const getDatabaseCompute = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6716,7 +7394,7 @@ export const changeDatabaseCompute = <ThrowOnError extends boolean = true>(
 /**
  * Execute one bounded database write in Dev or Prod
  *
- * Owner-authorized INSERT, UPDATE or DELETE through the restricted runtime role, including ordinary upsert. Environment is mandatory. One direct statement and transaction, five-second timeout and at most 1000 directly affected rows; customer triggers and cascades may affect more rows. Rows are not returned. The durable Idempotency-Key receipt persists until project deletion. Same-key retries observe the original execution attempt; unknown outcomes never automatically execute again. Inspect target data before deliberately choosing a new key. Schema changes use GitHub migrations. Database compute is metered normally and existing credit grace and Stop budgets apply. Application row-level security policies remain effective for writes.
+ * Owner-authorized INSERT, UPDATE or DELETE through the restricted runtime role, including ordinary upsert. Environment is mandatory. One direct statement and transaction, five-second timeout and at most 1000 directly affected rows; customer triggers and cascades may affect more rows. Rows are not returned. The durable Idempotency-Key receipt persists until project deletion. Same-key retries observe the original execution attempt; unknown outcomes never automatically execute again. Inspect target data before deliberately choosing a new key. Schema changes use GitHub migrations. Database compute is metered normally and existing credit grace and Stop budgets apply. Application row-level security policies remain effective for writes. A confirmed missing database returns database_not_set_up (409). A temporary database setup lookup failure returns retryable service_unavailable (503).
  */
 export const writeProjectDatabase = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6773,7 +7451,7 @@ export const writeProjectDatabase = <ThrowOnError extends boolean = true>(
 /**
  * Run one bounded read-only Dev or Prod database query
  *
- * Executes one SELECT through the project's least-privilege read-only role. Application row-level security policies apply and may filter rows; a complete SQL archive uses the separate authorized export workflow. Connection credentials are never returned.
+ * Executes one SELECT through the project's least-privilege read-only role. Application row-level security policies apply and may filter rows; a complete SQL archive uses the separate authorized export workflow. Connection credentials are never returned. A confirmed missing database returns database_not_set_up (409). The read request authorizes no setup. A temporary database setup lookup failure returns retryable service_unavailable (503).
  */
 export const queryProjectDatabase = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -6985,7 +7663,7 @@ export const revokeProjectDatabaseAccess = <ThrowOnError extends boolean = true>
 /**
  * Create a table in the project's database
  *
- * Creates one ordinary table in the public schema of one environment's database, with the columns and the primary key the request names. Repeating an identical request answers the existing table with 200; a table of the same name with another definition is refused with database_table_conflict (409). The request wakes a sleeping database. A reached Stop budget refuses with project_budget_exceeded (402). At most 100 tables exist per database.
+ * Creates one ordinary table in the public schema of one environment's database, with the columns and the primary key the request names. Repeating an identical request answers the existing table with 200; a table of the same name with another definition is refused with database_table_conflict (409). The request wakes a sleeping database. A reached Stop budget refuses with project_budget_exceeded (402). At most 100 tables exist per database. A confirmed missing database returns database_not_set_up (409). A temporary database setup lookup failure returns retryable service_unavailable (503).
  */
 export const createProjectDatabaseTable = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -7964,7 +8642,7 @@ export const setProjectDatabaseSchedule = <ThrowOnError extends boolean = true>(
 /**
  * List the recent runs of one database schedule
  *
- * Returns the newest runs first, with the outcome of each run.
+ * Returns the newest runs first, with the outcome of each run. A missing schedule returns 404.
  */
 export const listProjectDatabaseScheduleRuns = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -8596,7 +9274,116 @@ export const rotateEnvironmentSecret = <ThrowOnError extends boolean = true>(
 };
 
 /**
- * Get an operation
+ * Request a protected secret form
+ *
+ * Creates a protected form for one to ten secrets of one environment and answers its link. The person opens the link without signing in, enters each value in a masked field and saves; the values never cross this API or the agent's context. The link is valid for 24 hours and spends on the first save with valid values. Requires a signed-in CLI session or a user API token that carries `secrets:write` on this project and environment; a connected chat client uses `secret_input_request` instead. The link stays bound to the credential that created it, and at save time the platform checks again that the token still exists and carries `secrets:write`, or that the session is still active, and that the user still holds `secrets:write` here. A revoked token, an ended session or a lost permission ends the link; `ohmyhost logout` only removes the login from that machine and does not end an open link. When the provider cannot be asked, the form answers "try again in a moment" and the link stays valid. Read the outcome per name with the request ID.
+ */
+export const createSecretInputRequest = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    createSecretInputRequest: CreateSecretInputRequest;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  CreateSecretInputRequestResponses,
+  CreateSecretInputRequestErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { key: "createSecretInputRequest", map: "body" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).post<
+    CreateSecretInputRequestResponses,
+    CreateSecretInputRequestErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests",
+    ...options,
+    ...params,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+      ...params.headers,
+    },
+  });
+};
+
+/**
+ * Read a protected secret form outcome
+ *
+ * Answers `pending`, `expired`, `saved` or `incomplete`. Once the form was submitted or expired, `secrets` lists each requested name as `saved`, `failed` or `unconfirmed`. The read is for the user who created the request, and only for a credential that passes `secrets:write` on this project and environment today; the request ID alone opens nothing. Values are never returned.
+ */
+export const getSecretInputRequest = <ThrowOnError extends boolean = true>(
+  parameters: {
+    "X-Request-Id"?: string;
+    project_id: Ulid;
+    environment_id: Ulid;
+    request_id: string;
+  },
+  options?: Options<never, ThrowOnError>,
+): RequestResult<
+  GetSecretInputRequestResponses,
+  GetSecretInputRequestErrors,
+  ThrowOnError,
+  "data"
+> => {
+  const params = buildClientParams(
+    [parameters],
+    [
+      {
+        args: [
+          { in: "headers", key: "X-Request-Id" },
+          { in: "path", key: "project_id" },
+          { in: "path", key: "environment_id" },
+          { in: "path", key: "request_id" },
+        ],
+      },
+    ],
+  );
+  return (options?.client ?? client).get<
+    GetSecretInputRequestResponses,
+    GetSecretInputRequestErrors,
+    ThrowOnError,
+    "data"
+  >({
+    responseStyle: "data",
+    security: [
+      {
+        key: "BearerAuth",
+        scheme: "bearer",
+        type: "http",
+      },
+    ],
+    url: "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests/{request_id}",
+    ...options,
+    ...params,
+  });
+};
+
+/**
+ * Get an operation and its last recorded provider verification step
  */
 export const getOperation = <ThrowOnError extends boolean = true>(
   parameters: {
@@ -8639,7 +9426,7 @@ export const getOperation = <ThrowOnError extends boolean = true>(
 /**
  * Reconcile an uncertain platform delivery or provider mutation
  *
- * Owner-only, idempotent recovery for an operation retained after an uncertain platform delivery or provider mutation. The control plane derives the exact recovery decision, including any deterministic internal Workflow handoff; the request has no body. Exhausted lifecycle recovery returns reconciliation_exhausted (409, retryable false); stop retries and report the original operation through feedback. An operation with no uncertain delivery or provider mutation pending returns reconciliation_not_pending (409, retryable false).
+ * Owner-only, idempotent recovery for an operation retained after an uncertain platform delivery or provider mutation. Read the operation for a reconciliation_required state. The control plane derives the exact recovery decision, including any deterministic internal Workflow handoff. Use the original write's idempotency key and read the original operation in the returned Location. The request has no body. Exhausted lifecycle recovery returns reconciliation_exhausted (409, retryable false); stop retries and report the original operation through feedback. An operation with no uncertain delivery or provider mutation pending returns reconciliation_not_pending (409, retryable false).
  */
 export const reconcileOperation = <ThrowOnError extends boolean = true>(
   parameters: {

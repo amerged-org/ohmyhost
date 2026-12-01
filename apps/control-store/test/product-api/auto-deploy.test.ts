@@ -160,6 +160,13 @@ describe("productApi GitHub auto-deploy configuration", () => {
     expect(await rig.store.productApi.configureApiGithubAutoDeploy(configure(false))).toMatchObject(
       { enabled: false, generation: 1 },
     );
+    // Dev is Paid only (D655).
+    await control.core
+      .prepare(
+        "INSERT INTO credit_account(organization_id,monthly_micros,monthly_ends_at,paid_until,paid_source,updated_at) VALUES(?1,0,'2999-01-01T00:00:00.000000Z','2999-01-01T00:00:00.000000Z','manual','2026-10-28T10:00:00.000000Z') ON CONFLICT(organization_id) DO UPDATE SET paid_until='2999-01-01T00:00:00.000000Z',paid_source='manual'",
+      )
+      .bind(rig.organizationId)
+      .run();
     await rig.store.projects.addDevelopmentEnvironment({
       ...scope,
       environmentId: newUlid(),

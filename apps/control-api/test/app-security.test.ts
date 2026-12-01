@@ -37,7 +37,7 @@ describe("Control API failure and admission boundaries", () => {
     );
   });
 
-  it("returns only the canonical result of a succeeded operation", async () => {
+  it("returns the canonical result and work metadata of a succeeded operation", async () => {
     const result = operationDeploymentResultFixture({
       operationId: OPERATION_ID,
       deploymentId: DEPLOYMENT_ID,
@@ -57,6 +57,7 @@ describe("Control API failure and admission boundaries", () => {
       created_at: NOW,
       updated_at: FAILED_AT,
       result,
+      work: { kind: "other", step: "succeeded", age_seconds: 0, usual_duration_seconds: 300 },
     });
   });
 

@@ -17,6 +17,7 @@ const token = "fixture-token-must-never-be-rendered";
 const env = { CLOUDFLARE_ACCOUNT_ID: accountId, CLOUDFLARE_API_TOKEN: token };
 const VARIABLE = "OMH_DATABASE_CUTOVER_MAINTENANCE";
 const origin = "https://control.example.test";
+const transferOrigin = "https://job-files.dev.ohmyho.st";
 const CREDIT_SERVICE = "ohmyho-credit-service-poc-private-fullstack";
 const repositoryRoot = new URL("..", import.meta.url).pathname;
 // The credit-service app is built by its own lane; its writer expectations apply once its configurations are checked in.
@@ -55,7 +56,9 @@ function provider(scope) {
               entrypoint: "X",
               environment: "production",
             },
-            { type: "plain_text", name: "CONTROL_API_PUBLIC_ORIGIN", text: origin },
+            ...(name.includes("job-publisher")
+              ? [{ type: "plain_text", name: "JOB_TRANSFER_ORIGIN", text: transferOrigin }]
+              : [{ type: "plain_text", name: "CONTROL_API_PUBLIC_ORIGIN", text: origin }]),
             ...(index === 0 ? [{ type: "plain_text", name: VARIABLE, text: "off" }] : []),
           ],
         },
@@ -97,8 +100,13 @@ function provider(scope) {
     new Response(JSON.stringify({ success: false, errors: [] }), { status: 404 });
   state.fetcher = async (input, init) => {
     const url = new URL(input);
-    if (url.origin === origin) {
-      const writer = state.public[scope.publicWriters[0]];
+    if (url.origin === origin || url.origin === transferOrigin) {
+      const writer =
+        state.public[
+          url.origin === transferOrigin
+            ? "ohmyho-job-publisher-poc-private-fullstack"
+            : scope.publicWriters[0]
+        ];
       const on = writer.bindings.some((b) => b.name === VARIABLE && b.text === "on");
       return new Response(on ? "Temporarily unavailable" : "ok", {
         status: on ? 503 : 200,
@@ -109,6 +117,35 @@ function provider(scope) {
     const path = url.pathname.slice(`/client/v4/accounts/${accountId}`.length);
     state.requests.push(`${init.method} ${path}`);
     if (path === "") return reply({ id: accountId });
+    const coreId = "00000000-0000-4000-8000-000000000012";
+    const core = {
+      name: "ohmyho-control-core-" + scope.environment,
+      uuid: coreId,
+      jurisdiction: "eu",
+      read_replication: { mode: "disabled" },
+    };
+    if (path === "/d1/database") return reply([core]);
+    if (path === "/d1/database/" + coreId) return reply(core);
+    if (path === "/d1/database/" + coreId + "/query") {
+      const { sql } = JSON.parse(init.body);
+      assert.equal(init.method, "POST");
+      assert.match(sql, /^SELECT \(EXISTS/u);
+      assert.ok(
+        [
+          "container_job_runs",
+          "container_job_versions",
+          "container_job_outbox",
+          "credit_reservation",
+        ].every((table) => sql.includes(table)),
+      );
+      return reply([{ success: true, results: [{ active: state.jobsOpen ?? 0 }] }]);
+    }
+    if (
+      path ===
+      `/workers/scripts/ohmyho-control-store-${scope.environment === "development" ? "poc-private-fullstack" : "production"}/settings`
+    )
+      return reply({ bindings: [{ name: "CONTROL_CORE", type: "d1", id: coreId }] });
+
     let match = /^\/workers\/scripts\/([^/]+)\/schedules$/u.exec(path);
     if (match) {
       const worker = state.workers[match[1]];
@@ -183,6 +220,7 @@ test("the technical write stop snapshots, stops, drains and restores exactly", a
     for (const name of [
       "ohmyho-control-api-poc-private-fullstack",
       "ohmyho-billing-poc-private-fullstack",
+      "ohmyho-job-publisher-poc-private-fullstack",
       ...(CREDIT_SERVICE_PRESENT ? [CREDIT_SERVICE] : []),
       "ohmyhost-workos-management-poc-private-fullstack",
       "ohmyho-project-provisioning-consumer-poc-private-fullstack",
@@ -210,6 +248,7 @@ test("the technical write stop snapshots, stops, drains and restores exactly", a
       "ohmyho-connection-broker-development",
       "ohmyho-control-api-poc-private-fullstack",
       "ohmyho-gateway-poc-private-fullstack",
+      "ohmyho-job-publisher-poc-private-fullstack",
     ]);
     assert.deepEqual(scope.queues, [
       "ohmyho-diagnostics-poc-private-fullstack",
@@ -225,7 +264,9 @@ test("the technical write stop snapshots, stops, drains and restores exactly", a
         "ohmyho-connection-broker-production",
       ),
     );
-    assert.equal(scope.workflows.length, 3);
+    assert.ok(production.publicWriters.includes("ohmyho-job-publisher-production"));
+    assert.ok(scope.workflows.includes("omh-job-versions-development"));
+    assert.ok(production.workflows.includes("omh-job-versions-production"));
     assert.throws(() => parseCutoverArguments(["stop", "--environment"]), /CUTOVER_USAGE/u);
   });
 
@@ -257,9 +298,21 @@ test("the technical write stop snapshots, stops, drains and restores exactly", a
         const receipt = await run("snapshot");
         assert.equal(receipt.phase, "snapshotted");
         assert.equal(receipt.withCrons, scope.writers.length - 1);
-        assert.deepEqual(Object.values(receipt.maintenance).sort(), [null, null, "off"]);
+        assert.deepEqual(Object.values(receipt.maintenance).sort(), [null, null, null, "off"]);
         const path = join(custody, "control-core-cutover-development.json");
         assert.equal((await stat(path)).mode & 0o777, 0o600);
+        const before = world.requests.length;
+        world.jobsOpen = 1;
+        await assert.rejects(run("stop"), /CUTOVER_JOBS_ACTIVE/u);
+        world.jobsOpen = "unproved";
+        await assert.rejects(run("stop"), /CUTOVER_JOB_ACTIVITY_UNVERIFIED/u);
+        world.jobsOpen = 0;
+        assert.ok(
+          !world.requests
+            .slice(before)
+            .some((op) => op.startsWith("PUT ") || op.startsWith("PATCH ")),
+        );
+
         const text = await readFile(path, "utf8");
         assert.ok(!text.includes(token) && !text.includes("CONTROL_DATABASE_URL"));
         assert.ok(text.includes(origin));
@@ -288,13 +341,16 @@ test("the technical write stop snapshots, stops, drains and restores exactly", a
         assert.equal(receipt.cronsRemoved, scope.writers.length - 1);
         assert.deepEqual(
           receipt.probes.map(({ status, retryAfter }) => [status, retryAfter]),
-          [[503, "60"]],
+          [
+            [503, "60"],
+            [503, "60"],
+          ],
         );
         // The in-flight backlog was awaited: the rerun polled until the older messages were gone.
         assert.ok(receipt.timings.drainMs >= 10_000, "the drain waited for the held backlog");
         assert.deepEqual(
           receipt.workflows.map(({ active }) => active),
-          [0, 0, 0],
+          scope.workflows.map(() => 0),
         );
         assert.equal(receipt.workflows[0].sleeping, 2);
         assert.ok(Object.values(world.workers).every((w) => w.crons.length === 0));
@@ -355,7 +411,7 @@ test("the technical write stop snapshots, stops, drains and restores exactly", a
       assert.deepEqual(receipt.diff, []);
       assert.deepEqual(
         receipt.probes.map(({ status }) => status),
-        [200],
+        [200, 200],
       );
       assert.deepEqual(world.workers, original.workers);
       if (CREDIT_SERVICE_PRESENT)

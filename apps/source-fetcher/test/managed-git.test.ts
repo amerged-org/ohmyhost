@@ -61,6 +61,18 @@ function staging() {
     async delete(key) {
       objects.delete(key);
     },
+    async head(key) {
+      const row = objects.get(key);
+      return row === undefined
+        ? null
+        : {
+            key,
+            version: row.version,
+            httpEtag: row.httpEtag,
+            size: row.bytes.byteLength,
+            customMetadata: row.customMetadata,
+          };
+    },
     async get(key) {
       const row = objects.get(key);
       return row === undefined
@@ -157,36 +169,55 @@ async function unpack(bytes: Uint8Array) {
   return files;
 }
 
+// Exercise the production HTTPS transport without crossing any external provider boundary.
+function stubGitFetch(source: ReturnType<typeof fixture>) {
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const bytes =
+      init.body === undefined
+        ? undefined
+        : new Uint8Array(await new Response(init.body).arrayBuffer());
+    const request: GitHttpRequest = {
+      url,
+      method: init.method,
+      headers: Object.fromEntries(new Headers(init.headers)),
+      ...(bytes === undefined
+        ? {}
+        : {
+            body: (async function* () {
+              yield bytes;
+            })(),
+          }),
+    };
+    const result = await source.http.request(request);
+    const chunks: Uint8Array[] = [];
+    if (result.body !== undefined) for await (const chunk of result.body) chunks.push(chunk);
+    expect(init.redirect).toBe("manual");
+    return new Response(Buffer.concat(chunks), {
+      status: result.statusCode,
+      headers: result.headers ?? {},
+    });
+  });
+}
+
+/** One staged file through the batch read, the only read the control API uses. */
+async function getStaged(
+  target: { managedBlob(method: string, input: unknown): Promise<unknown> },
+  input: Record<string, unknown>,
+) {
+  const { organizationId, projectId, operationId, ...blob } = input;
+  const read = (await target.managedBlob("getMany", {
+    organizationId,
+    projectId,
+    operationId,
+    blobs: [blob],
+  })) as Uint8Array[];
+  return read[0];
+}
+
 describe("Artifacts managed source", () => {
   it("commits real Git files, preserves exact versions, restores forward, and exports only deterministic source", async () => {
     const source = fixture();
-    // Exercise the production HTTPS transport without crossing any external provider boundary.
-    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      const bytes =
-        init.body === undefined
-          ? undefined
-          : new Uint8Array(await new Response(init.body).arrayBuffer());
-      const request: GitHttpRequest = {
-        url,
-        method: init.method,
-        headers: Object.fromEntries(new Headers(init.headers)),
-        ...(bytes === undefined
-          ? {}
-          : {
-              body: (async function* () {
-                yield bytes;
-              })(),
-            }),
-      };
-      const result = await source.http.request(request);
-      const chunks: Uint8Array[] = [];
-      if (result.body !== undefined) for await (const chunk of result.body) chunks.push(chunk);
-      expect(init.redirect).toBe("manual");
-      return new Response(Buffer.concat(chunks), {
-        status: result.statusCode,
-        headers: result.headers ?? {},
-      });
-    });
+    stubGitFetch(source);
     try {
       const adapter = createManagedGitAdapter({ artifacts: source.binding, accountId, namespace });
       const repo = await adapter.ensureRepository({ name: "project-one", branch: "main" });
@@ -432,7 +463,7 @@ describe("Artifacts managed source", () => {
       };
       expect(await rpc.managedBlob("put", stagedInput)).toEqual(blob);
       expect(
-        await rpc.managedBlob("get", {
+        await getStaged(rpc, {
           ...scope,
           ...blob,
           path: stagedInput.path,
@@ -531,7 +562,7 @@ describe("Artifacts managed source", () => {
         }),
       ).toBe(true);
       expect(
-        await service.managedBlob("get", {
+        await getStaged(service, {
           ...scope,
           ...blob,
           path: stagedInput.path,
@@ -559,8 +590,10 @@ describe("Artifacts managed source", () => {
         ...bindings,
         MANAGED_SOURCE_STAGING_EU: otherStage.bucket,
       });
+      const readBodyDuringCleanup = vi.spyOn(stage.bucket, "get");
       await movedCleanupRpc.managedBlob("deleteOperation", cleanup);
       await service.managedBlob("deleteOperation", cleanup);
+      expect(readBodyDuringCleanup).not.toHaveBeenCalled();
       expect(stage.objects.size).toBe(0);
       expect(otherStage.objects.size).toBe(0);
       await adapter.ensureRepository({ name: "empty-source", branch: "main" });
@@ -897,8 +930,12 @@ describe("Artifacts managed source", () => {
       ).rejects.toMatchObject({ code: "managed_source_provider_invalid" });
       source.repos.set("race", { ...original, readBlob: async () => new Blob(["tampered"]) });
       await expect(
-        adapter.listFiles({ name: "race", commitSha: winner.commitSha }),
+        adapter.readSnapshot({ name: "race", commitSha: winner.commitSha }),
       ).rejects.toMatchObject({ code: "managed_source_provider_invalid" });
+      // Listing paths reads no content, so a tampered blob is checked where its content is used.
+      expect(await adapter.listFiles({ name: "race", commitSha: winner.commitSha })).toHaveLength(
+        1,
+      );
       source.repos.set("race", { ...original, log: async () => [{ hash: "invalid" }] });
       await expect(adapter.head({ name: "race", branch: "main" })).rejects.toMatchObject({
         code: "managed_source_provider_invalid",
@@ -1118,7 +1155,7 @@ describe("Artifacts managed source", () => {
         rpc.managedBlob("put", { ...blobInput, sha256: `sha256:${"f".repeat(64)}` }),
       ).rejects.toMatchObject({ code: "managed_source_input_invalid" });
       await expect(
-        rpc.managedBlob("get", {
+        getStaged(rpc, {
           ...scope,
           ...receipt,
           organizationId: "01J00000000000000000000009",
@@ -1128,7 +1165,7 @@ describe("Artifacts managed source", () => {
         }),
       ).rejects.toMatchObject({ code: "managed_source_input_invalid" });
       await expect(
-        rpc.managedBlob("get", {
+        getStaged(rpc, {
           ...scope,
           ...receipt,
           path: "file.ts",
@@ -1136,9 +1173,9 @@ describe("Artifacts managed source", () => {
           byteLength: bytes.length,
           versionId: "3".repeat(32),
         }),
-      ).rejects.toMatchObject({ code: "managed_source_input_invalid" });
+      ).rejects.toMatchObject({ code: "managed_source_receipt_mismatch" });
       await expect(
-        rpc.managedBlob("get", {
+        getStaged(rpc, {
           ...scope,
           ...receipt,
           path: "file.ts",
@@ -1150,7 +1187,7 @@ describe("Artifacts managed source", () => {
       await expect(
         rpc.managedBlob("put", { ...blobInput, operationId: "bad" }),
       ).rejects.toMatchObject({ code: "managed_source_input_invalid" });
-      await expect(rpc.managedBlob("get", null)).rejects.toMatchObject({
+      await expect(rpc.managedBlob("getMany", null)).rejects.toMatchObject({
         code: "managed_source_input_invalid",
       });
       const disabledRpc = createManagedGitRpc({
@@ -1453,6 +1490,7 @@ describe("Artifacts managed source", () => {
     });
     const hangingBucket: ManagedSourceStagingBucket = {
       get: () => pendingProvider,
+      head: () => pendingProvider,
       put: async () => {
         throw new Error("private R2 credential");
       },
@@ -1462,7 +1500,7 @@ describe("Artifacts managed source", () => {
       SOURCE_FETCH_TIMEOUT_MS: "5",
     });
     await expect(
-      rpc.managedBlob("get", {
+      getStaged(rpc, {
         ...scope,
         path: "file",
         sha256: emptySha,
@@ -1515,5 +1553,216 @@ describe("managed Git refusals across the service binding", () => {
       code: "managed_source_input_invalid",
       message: "managed_source_input_invalid",
     });
+  });
+});
+
+describe("managed Git saves of large commits", () => {
+  it("saves an update over a previous commit of 850 files, and of 1,900 files in 7,601 trees, with no provider tree or file read", async () => {
+    const source = fixture();
+    stubGitFetch(source);
+    try {
+      const reads = { blobs: 0, trees: 0 };
+      const counted: ManagedArtifactsBinding = {
+        ...source.binding,
+        async get(repoName) {
+          const repo = await source.binding.get(repoName);
+          return {
+            ...repo,
+            async readBlob(sha) {
+              reads.blobs += 1;
+              return repo.readBlob(sha);
+            },
+            async readTree(sha) {
+              reads.trees += 1;
+              return repo.readTree(sha);
+            },
+            [Symbol.dispose]() {},
+          };
+        },
+      };
+      const rpc = createManagedGitRpc(managedBindings(counted, staging().bucket));
+      const repository = { namespace, repositoryName: "large-app" };
+      await rpc.managedGit("ensureRepository", { repository });
+      const file = (index: number, version: number) => ({
+        path: `app/dir-${Math.floor(index / 10)}/file-${index}.ts`,
+        content_base64: Buffer.from(`export const value = ${index}.${version};\n`).toString(
+          "base64",
+        ),
+        executable: index === 7,
+      });
+      const first = Array.from({ length: 850 }, (_unused, index) => file(index, 0));
+      const save = async (
+        expectedCommitSha: string | null,
+        files: typeof first,
+        operationId: string,
+      ) => {
+        const input = { expectedCommitSha, files, metadata: { ...metadata, operationId } };
+        const prepared = (await rpc.managedGit("prepare", { repository, input })) as {
+          commitSha: string;
+        };
+        await rpc.managedGit("push", { repository, prepared });
+        return prepared.commitSha;
+      };
+      const initial = await save(null, first, "large-1");
+      // The production trace: 826 files, so every file read serially ran past the 30 s limit.
+      reads.blobs = 0;
+      reads.trees = 0;
+      const second = first
+        .filter((value) => !value.path.endsWith("/file-3.ts"))
+        .map((value) => (value.path.endsWith("/file-5.ts") ? file(5, 1) : value));
+      const secondCommit = await save(initial, second, "large-2");
+      expect(reads.blobs).toBe(0);
+      // The parent is read once, from the checkout: no provider tree and no file at all.
+      expect(reads.trees).toBe(0);
+      const tree = source.text("large-app", "ls-tree", "-r", secondCommit).trim().split("\n");
+      expect(tree).toHaveLength(849);
+      expect(tree.find((line) => line.endsWith("file-7.ts"))?.startsWith("100755")).toBe(true);
+      expect(source.text("large-app", "show", `${secondCommit}:app/dir-0/file-5.ts`)).toContain(
+        "5.1",
+      );
+      expect(tree.some((line) => line.endsWith("file-3.ts"))).toBe(false);
+      // The largest admitted tree: 1,900 files with four directory levels each is 7,601 trees.
+      const deepRepository = { namespace, repositoryName: "deep-app" };
+      await rpc.managedGit("ensureRepository", { repository: deepRepository });
+      const deepFile = (index: number, version: number) => ({
+        path: `d${index}/a/b/c/file.ts`,
+        content_base64: Buffer.from(`export const v = ${index}.${version};\n`).toString("base64"),
+        executable: false,
+      });
+      const deepFirst = Array.from({ length: 1_900 }, (_unused, index) => deepFile(index, 0));
+      const deepSave = async (head: string | null, files: typeof deepFirst, id: string) => {
+        const input = {
+          expectedCommitSha: head,
+          files,
+          metadata: { ...metadata, operationId: id },
+        };
+        const prepared = (await rpc.managedGit("prepare", {
+          repository: deepRepository,
+          input,
+        })) as { commitSha: string };
+        await rpc.managedGit("push", { repository: deepRepository, prepared });
+        return prepared.commitSha;
+      };
+      const deepInitial = await deepSave(null, deepFirst, "deep-1");
+      reads.blobs = 0;
+      reads.trees = 0;
+      await deepSave(
+        deepInitial,
+        deepFirst.map((value, index) => (index === 1_000 ? deepFile(index, 1) : value)),
+        "deep-2",
+      );
+      expect(reads).toEqual({ blobs: 0, trees: 0 });
+    } finally {
+      vi.unstubAllGlobals();
+      source.close();
+    }
+  }, 120_000);
+});
+
+describe("managed Git keeps unchanged files from its own checkout", () => {
+  it("rewrites a file the provider tree already reports as changed, and checks the candidate tree against the target", async () => {
+    const source = fixture();
+    stubGitFetch(source);
+    try {
+      const encode = (value: string) => Buffer.from(value).toString("base64");
+      // The provider's tree listing disagrees with the commit it checks out: it names the new object id.
+      const nextA = new TextEncoder().encode("a: second\n");
+      const nextAId = Buffer.from(gitCommand(source.root, ["hash-object", "--stdin"], nextA))
+        .toString()
+        .trim();
+      const lying: ManagedArtifactsBinding = {
+        ...source.binding,
+        async get(repoName) {
+          const repo = await source.binding.get(repoName);
+          return {
+            ...repo,
+            async readTree(sha) {
+              const entries = (await repo.readTree(sha)) as { name: string; hash: string }[];
+              return entries.map((entry) =>
+                entry.name === "a.txt" ? { ...entry, hash: nextAId } : entry,
+              );
+            },
+            [Symbol.dispose]() {},
+          };
+        },
+      };
+      const rpc = createManagedGitRpc(managedBindings(lying, staging().bucket));
+      const repository = { namespace, repositoryName: "disagree" };
+      await rpc.managedGit("ensureRepository", { repository });
+      const save = async (expectedCommitSha: string | null, a: string, b: string, id: string) => {
+        const files = [
+          { path: "a.txt", content_base64: encode(a), executable: false },
+          { path: "b.txt", content_base64: encode(b), executable: false },
+        ];
+        const input = { expectedCommitSha, files, metadata: { ...metadata, operationId: id } };
+        const prepared = (await rpc.managedGit("prepare", { repository, input })) as {
+          commitSha: string;
+        };
+        await rpc.managedGit("push", { repository, prepared });
+        return prepared.commitSha;
+      };
+      const first = await save(null, "a: first\n", "b: first\n", "disagree-1");
+      const second = await save(first, "a: second\n", "b: second\n", "disagree-2");
+      expect(source.text("disagree", "show", `${second}:a.txt`)).toBe("a: second\n");
+      expect(source.text("disagree", "show", `${second}:b.txt`)).toBe("b: second\n");
+    } finally {
+      vi.unstubAllGlobals();
+      source.close();
+    }
+  }, 60_000);
+});
+
+describe("managed source staged reads", () => {
+  it("reads a whole staged snapshot in one invocation, several files at a time and in order", async () => {
+    const stage = staging();
+    let inFlight = 0;
+    let peak = 0;
+    const slow: ManagedSourceStagingBucket = {
+      ...stage.bucket,
+      async get(key) {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        try {
+          return await stage.bucket.get(key);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
+    const rpc = createManagedGitRpc(managedBindings({} as ManagedArtifactsBinding, slow));
+    const bytes = Array.from({ length: 60 }, (_unused, index) =>
+      new TextEncoder().encode(`staged file ${index}`),
+    );
+    const blobs = [];
+    for (const [index, content] of bytes.entries()) {
+      const sha256 = Buffer.from(await crypto.subtle.digest("SHA-256", content)).toString("hex");
+      const receipt = (await rpc.managedBlob("put", {
+        ...scope,
+        path: `src/file-${index}.ts`,
+        bytes: content,
+        sha256,
+        executable: false,
+        region: "us",
+      })) as { bucket: string; key: string; versionId: string; eTag: string };
+      blobs.push({ ...receipt, path: `src/file-${index}.ts`, sha256, byteLength: content.length });
+    }
+    peak = 0;
+    expect(await rpc.managedBlob("getMany", { ...scope, blobs })).toEqual(bytes);
+    // Concurrent isolate calls are refused by the memory lease, so the batch must do its own overlap.
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(8);
+    // One refused receipt refuses the batch, and no other read is still running when it settles.
+    await expect(
+      rpc.managedBlob("getMany", {
+        ...scope,
+        blobs: blobs.map((blob, index) =>
+          index === 0 ? { ...blob, versionId: "3".repeat(32) } : blob,
+        ),
+      }),
+    ).rejects.toMatchObject({ code: "managed_source_receipt_mismatch" });
+    expect(inFlight).toBe(0);
+    // A Control API released before the batch read still reads one file per call.
+    expect(await rpc.managedBlob("get", { ...scope, ...blobs[1] })).toEqual(bytes[1]);
   });
 });

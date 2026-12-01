@@ -52,11 +52,19 @@ it("fails closed for another realm, origin, path, repeated token or unsafe callb
   ])
     await expect(dispatch(input)).rejects.toThrow();
   expect(send).not.toHaveBeenCalled();
-  await expect(
-    dispatch({
-      ...invitation,
-      kind: "verification",
-      url: "https://app.example.test/api/auth/v1/verify-email?token=x&callbackURL=%2F",
+  const rootCallback = {
+    ...invitation,
+    kind: "verification",
+    url: "https://app.example.test/api/auth/v1/verify-email?token=x&callbackURL=%2F",
+  };
+  const restricted = createNativeAuthMail({
+    authorize: async () => ({
+      ...authority,
+      allowedRedirectPaths: authority.allowedRedirectPaths.filter((path) => path !== "/"),
     }),
-  ).resolves.toEqual({ status: "accepted" });
+    send,
+  });
+  await expect(restricted(rootCallback)).rejects.toThrow("native_mail_url_invalid");
+  expect(send).not.toHaveBeenCalled();
+  await expect(dispatch(rootCallback)).resolves.toEqual({ status: "accepted" });
 });

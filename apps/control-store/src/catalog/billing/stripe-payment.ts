@@ -42,6 +42,7 @@ const minor = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
 const invoicePayment = z.strictObject({
   kind: z.literal("invoice"),
+  firstPaidCheckoutId: ulid.optional(),
   invoiceId,
   subscriptionId: z.string().regex(/^sub_[A-Za-z0-9_]{1,252}$/u),
   paymentIntentId: paymentIntent,
@@ -262,12 +263,17 @@ function endInvoiceCoverage(
   const standing =
     "g.organization_id = ?1 AND g.key LIKE 'invoice:%' AND g.reversed_micros < g.amount_micros";
   const fallback = `(SELECT COALESCE(MAX(g.covers_until), ?2) FROM credit_grant g WHERE ${standing})`;
+  const restoreGrant = `granted_until > ?2 AND granted_until >= ${fallback}`;
+  const keepGrant = `granted_until > ?2 AND granted_until < ${fallback}`;
   return db
     .prepare(
       `UPDATE credit_account SET
-         paid_until = CASE WHEN granted_until > ${fallback} THEN granted_until ELSE ${fallback} END,
-         paid_source = CASE WHEN granted_until > ${fallback} THEN granted_source WHEN ${fallback} > ?2 THEN paid_source ELSE NULL END,
-         granted_until = NULL, granted_source = NULL, granted_captured_at = NULL, updated_at = ?2
+         paid_until = CASE WHEN ${restoreGrant} THEN granted_until ELSE ${fallback} END,
+         paid_source = CASE WHEN ${restoreGrant} THEN granted_source WHEN ${fallback} > ?2 THEN paid_source ELSE NULL END,
+         granted_until = CASE WHEN ${keepGrant} THEN granted_until END,
+         granted_source = CASE WHEN ${keepGrant} THEN granted_source END,
+         granted_captured_at = CASE WHEN ${keepGrant} THEN granted_captured_at END,
+         updated_at = ?2
        WHERE organization_id = ?1 AND paid_source = 'stripe' AND paid_until > ${fallback}
          AND NOT EXISTS (SELECT 1 FROM credit_grant g WHERE ${standing} AND g.covers_until IS NULL)`,
     )
@@ -326,6 +332,31 @@ export async function grantStripePayment(
   if (row === null) throw new Error("organization_credit_scope_missing");
   if (row.organization_id !== input.organizationId || row.paid_minor !== planned.paidMinor)
     throw new Error("billing_payment_conflict");
+  if (input.payment.kind === "invoice" && input.payment.firstPaidCheckoutId !== undefined) {
+    const payment = input.payment;
+    try {
+      await db
+        .prepare(
+          `UPDATE paid_checkout_conversions
+        SET grant_key=?3, receipt_id=?4, paid_at=?5, value_minor=?6
+        WHERE organization_id=?1 AND checkout_id=?2 AND grant_key IS NULL AND substr(started_at,1,19) <= substr(?5,1,19)
+        AND EXISTS (SELECT 1 FROM stripe_billing_customers WHERE organization_id=?1 AND mode='live' AND provider_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM paid_checkout_conversions WHERE organization_id=?1 AND grant_key IS NOT NULL)`,
+        )
+        .bind(
+          input.organizationId,
+          payment.firstPaidCheckoutId,
+          planned.key,
+          crypto.randomUUID(),
+          payment.paidAt,
+          payment.amountSubtotal,
+        )
+        .run();
+    } catch {
+      // The verified grant is already durable; a later observation may retry its independent receipt.
+      console.warn("paid_conversion_receipt_unavailable");
+    }
+  }
   await rewardReferrer(db, { payerId: input.organizationId, now: input.now });
   const account = await readAccount(db, input.organizationId, input.now);
   return {

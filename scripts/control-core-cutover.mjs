@@ -12,6 +12,8 @@ import {
   controlCoreEntrypoints,
   inspectControlCoreConsumer,
 } from "./control-core-train.mjs";
+import { observeFixedCore } from "./control-core-operator.mjs";
+import { controlCoreCloudflareClient } from "./control-core-resource.mjs";
 import { CONTROL_CORE_WORKER_PROFILES } from "./control-core-worker-profile.mjs";
 import { readProtected, writeProtected } from "./pgcf-maintenance.mjs";
 import { requirePrivateReleaseDirectory } from "./release-rehearsal-artifacts.mjs";
@@ -29,7 +31,7 @@ const API = "https://api.cloudflare.com/client/v4";
 const MAINTENANCE = "OMH_DATABASE_CUTOVER_MAINTENANCE";
 const ACCOUNT = /^[a-f0-9]{32}$/u;
 const PUBLIC_WRITER =
-  /^apps\/(?:control-api\/wrangler(?:\.production)?|wfp-dispatch\/wrangler(?:\.production)?\.shared|connection-broker\/wrangler\.(?:development|production))\.jsonc$/u;
+  /^apps\/(?:control-api\/wrangler(?:\.production)?|wfp-dispatch\/wrangler(?:\.production)?\.shared|(?:connection-broker|job-publisher)\/wrangler\.(?:development|production))\.jsonc$/u;
 /** Workflow instances in these states execute steps; `waiting` instances only sleep and are reported, not awaited. */
 const RUNNING = ["running", "queued", "waitingForPause"];
 const usage =
@@ -42,7 +44,12 @@ const same = (a, b) => isDeepStrictEqual(a, b);
 const names = (values) => [...new Set(values)].sort();
 // These exact capabilities execute SELECTs transitively, including credit decisions and routing.
 // New or broader Core capabilities remain writers until reviewed separately.
-const CORE_READERS = new Set(["PreviewSourceRuntime", "PreviewDatabaseAuthorityRuntime"]);
+const CORE_READERS = new Set([
+  "PreviewSourceRuntime",
+  "PreviewDatabaseAuthorityRuntime",
+  "JobBuildSourceRuntime",
+  "JobInputLookupRuntime",
+]);
 
 /** The Control writers of one environment, read from its checked-in Worker profiles. */
 export async function controlCoreWriters({ repositoryRoot, environment }) {
@@ -170,6 +177,48 @@ export function cloudflareClient({ accountId, token, fetcher = fetch }) {
 
 const absent = (error) => error?.message === "CUTOVER_API_REFUSED" && error.status === 404;
 
+/** A Workflow can finish dispatch while its JobAttempt DO still writes. Count only durable open facts in the fixed Core.
+ * Return one boolean, with no tenant data. An unavailable binding, schema or provider read must not certify quiet. */
+async function finiteJobsActive({ environment, accountId, coreRequest, request }) {
+  try {
+    const core = await observeFixedCore({ accountId, environment }, { request: coreRequest });
+    const { result: settings } = await request(
+      "GET",
+      `/workers/scripts/${CONTROL_CORE_WORKER_PROFILES[environment]}/settings`,
+    );
+    const bindings = settings?.bindings?.filter((binding) => binding.name === "CONTROL_CORE");
+    if (
+      !Array.isArray(bindings) ||
+      bindings.length !== 1 ||
+      bindings[0].type !== "d1" ||
+      bindings[0].id !== core.databaseId
+    )
+      throw new Error("binding");
+    const sql = `SELECT (EXISTS(SELECT 1 FROM container_job_runs WHERE state IN ('queued','starting','running','cancelling'))
+       OR EXISTS(SELECT 1 FROM container_job_versions WHERE state IN ('queued','building') OR retirement_state='retiring')
+       OR EXISTS(SELECT 1 FROM container_job_outbox)
+       OR EXISTS(SELECT 1 FROM credit_reservation r WHERE EXISTS(SELECT 1 FROM container_job_acceptances a WHERE a.resource_id=r.reservation_id))
+       OR EXISTS(SELECT 1 FROM container_job_transfer_grants g JOIN container_job_files f USING(file_id)
+           WHERE g.method='PUT' AND g.expires_at>(strftime('%Y-%m-%dT%H:%M:%f','now')||'000Z') AND f.state='reserved')) AS active`;
+    const { result } = await coreRequest({
+      method: "POST",
+      path: `/accounts/${accountId}/d1/database/${core.databaseId}/query`,
+      body: { sql, params: [] },
+    });
+    const active = result?.[0]?.results?.[0]?.active;
+    if (
+      result?.length !== 1 ||
+      result[0].success !== true ||
+      result[0].results?.length !== 1 ||
+      ![0, 1].includes(active)
+    )
+      throw new Error("result");
+    return active === 1;
+  } catch {
+    fail("CUTOVER_JOB_ACTIVITY_UNVERIFIED");
+  }
+}
+
 async function observeWorker(request, name) {
   try {
     const { result } = await request("GET", `/workers/scripts/${name}/schedules`);
@@ -235,9 +284,22 @@ async function observePublicWriter(request, name) {
   const live = deployments.deployments?.[0]?.versions ?? [];
   if (live.length !== 1 || live[0].percentage !== 100) fail("CUTOVER_GRADUAL_DEPLOYMENT", name);
   const others = settings.bindings.filter((binding) => binding.name !== MAINTENANCE);
+  const filePublisher =
+    name === "ohmyho-job-publisher-poc-private-fullstack" ||
+    name === "ohmyho-job-publisher-production";
+  const originName = filePublisher ? "JOB_TRANSFER_ORIGIN" : "CONTROL_API_PUBLIC_ORIGIN";
   const origin = others.find(
-    (binding) => binding.type === "plain_text" && binding.name === "CONTROL_API_PUBLIC_ORIGIN",
+    (binding) => binding.type === "plain_text" && binding.name === originName,
   )?.text;
+  if (
+    filePublisher &&
+    origin !==
+      (name.endsWith("-production")
+        ? "https://job-files.ohmyho.st"
+        : "https://job-files.dev.ohmyho.st")
+  )
+    fail("CUTOVER_JOB_TRANSFER_ORIGIN_UNVERIFIED");
+
   return {
     maintenance: variable[0]?.text ?? null,
     bindingsSha256: sha(others),
@@ -546,9 +608,20 @@ export async function runCutover(
     }
 
     if (command === "stop") {
+      const checkJobs = () =>
+        finiteJobsActive({
+          environment,
+          accountId: env.CLOUDFLARE_ACCOUNT_ID,
+          coreRequest: controlCoreCloudflareClient({
+            token: env.CLOUDFLARE_API_TOKEN,
+            fetch: fetcher,
+          }),
+          request,
+        });
       if (["stopped", "resuming", "resumed"].includes(journal.phase))
         fail("CUTOVER_STOP_ALREADY_DONE", journal.phase);
       if (journal.phase === "snapshotted") {
+        if (await checkJobs()) fail("CUTOVER_JOBS_ACTIVE");
         const drift = diffState(snapshot, await current());
         if (drift.length > 0) fail("CUTOVER_SNAPSHOT_DRIFT", drift);
         Object.assign(journal, {
@@ -626,10 +699,16 @@ export async function runCutover(
               return { workflow: name, active, sleeping: await count("waiting") };
             }),
           );
-          if (!backlog.some((q) => q.inFlightPossible) && !workflows.some((w) => w.active > 0))
+          const jobsActive = await checkJobs();
+          if (
+            !jobsActive &&
+            !backlog.some((q) => q.inFlightPossible) &&
+            !workflows.some((w) => w.active > 0)
+          )
             break;
           if (clock().getTime() >= deadline)
             fail("CUTOVER_NOT_DRAINED", {
+              jobsActive,
               queues: backlog.filter((q) => q.inFlightPossible).map((q) => q.queue),
               workflows: workflows.filter((w) => w.active > 0).map((w) => w.workflow),
             });

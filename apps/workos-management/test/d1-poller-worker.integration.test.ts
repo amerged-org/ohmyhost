@@ -141,9 +141,10 @@ beforeAll(async () => {
             },
           },
           outboundService: async (request: Request) => {
-            providerCalls++;
             expect(request.headers.get("authorization")).toBe("Bearer fixture-workos-token");
             const url = new URL(request.url);
+            if (url.pathname === "/events") return Response.json({ data: [] });
+            providerCalls++;
             const at = stamp();
             if (url.pathname.startsWith("/organizations/external_id/")) {
               const value = onboardingOrganizations.get(

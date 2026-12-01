@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createPreviewSourceReader } from "../src/preview-source.js";
-import { gzipTar, viteEntries } from "./tar-fixture.js";
+import { gzipTar, viteCompanionEntries, viteEntries } from "./tar-fixture.js";
 
 const previewId = "01J00000000000000000000001";
 const sourceConnectionId = "01J00000000000000000000002";
@@ -52,9 +52,24 @@ describe("preview exact source", () => {
         { path: "fixture/script.sh", content: "echo ok", executable: true },
       ]),
     );
+    const withMigrations = await gzipTar(
+      viteCompanionEntries([
+        { path: "fixture/migrations/", type: 53 },
+        { path: "fixture/migrations/20261123094500_second.sql", content: "select 2;\n" },
+        { path: "fixture/migrations/20261123093000_first.sql", content: "select 1;\n" },
+      ]),
+    );
     const source = createPreviewSourceReader({
-      readSource: async () => descriptor,
-      readArchive: async (_source, commit) => (commit === version(1).commitSha ? first : second),
+      readSource: async (request) => ({
+        ...descriptor,
+        targetSource: version(request.sequence),
+      }),
+      readArchive: async (_source, commit) =>
+        commit === version(1).commitSha
+          ? first
+          : commit === version(3).commitSha
+            ? withMigrations
+            : second,
     });
     const result = await source.diff({
       previewId,
@@ -81,6 +96,20 @@ describe("preview exact source", () => {
       command: "pnpm install --frozen-lockfile --ignore-scripts",
     });
     expect(result.inspection.frameworkPlan.adapter).toBe("vite-static");
+    // A version that declares a database lists its migration files relative to their folder, in order.
+    expect(result.database).toEqual({ enabled: false, migrations: [] });
+    const withDatabase = await source.diff({
+      previewId,
+      runtimeGeneration: 1,
+      tokenGeneration: 1,
+      from: null,
+      to: version(3),
+    });
+    expect(withDatabase.database).toEqual({
+      enabled: true,
+      migrations: ["20261123093000_first.sql", "20261123094500_second.sql"],
+      filesSha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    });
     const wake = await source.diff({
       previewId,
       runtimeGeneration: 1,

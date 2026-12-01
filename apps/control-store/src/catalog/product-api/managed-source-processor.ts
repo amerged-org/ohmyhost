@@ -1,3 +1,4 @@
+import { parseUlid } from "@ohmyhost/platform";
 import { z } from "zod";
 import { guard } from "../../guards.js";
 import { runCommand, type Command } from "../../run-command.js";
@@ -142,12 +143,49 @@ const ACKNOWLEDGED_DISPATCH_LIMIT_MILLISECONDS = 30 * 60 * 1000;
  */
 const DISPATCH_NEVER_SUCCEEDS = `((event.attempt_count>=event.max_attempts AND event.reconciliation_required_at IS NOT NULL AND event.acknowledged_at IS NULL AND event.claimed_at IS NULL AND event.lease_expires_at IS NULL)
  OR (event.acknowledged_at IS NOT NULL AND event.acknowledged_at<?1))`;
-const EXHAUSTED_PUBLICATION = `SELECT event.organization_id,event.project_id,event.operation_id,event.event_id FROM outbox_events event
- JOIN managed_source_publications publication ON publication.organization_id=event.organization_id AND publication.project_id=event.project_id AND publication.operation_id=event.operation_id
- JOIN operations operation ON operation.organization_id=event.organization_id AND operation.project_id=event.project_id AND operation.operation_id=event.operation_id
+const EXHAUSTED_SOURCE = `FROM outbox_events event
+ JOIN managed_source_publications publication USING(organization_id,project_id,billing_epoch_id,operation_id)
+ JOIN operations operation USING(organization_id,project_id,billing_epoch_id,operation_id)
  WHERE event.event_type='ManagedSourcePublicationRequestedV1' AND ${DISPATCH_NEVER_SUCCEEDS}
- AND publication.state='sealed' AND operation.state IN ('queued','running')
+ AND publication.state='sealed' AND operation.state IN ('queued','running')`;
+const EXHAUSTED_PUBLICATION = `SELECT event.organization_id,event.project_id,event.operation_id,event.event_id
+ ${EXHAUSTED_SOURCE} AND publication.commit_sha IS NULL
  ORDER BY COALESCE(event.reconciliation_required_at,event.acknowledged_at),event.event_id LIMIT 1`;
+const DUE_CANDIDATE = `${EXHAUSTED_SOURCE} AND publication.commit_sha IS NOT NULL AND event.available_at<=?2
+ AND (event.lease_expires_at IS NULL OR event.lease_expires_at<=?2)`;
+
+/** Reserve one tenant-fenced re-observation without reopening or erasing an exhausted delivery attempt. */
+async function takeDueManagedCandidate(context: CatalogContext, staleBefore: string, at: string) {
+  const due = await context.directory
+    .prepare(
+      `SELECT event.organization_id,event.event_id ${DUE_CANDIDATE} ORDER BY event.available_at,event.event_id LIMIT 1`,
+    )
+    .bind(staleBefore, at)
+    .first<Row>();
+  if (!due) return null;
+  const organizationId = text(due, "organization_id");
+  const { db } = await routeOrganization(context, organizationId);
+  // Move this candidate behind other due rows. Concurrent wakes can reserve it only once per interval.
+  const claimed = await db
+    .prepare(
+      `UPDATE outbox_events SET available_at=?5 WHERE organization_id=?3 AND event_id=?4 AND event_id IN
+       (SELECT event.event_id ${DUE_CANDIDATE} AND event.organization_id=?3 AND event.event_id=?4)
+     RETURNING event_id,project_id,operation_id,billing_epoch_id,json_extract(payload,'$.environmentId') environment_id`,
+    )
+    .bind(staleBefore, at, organizationId, text(due, "event_id"), addMilliseconds(at, 300_000))
+    .first<Row>();
+  if (!claimed) return null;
+  return {
+    version: 1 as const,
+    eventType: "ManagedSourcePublicationRequestedV1" as const,
+    eventId: parseUlid(text(claimed, "event_id")),
+    organizationId: parseUlid(organizationId),
+    projectId: parseUlid(text(claimed, "project_id")),
+    operationId: parseUlid(text(claimed, "operation_id")),
+    billingEpochId: parseUlid(text(claimed, "billing_epoch_id")),
+    environmentId: parseUlid(text(claimed, "environment_id")),
+  };
+}
 /**
  * A queued initialization whose event can never succeed and which has no child publication: the publisher never reached
  * it, so nothing of it exists at the provider.
@@ -159,21 +197,29 @@ const EXHAUSTED_INITIALIZATION = `SELECT recipe.organization_id,recipe.project_i
  AND recipe.state='queued' AND recipe.child_operation_id IS NULL
  ORDER BY COALESCE(event.reconciliation_required_at,event.acknowledged_at),event.event_id LIMIT 1`;
 /**
- * Ends one managed-source dispatch whose delivery can never succeed (see DISPATCH_NEVER_SUCCEEDS). A sealed publication and
- * its operation fail with MANAGED_SOURCE_DISPATCH_FAILED, so the source stops blocking later writes; a queued initialization
- * recipe fails with the same code, so the source reports the failure instead of pending.
- * Returns false when no such dispatch exists.
+ * A parked source without a candidate can be ended. A caller processing the first managed slot
+ * may instead take one due recorded candidate for private reconciliation under its original identity.
  */
 export async function sweepExhaustedManagedSourcePublication(
   context: CatalogContext,
   raw: unknown,
-): Promise<boolean> {
+) {
   // The reject command validates the exact ISO form of `now`, so the caller's string goes through unchanged.
-  const i = z.strictObject({ now: z.string() }).parse(raw);
+  const i = z
+    .strictObject({ now: z.string(), observeCandidate: z.literal(true).optional() })
+    .parse(raw);
   const acknowledgedBefore = addMilliseconds(
     instant.parse(i.now),
     -ACKNOWLEDGED_DISPATCH_LIMIT_MILLISECONDS,
   );
+  if (i.observeCandidate) {
+    const candidate = await takeDueManagedCandidate(
+      context,
+      acknowledgedBefore,
+      instant.parse(i.now),
+    );
+    if (candidate) return candidate;
+  }
   const row = await context.directory
     .prepare(EXHAUSTED_PUBLICATION)
     .bind(acknowledgedBefore)
@@ -229,7 +275,7 @@ export async function readProcessorManagedSourceContext(context: CatalogContext,
           .parse(r["operation_state"]),
       };
 }
-const REJECTION = `SELECT publication.state,publication.principal_id,publication.expires_at,publication.error_code FROM managed_source_publications publication
+const REJECTION = `SELECT publication.state,publication.commit_sha,publication.principal_id,publication.expires_at,publication.error_code FROM managed_source_publications publication
  JOIN operations operation USING(organization_id,project_id,operation_id,billing_epoch_id)
  JOIN outbox_events event USING(organization_id,project_id,operation_id,billing_epoch_id)
  WHERE publication.organization_id=?1 AND publication.project_id=?2 AND publication.operation_id=?3 AND event.event_type='ManagedSourcePublicationRequestedV1' AND(?4 IS NULL OR publication.principal_id=?4)
@@ -285,6 +331,8 @@ export async function rejectProcessorManagedSourcePublication(
       if (r === null) throw new Error("managed_source_scope");
       if (r["state"] === "committed") return { replay: false };
       if (r["state"] === "failed") return { replay: r["error_code"] === errorCode };
+      if (errorCode === "MANAGED_SOURCE_DISPATCH_FAILED" && r["commit_sha"] !== null)
+        return { replay: false };
       if (errorCode === "SOURCE_UPLOAD_EXPIRED" && String(r["expires_at"]) > i.now)
         throw new Error("managed_source_expired");
       return {
@@ -292,8 +340,15 @@ export async function rejectProcessorManagedSourcePublication(
           guard(
             db,
             "precondition_changed",
-            `(SELECT count(*) FROM(${REJECTION}))<>1 OR NOT EXISTS(SELECT 1 FROM(${REJECTION}) current WHERE state=?7 AND principal_id=?8 AND expires_at=?9 AND error_code IS ?10)`,
-            [...parameters, r["state"], r["principal_id"], r["expires_at"], r["error_code"]],
+            `(SELECT count(*) FROM(${REJECTION}))<>1 OR NOT EXISTS(SELECT 1 FROM(${REJECTION}) current WHERE state=?7 AND principal_id=?8 AND expires_at=?9 AND error_code IS ?10 AND commit_sha IS ?11)`,
+            [
+              ...parameters,
+              r["state"],
+              r["principal_id"],
+              r["expires_at"],
+              r["error_code"],
+              r["commit_sha"],
+            ],
           ),
           db
             .prepare(

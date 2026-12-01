@@ -5,13 +5,19 @@ import { createEmailVerificationToken } from "better-auth/api";
 import { PostgresDialect, type PostgresPoolClient } from "kysely";
 import type { Pool, PoolClient, QueryResult } from "pg";
 import type { NativeAuthSession } from "@ohmyhost/contracts/native-auth";
-import { createNativeAuthEngineOptions, type NativeAuthEngineConfiguration } from "./engine.js";
+import {
+  createNativeAuthEngineOptions,
+  stripNativeSessionTokens,
+  type NativeAuthEngineConfiguration,
+} from "./engine.js";
 import { nativeApplicationFallbackPath } from "./application-redirect.js";
 import { lockNativeRealmPolicy, type NativePreviewPolicyKey } from "./policy.js";
 import {
   countNativeRateAttempt,
   nativeRateBucketDigest,
   nativeSessionRateAddress,
+  readNativeSessionCookie,
+  verifyNativeSessionCookie,
 } from "./rate-limit.js";
 import {
   endNativeLatency,
@@ -224,10 +230,11 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
         "/api/auth/v1/request-password-reset",
         "/api/auth/v1/enroll-recovery",
       ].includes(path);
-      const requestId = sendsMail ? request.headers.get("idempotency-key") : null;
+      const enrollRecovery = path === "/api/auth/v1/enroll-recovery";
+      let requestId = sendsMail ? request.headers.get("idempotency-key") : null;
       if (sendsMail && (!requestId || requestId.length > 200))
         return new Response(null, { status: 400 });
-      const requestDigest = requestId
+      let requestDigest = requestId
         ? createHmac("sha256", input.secret)
             .update("native-password-request-v1\0")
             .update(path)
@@ -291,24 +298,28 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
         )
           throw new Error("native_auth_unavailable");
         capturedAuthority = authority;
-        if (requestId && requestDigest) {
+        const replayReceipt = async (key: string, digest: Buffer) => {
           const previous = await client.query<{
             request_digest: Buffer;
             response_body: string;
             response_status: number;
           }>(
             "select request_digest, response_body, response_status from native_password_receipt where request_id = $1",
-            [requestId],
+            [key],
           );
           if (previous.rows[0]) {
-            if (!previous.rows[0].request_digest.equals(requestDigest)) {
+            if (!previous.rows[0].request_digest.equals(digest)) {
               await client.query("rollback");
               open = false;
               return new Response(null, { status: 409 });
             }
             const pending = await client.query<{ message_id: string }>(
-              "select message_id::text from native_auth_mail_outbox where request_id = $1 and delivered_at is null",
-              [requestId],
+              `select o.message_id::text from native_auth_mail_outbox o where o.request_id = $1 and o.delivered_at is null
+                and (not $2 or not exists (
+                  select 1 from native_invitation i where i.user_id=o.user_id and i.consumed_at is null
+                    and not exists (select 1 from native_social_pending sp where sp.user_id=i.user_id)
+                ))`,
+              [key, path.endsWith("/send-verification-email")],
             );
             stagedMessages.push(...pending.rows.map((entry) => entry.message_id));
             await commit();
@@ -319,6 +330,11 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
               headers: { "content-type": "application/json" },
             });
           }
+          return null;
+        };
+        if (!enrollRecovery && requestId && requestDigest) {
+          const replay = await replayReceipt(requestId, requestDigest);
+          if (replay) return replay;
         }
         if (path.endsWith("/sign-up/email") && authority.signupMode !== "open") {
           await client.query("rollback");
@@ -392,6 +408,17 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
         });
         if (options.emailVerification) {
           options.emailVerification.sendVerificationEmail = async ({ user, url }) => {
+            if (
+              path.endsWith("/send-verification-email") &&
+              (
+                await client.query(
+                  `select 1 from native_invitation i where i.user_id=$1 and i.consumed_at is null
+                  and not exists (select 1 from native_social_pending sp where sp.user_id=i.user_id)`,
+                  [user.id],
+                )
+              ).rowCount
+            )
+              return;
             const token = await createEmailVerificationToken(
               input.secret,
               user.email,
@@ -784,12 +811,46 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
               if (mailFailure) throw new Error("native_mail_unavailable");
               if (response.status >= 500)
                 await client.query("rollback to savepoint change_password");
+              if (response.ok) {
+                // Keep the sessions Better Auth retained at the new epoch. Its revoke option leaves only the replacement.
+                await client.query(
+                  `with policy as (
+                    update native_user_policy set revocation_epoch=revocation_epoch+1 where user_id=$1
+                    returning revocation_epoch
+                  )
+                  update native_session_policy sp set user_epoch=p.revocation_epoch
+                  from "session" s, policy p
+                  where sp.session_id=s.id and s."userId"=$1 and sp.realm_epoch=$2
+                    and sp.user_epoch=p.revocation_epoch-1`,
+                  [session.user.id, authority.revocationEpoch],
+                );
+                await client.query(
+                  "delete from native_mail_challenge where user_id=$1 and purpose='password-reset'",
+                  [session.user.id],
+                );
+              }
+              const result = await stripNativeSessionTokens(response);
               await commit();
               open = false;
               committed = true;
-              return response;
+              return result;
             }
-            if (path.endsWith("/enroll-recovery")) {
+            if (enrollRecovery) {
+              if (!requestId || !requestDigest) throw new Error("native_recovery_receipt_missing");
+              requestId = createHmac("sha256", input.secret)
+                .update("native-recovery-receipt-v1\0")
+                .update(session.user.id)
+                .update("\0")
+                .update(requestId)
+                .digest("hex");
+              requestDigest = createHmac("sha256", input.secret)
+                .update("native-recovery-request-v1\0")
+                .update(session.user.id)
+                .update("\0")
+                .update(requestDigest)
+                .digest();
+              const replay = await replayReceipt(requestId, requestDigest);
+              if (replay) return replay;
               const token = await createEmailVerificationToken(
                 input.secret,
                 session.user.email,
@@ -884,40 +945,11 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
             "update native_user_policy set recovery_verified_at=current_timestamp where user_id=$1 and status='active'",
             [recoveryUserId],
           );
-        let resultResponse = response;
-        if (
-          (path.endsWith("/sign-in/email") || path.endsWith("/get-session")) &&
-          response.headers.get("content-type")?.includes("application/json")
-        ) {
-          const value: unknown = await response.json();
-          if (value && typeof value === "object" && !Array.isArray(value)) {
-            const object = value as Record<string, unknown>;
-            delete object["token"];
-            if (path.endsWith("/get-session") && object["user"] !== undefined) {
-              const user = object["user"];
-              if (
-                !user ||
-                typeof user !== "object" ||
-                Array.isArray(user) ||
-                recoveryAvailable === undefined
-              )
-                throw new Error("native_auth_invalid_session");
-              (user as Record<string, unknown>)["recoveryAvailable"] = recoveryAvailable;
-            }
-            if (
-              object["session"] &&
-              typeof object["session"] === "object" &&
-              !Array.isArray(object["session"])
-            )
-              delete (object["session"] as Record<string, unknown>)["token"];
-          }
-          const headers = new Headers(response.headers);
-          headers.delete("content-length");
-          resultResponse = new Response(JSON.stringify(value), {
-            status: response.status,
-            headers,
-          });
-        }
+        const resultResponse = path.endsWith("/get-session")
+          ? await stripNativeSessionTokens(response, { recoveryAvailable })
+          : path.endsWith("/sign-in/email")
+            ? await stripNativeSessionTokens(response)
+            : response;
         if (requestId && requestDigest) {
           const body = await resultResponse.clone().text();
           await client.query(
@@ -938,10 +970,17 @@ export function createNativePasswordHandler(input: NativePasswordConfiguration) 
       }
     },
     async validateSession(cookie: string): Promise<NativeAuthSession | null> {
-      if (cookie.length > 16384) return null;
+      if (
+        cookie.length > 16384 ||
+        !verifyNativeSessionCookie(readNativeSessionCookie(cookie, input.previewId), input.secret)
+      )
+        return null;
       const response = await this.handle(
         new Request(`${input.canonicalOrigin}/api/auth/v1/get-session?disableRefresh=true`, {
-          headers: { cookie, "cf-connecting-ip": nativeSessionRateAddress(cookie) },
+          headers: {
+            cookie,
+            "cf-connecting-ip": nativeSessionRateAddress(cookie, input.previewId),
+          },
         }),
         true,
       );

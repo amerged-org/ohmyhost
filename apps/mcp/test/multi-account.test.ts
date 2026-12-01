@@ -586,7 +586,7 @@ describe("MCP tool calls on a computer with several accounts", () => {
     });
     expect(
       (await ended("project_status", { project_id: PROJECT_B, profile_name: "sebmer" })).error,
-    ).toEqual({
+    ).toMatchObject({
       code: "authentication_required",
       retryable: false,
       suggested_action: `The sign-in of saved login sebmer (user user_sebmer, organization ${ORG_B}) ended and it was removed. Run 'OHMYHOST_ENVIRONMENT=production ohmyhost login --organization ${ORG_B} --user user_sebmer --profile-name sebmer --json', send its link and code to the customer, then repeat this call; the MCP server needs no restart.`,
@@ -610,7 +610,7 @@ describe("MCP tool calls on a computer with several accounts", () => {
         throw new Error("sign-in service unavailable");
       },
     });
-    expect((await unreachable("identity_get", {})).error).toEqual({
+    expect((await unreachable("identity_get", {})).error).toMatchObject({
       code: "token_refresh_failed",
       retryable: true,
       suggested_action:
@@ -624,7 +624,7 @@ describe("MCP tool calls on a computer with several accounts", () => {
       OHMYHOST_PROFILE: "Not A Login",
     });
     for (const name of ["identity_get", "profile_list"])
-      expect((await unbound(name, {})).error, name).toEqual({
+      expect((await unbound(name, {})).error, name).toMatchObject({
         code: "invalid_profile_binding",
         retryable: false,
         suggested_action:

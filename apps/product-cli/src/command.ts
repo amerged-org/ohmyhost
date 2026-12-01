@@ -1,4 +1,9 @@
+import { containerJobOperations, type ContainerJobOperationId } from "@ohmyhost/sdk-ts";
 import { isUserSecretName } from "@ohmyhost/contracts/secret-names";
+import {
+  parseMakeCredentialSelections,
+  type MakeCredentialSelection,
+} from "@ohmyhost/contracts/connection-management";
 import { MCP_CONNECTION_ID_PATTERN } from "@ohmyhost/contracts/organization-mcp-connections";
 import {
   DATABASE_PAGE_MAX_ITEMS,
@@ -29,7 +34,10 @@ import {
 import type { ManagedMailCommand, SharedMailCommand } from "@ohmyhost/sdk-ts";
 import type { NativeAuthCommand } from "./native-auth.js";
 import { isNativeAuthRedirectPath } from "@ohmyhost/contracts/native-auth";
-import { USER_API_KEY_ID } from "@ohmyhost/contracts/user-api-keys";
+import {
+  normalizeRequestedUserApiKeyPermissions,
+  USER_API_KEY_ID,
+} from "@ohmyhost/contracts/user-api-keys";
 import { WORKOS_USER_API_KEY_PATTERN } from "@ohmyhost/workos-auth-contracts/user-api-keys";
 import { isProfileName, isProfileUserId } from "./profile-store.js";
 import {
@@ -88,6 +96,12 @@ export type SourceCliCommand =
       readonly credentialStore: "native";
     };
 export type ProductCliCommand =
+  | {
+      readonly kind: "container-job";
+      readonly operation: ContainerJobOperationId;
+      readonly input: Record<string, unknown>;
+      readonly credentialStore: "native";
+    }
   | SourceCliCommand
   | {
       readonly kind: "native-auth";
@@ -181,6 +195,23 @@ export type ProductCliCommand =
       readonly credentialStore: "native";
     }
   | {
+      readonly kind: "connection-credential-request-create";
+      readonly organizationId: string;
+      readonly grantId: string;
+      readonly providerOrganizationId: number;
+      readonly teamId: number;
+      readonly selections: MakeCredentialSelection[];
+      readonly idempotencyKey: string;
+      readonly credentialStore: "native";
+    }
+  | {
+      readonly kind: "connection-credential-request-status";
+      readonly organizationId: string;
+      readonly grantId: string;
+      readonly requestId: string;
+      readonly credentialStore: "native";
+    }
+  | {
       readonly kind: "organization-mcp-connections-list";
       readonly organizationId: string;
       readonly credentialStore: "native";
@@ -200,6 +231,15 @@ export type ProductCliCommand =
       readonly wait: boolean;
       readonly credentialStore: "native";
     } & DatabaseComputeSelection)
+  | {
+      readonly kind: "database-migrate";
+      readonly projectId: string;
+      readonly environment: "dev" | "prod";
+      readonly commitSha: string;
+      readonly idempotencyKey: string;
+      readonly wait: boolean;
+      readonly credentialStore: "native";
+    }
   | {
       readonly kind: "database-compute-get";
       readonly projectId: string;
@@ -244,6 +284,7 @@ export type ProductCliCommand =
       readonly name: string;
       readonly idempotencyKey: string;
       readonly outputPath: string;
+      readonly permissions?: readonly string[];
       readonly credentialStore: "native";
     }
   | {
@@ -394,13 +435,13 @@ export type ProductCliCommand =
     }
   | {
       readonly kind: "project-create";
-      readonly organizationId: string;
+      readonly organizationId?: string;
       readonly name: string;
       readonly dataMode?: "shared" | "isolated";
       readonly devAccessMode?: "protected" | "public";
       readonly includeDevelopmentEnvironment?: boolean;
       readonly region?: "us" | "eu";
-      readonly idempotencyKey: string;
+      readonly idempotencyKey?: string;
       readonly credentialStore: "native";
     }
   | {
@@ -775,6 +816,7 @@ export type ProductCliCommand =
       readonly projectId: string;
       readonly deploymentId: string;
       readonly cursor?: string;
+      readonly follow?: boolean;
       readonly credentialStore: "native";
     }
   | {
@@ -841,6 +883,20 @@ export type ProductCliCommand =
       readonly kind: "secret-list";
       readonly projectId: string;
       readonly environmentId: string;
+      readonly credentialStore: "native";
+    }
+  | {
+      readonly kind: "secret-form-create";
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly names: readonly string[];
+      readonly credentialStore: "native";
+    }
+  | {
+      readonly kind: "secret-form-status";
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly requestId: string;
       readonly credentialStore: "native";
     }
   | {
@@ -943,6 +999,35 @@ export type ProductCliCommand =
       readonly idempotencyKey: string;
       readonly yes: true;
       readonly credentialStore: "native";
+    }
+  | {
+      readonly kind: "dev-edge";
+      readonly directory: string;
+      readonly port: number;
+      readonly entry?: string;
+      readonly environment?: "dev" | "prod";
+      readonly credentialStore: "native";
+    }
+  | {
+      readonly kind: "dev-cron-trigger";
+      readonly directory: string;
+      readonly cron?: string;
+      readonly all: boolean;
+      readonly url?: string;
+      readonly entry?: string;
+      readonly environment?: "dev" | "prod";
+      readonly credentialStore: "native";
+    }
+  | {
+      readonly kind: "dev-webhook-replay";
+      readonly directory: string;
+      readonly webhookKind: "database" | "mail";
+      readonly url: string;
+      readonly eventType?: string;
+      readonly secretEnv?: string;
+      readonly payloadFile?: string;
+      readonly stdin: boolean;
+      readonly credentialStore: "native";
     };
 
 /**
@@ -964,10 +1049,44 @@ export const extractProfileName = (
   return { argv: [...argv.slice(0, index), ...argv.slice(index + 2)], profileName: value };
 };
 
+/**
+ * Remove the global HTTP request timeout override (`--timeout SECONDS`, 5..300) from argv.
+ */
+export const extractTimeoutSeconds = (
+  argv: readonly string[],
+): { readonly argv: readonly string[]; readonly timeoutSeconds?: number } => {
+  const index = argv.indexOf("--timeout");
+  if (index < 0) return { argv };
+  const raw = argv[index + 1];
+  if (raw === undefined || !/^\d+$/u.test(raw) || argv.indexOf("--timeout", index + 1) >= 0)
+    throw new InvalidCommandError();
+  const timeoutSeconds = Number(raw);
+  if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 5 || timeoutSeconds > 300)
+    throw new InvalidCommandError();
+  return { argv: [...argv.slice(0, index), ...argv.slice(index + 2)], timeoutSeconds };
+};
+
+const LONG_REQUEST_COMMANDS: ReadonlySet<ProductCliCommand["kind"]> = new Set([
+  "plan",
+  "project-preview-open",
+  "source-publish",
+  "source-complete",
+  "database-migrate",
+  "database-compute-set",
+  "project-data-change",
+]);
+
+/** Default per-request timeout in ms; slow inspection/finalization commands get 90 seconds. */
+export const defaultRequestTimeoutMs = (kind: ProductCliCommand["kind"]): number =>
+  LONG_REQUEST_COMMANDS.has(kind) ? 90_000 : 30_000;
+
 export class InvalidCommandError extends Error {
-  public constructor() {
-    super("The command arguments are invalid.");
+  public readonly detail?: string;
+
+  public constructor(detail?: string) {
+    super(detail ?? "The command arguments are invalid.");
     this.name = "InvalidCommandError";
+    if (detail !== undefined) this.detail = detail;
   }
 }
 
@@ -1144,6 +1263,7 @@ function parseSourceCommand(values: string[], wait: boolean): SourceCliCommand {
 }
 
 export type RecognizedCommandLabel =
+  | "job"
   | "auth"
   | "source inspect"
   | "source status"
@@ -1159,6 +1279,7 @@ export type RecognizedCommandLabel =
   | "project data plan"
   | "project data change"
   | "database compute set"
+  | "database migrate"
   | "database compute get"
   | "project context"
   | "project notes set"
@@ -1203,6 +1324,8 @@ export type RecognizedCommandLabel =
   | "connection discover"
   | "connection import"
   | "connection disconnect"
+  | "connection credential-request-create"
+  | "connection credential-request-status"
   | "github connect"
   | "github status"
   | "github disconnect"
@@ -1275,6 +1398,8 @@ export type RecognizedCommandLabel =
   | "function runs"
   | "secret set"
   | "secret delete"
+  | "secret form create"
+  | "secret form status"
   | "mail setup"
   | "mail status"
   | "mail webhook set"
@@ -1287,6 +1412,9 @@ export type RecognizedCommandLabel =
   | "mail domain set"
   | "mail domain status"
   | "mail domain delete"
+  | "dev edge"
+  | "dev cron trigger"
+  | "dev webhook replay"
   | SharedMailCommandLabel;
 
 export type SharedMailCommandLabel =
@@ -1314,7 +1442,7 @@ export const recognizedCommandLabel = (argv: readonly string[]): RecognizedComma
   if (values.includes("--version")) return "version";
   while (values.length > 0) {
     const value = values.shift();
-    if (value === "--profile-name") {
+    if (value === "--profile-name" || value === "--timeout") {
       values.shift();
       continue;
     }
@@ -1341,7 +1469,16 @@ export const recognizedCommandLabel = (argv: readonly string[]): RecognizedComma
     if (value === "profile" && values[0] === "list") return "profile list";
     if (
       value === "connection" &&
-      ["begin", "list", "status", "discover", "import", "disconnect"].includes(values[0] ?? "")
+      [
+        "begin",
+        "list",
+        "status",
+        "discover",
+        "import",
+        "disconnect",
+        "credential-request-create",
+        "credential-request-status",
+      ].includes(values[0] ?? "")
     )
       return `connection ${values[0]}` as RecognizedCommandLabel;
     if (value === "github" && values[0] === "connect") return "github connect";
@@ -1419,6 +1556,7 @@ export const recognizedCommandLabel = (argv: readonly string[]): RecognizedComma
       return "project flag set";
     if (value === "database" && values[0] === "compute" && values[1] === "set")
       return "database compute set";
+    if (value === "database" && values[0] === "migrate") return "database migrate";
     if (value === "database" && values[0] === "compute" && values[1] === "get")
       return "database compute get";
     if (value === "database" && values[0] === "write") return "database write";
@@ -1505,6 +1643,8 @@ export const recognizedCommandLabel = (argv: readonly string[]): RecognizedComma
       if (values[0] === "list") return "secret list";
       if (values[0] === "set") return "secret set";
       if (values[0] === "delete") return "secret delete";
+      if (values[0] === "form" && values[1] === "create") return "secret form create";
+      if (values[0] === "form" && values[1] === "status") return "secret form status";
     }
     if (value === "auth") return "auth";
     if (value === "function" && values[0] === "runs") return "function runs";
@@ -1532,6 +1672,11 @@ export const recognizedCommandLabel = (argv: readonly string[]): RecognizedComma
       if (values[1] === "set") return "mail domain set";
       if (values[1] === "status") return "mail domain status";
       if (values[1] === "delete") return "mail domain delete";
+    }
+    if (value === "dev") {
+      if (values[0] === "cron" && values[1] === "trigger") return "dev cron trigger";
+      if (values[0] === "webhook" && values[1] === "replay") return "dev webhook replay";
+      return "dev edge";
     }
     return "unknown";
   }
@@ -1567,6 +1712,129 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
   const follow = removeFlag(values, "--follow");
   const stdin = removeFlag(values, "--stdin");
   const first = values.shift();
+  if (first === "dev") {
+    if (dryRun || revoke || yes || wait || follow) throw new InvalidCommandError();
+    if (values[0] === "cron" && values[1] === "trigger") {
+      if (stdin) throw new InvalidCommandError();
+      const rest = values.slice(2);
+      const all = removeFlag(rest, "--all");
+      const opts = parseOptionalOptions(rest, [
+        "--directory",
+        "--cron",
+        "--url",
+        "--entry",
+        "--environment",
+      ] as const);
+      const env = opts["--environment"];
+      if (env !== undefined && env !== "dev" && env !== "prod") throw new InvalidCommandError();
+      if ((all && opts["--cron"] !== undefined) || (!all && opts["--cron"] === undefined)) {
+        throw new InvalidCommandError();
+      }
+      return {
+        kind: "dev-cron-trigger",
+        directory: opts["--directory"] ?? ".",
+        all,
+        ...(opts["--cron"] === undefined ? {} : { cron: opts["--cron"] }),
+        ...(opts["--url"] === undefined ? {} : { url: opts["--url"] }),
+        ...(opts["--entry"] === undefined ? {} : { entry: opts["--entry"] }),
+        ...(env === undefined ? {} : { environment: env }),
+        credentialStore,
+      };
+    }
+    if (values[0] === "webhook" && values[1] === "replay") {
+      const rest = values.slice(2);
+      const opts = parseOptionalOptions(rest, [
+        "--directory",
+        "--kind",
+        "--url",
+        "--event",
+        "--secret-env",
+        "--payload-file",
+      ] as const);
+      const url = opts["--url"];
+      if (!url) throw new InvalidCommandError();
+      const rawKind = opts["--kind"] ?? "database";
+      if (rawKind !== "database" && rawKind !== "mail") throw new InvalidCommandError();
+      if (stdin && opts["--secret-env"] !== undefined) throw new InvalidCommandError();
+      return {
+        kind: "dev-webhook-replay",
+        directory: opts["--directory"] ?? ".",
+        webhookKind: rawKind,
+        url,
+        ...(opts["--event"] === undefined ? {} : { eventType: opts["--event"] }),
+        ...(opts["--secret-env"] === undefined ? {} : { secretEnv: opts["--secret-env"] }),
+        ...(opts["--payload-file"] === undefined ? {} : { payloadFile: opts["--payload-file"] }),
+        stdin,
+        credentialStore,
+      };
+    }
+    if (stdin) throw new InvalidCommandError();
+    const edge = removeFlag(values, "--edge");
+    if (!edge) throw new InvalidCommandError();
+    const opts = parseOptionalOptions(values, [
+      "--directory",
+      "--port",
+      "--entry",
+      "--environment",
+    ] as const);
+    const rawPort = opts["--port"];
+    const port = rawPort === undefined ? 8787 : Number(rawPort);
+    if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new InvalidCommandError();
+    const env = opts["--environment"];
+    if (env !== undefined && env !== "dev" && env !== "prod") throw new InvalidCommandError();
+    return {
+      kind: "dev-edge",
+      directory: opts["--directory"] ?? ".",
+      port,
+      ...(opts["--entry"] === undefined ? {} : { entry: opts["--entry"] }),
+      ...(env === undefined ? {} : { environment: env }),
+      credentialStore,
+    };
+  }
+  if (first === "job") {
+    if (dryRun || revoke || yes || wait || follow || stdin) throw new InvalidCommandError();
+    const action = values.shift();
+    if (!action || !Object.hasOwn(containerJobOperations, action)) throw new InvalidCommandError();
+    const opts = parseOptionalOptions(values, [
+      "--project",
+      "--environment",
+      "--input",
+      "--idempotency-key",
+    ] as const);
+    const project = opts["--project"],
+      env = opts["--environment"];
+    if (!project || !env || ![project, env].every((id) => /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(id)))
+      throw new InvalidCommandError();
+    let fields: unknown;
+    try {
+      fields = JSON.parse(opts["--input"] ?? "{}");
+    } catch {
+      throw new InvalidCommandError();
+    }
+    if (
+      typeof fields !== "object" ||
+      fields === null ||
+      Array.isArray(fields) ||
+      ["project_id", "environment_id", "idempotency_key"].some((k) =>
+        Object.hasOwn(fields as object, k),
+      )
+    )
+      throw new InvalidCommandError();
+    const key = opts["--idempotency-key"];
+    if ((action === "publish" || action === "start") !== Boolean(key))
+      throw new InvalidCommandError();
+    return {
+      kind: "container-job",
+      operation: containerJobOperations[action as keyof typeof containerJobOperations],
+      input: {
+        ...fields,
+        project_id: project,
+        environment_id: env,
+        ...(key ? { idempotency_key: key } : {}),
+      },
+      credentialStore,
+    };
+  }
   if (first === "auth") {
     if (dryRun || revoke || yes || wait || follow) throw new InvalidCommandError();
     const area = values.shift();
@@ -1864,7 +2132,7 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
     const options = parseOptionalOptions(
       values,
       sub === "create"
-        ? ["--organization", "--name", "--idempotency-key", "--out"]
+        ? ["--organization", "--name", "--idempotency-key", "--out", "--permissions"]
         : sub === "list"
           ? ["--organization", "--after"]
           : ["--organization", "--key"],
@@ -1875,7 +2143,18 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
     if (sub === "create" && !yes) {
       const name = options["--name"],
         idempotencyKey = options["--idempotency-key"],
-        outputPath = options["--out"];
+        outputPath = options["--out"],
+        rawPermissions = options["--permissions"];
+      let permissions: readonly string[] | undefined;
+      if (rawPermissions !== undefined) {
+        try {
+          permissions = normalizeRequestedUserApiKeyPermissions(
+            rawPermissions.split(",").map((entry) => entry.trim()),
+          );
+        } catch {
+          throw new InvalidCommandError();
+        }
+      }
       if (
         !name ||
         name.trim() !== name ||
@@ -1892,6 +2171,7 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
         name,
         idempotencyKey,
         outputPath,
+        ...(permissions === undefined ? {} : { permissions }),
         credentialStore,
       };
     }
@@ -2197,6 +2477,7 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       "--provider-organization",
       "--team",
       "--connection",
+      "--selections",
     ] as const);
     const org = options["--organization"];
     if (!org || !ORGANIZATION_ULID.test(org)) throw new InvalidCommandError();
@@ -2208,6 +2489,58 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       options["--environment"] &&
       ORGANIZATION_ULID.test(options["--project"]) &&
       ORGANIZATION_ULID.test(options["--environment"]);
+    if (
+      operation === "credential-request-create" &&
+      exact([
+        "--organization",
+        "--grant",
+        "--provider-organization",
+        "--team",
+        "--selections",
+        "--idempotency-key",
+      ])
+    ) {
+      const grantId = options["--grant"] ?? "";
+      const idempotencyKey = options["--idempotency-key"] ?? "";
+      const providerOrganization = options["--provider-organization"] ?? "";
+      const team = options["--team"] ?? "";
+      if (
+        !ORGANIZATION_ULID.test(grantId) ||
+        !/^[A-Za-z0-9._:-]{1,128}$/u.test(idempotencyKey) ||
+        [providerOrganization, team].some(
+          (id) => !/^[1-9][0-9]{0,15}$/u.test(id) || !Number.isSafeInteger(Number(id)),
+        )
+      )
+        throw new InvalidCommandError();
+      try {
+        const json = options["--selections"] ?? "";
+        return {
+          kind: "connection-credential-request-create",
+          organizationId: org,
+          grantId,
+          providerOrganizationId: Number(providerOrganization),
+          teamId: Number(team),
+          selections: parseMakeCredentialSelections(JSON.parse(json)),
+          idempotencyKey,
+          credentialStore,
+        };
+      } catch {
+        throw new InvalidCommandError();
+      }
+    }
+    if (
+      operation === "credential-request-status" &&
+      exact(["--organization", "--grant", "--request"]) &&
+      ORGANIZATION_ULID.test(options["--grant"] ?? "") &&
+      /^[a-f0-9]{64}$/u.test(options["--request"] ?? "")
+    )
+      return {
+        kind: "connection-credential-request-status",
+        organizationId: org,
+        grantId: options["--grant"] ?? "",
+        requestId: options["--request"] ?? "",
+        credentialStore,
+      };
     if (operation === "list" && exact(["--organization"]))
       return { kind: "connection-list", organizationId: org, credentialStore };
     if (
@@ -2610,9 +2943,7 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
     const includeDevelopmentEnvironment = options["--include-development-environment"];
     const region = options["--region"];
     if (
-      !options["--organization"] ||
       !options["--name"] ||
-      !options["--idempotency-key"] ||
       (dataMode !== undefined && dataMode !== "shared" && dataMode !== "isolated") ||
       (devAccessMode !== undefined &&
         devAccessMode !== "protected" &&
@@ -2625,7 +2956,9 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       throw new InvalidCommandError();
     return {
       kind: "project-create",
-      organizationId: options["--organization"],
+      ...(options["--organization"] === undefined
+        ? {}
+        : { organizationId: options["--organization"] }),
       name: options["--name"],
       ...(dataMode === undefined ? {} : { dataMode }),
       ...(devAccessMode === undefined ? {} : { devAccessMode }),
@@ -2633,7 +2966,9 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
         ? {}
         : { includeDevelopmentEnvironment: includeDevelopmentEnvironment === "true" }),
       ...(region === undefined ? {} : { region }),
-      idempotencyKey: options["--idempotency-key"],
+      ...(options["--idempotency-key"] === undefined
+        ? {}
+        : { idempotencyKey: options["--idempotency-key"] }),
       credentialStore,
     };
   }
@@ -2668,6 +3003,32 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       projectId: options["--project"],
       environment: options["--environment"],
       ...selection,
+      idempotencyKey: options["--idempotency-key"],
+      wait,
+      credentialStore,
+    };
+  }
+  if (first === "database" && values[0] === "migrate") {
+    values.shift();
+    if (!yes || follow || stdin || revoke) throw new InvalidCommandError();
+    const options = parseOptionalOptions(values, [
+      "--project",
+      "--environment",
+      "--commit",
+      "--idempotency-key",
+    ]);
+    if (
+      !options["--project"] ||
+      !options["--idempotency-key"] ||
+      (options["--environment"] !== "dev" && options["--environment"] !== "prod") ||
+      !/^(?!0{40}$)[0-9a-f]{40}$/u.test(options["--commit"] ?? "")
+    )
+      throw new InvalidCommandError();
+    return {
+      kind: "database-migrate",
+      projectId: options["--project"],
+      environment: options["--environment"],
+      commitSha: options["--commit"] as string,
       idempotencyKey: options["--idempotency-key"],
       wait,
       credentialStore,
@@ -3544,8 +3905,7 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
   }
   if (first === "deployment" && values[0] === "logs") {
     values.shift();
-    // The command reads one page of diagnostics; it never streams, so --follow is refused.
-    if (follow || yes || wait || stdin) throw new InvalidCommandError();
+    if (yes || wait || stdin) throw new InvalidCommandError();
     const options = parseOptionalOptions(values, ["--project", "--deployment", "--cursor"]);
     const projectId = options["--project"];
     const deploymentId = options["--deployment"];
@@ -3555,7 +3915,8 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       deploymentId === undefined ||
       !ORGANIZATION_ULID.test(projectId) ||
       !ORGANIZATION_ULID.test(deploymentId) ||
-      (cursor !== undefined && !/^[A-Za-z0-9_-]+$/u.test(cursor))
+      (cursor !== undefined && !/^[A-Za-z0-9_-]+$/u.test(cursor)) ||
+      (follow && cursor !== undefined)
     )
       throw new InvalidCommandError();
     return {
@@ -3563,6 +3924,7 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       projectId,
       deploymentId,
       ...(cursor === undefined ? {} : { cursor }),
+      ...(follow ? { follow: true } : {}),
       credentialStore,
     };
   }
@@ -3733,6 +4095,48 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       kind: "secret-list",
       projectId: options["--project"],
       environmentId: options["--environment"],
+      credentialStore,
+    };
+  }
+  if (first === "secret" && values[0] === "form" && values[1] === "create") {
+    if (yes || wait || follow || stdin) throw new InvalidCommandError();
+    values.splice(0, 2);
+    const options = parseOptions(values, ["--project", "--environment", "--names"]);
+    const names = options["--names"].split(",");
+    // One to ten distinct customer names, the rule the service enforces.
+    if (
+      !ORGANIZATION_ULID.test(options["--project"]) ||
+      !ORGANIZATION_ULID.test(options["--environment"]) ||
+      names.length > 10 ||
+      new Set(names).size !== names.length ||
+      !names.every((name) => isUserSecretName(name))
+    )
+      throw new InvalidCommandError();
+    return {
+      kind: "secret-form-create",
+      projectId: options["--project"],
+      environmentId: options["--environment"],
+      names,
+      credentialStore,
+    };
+  }
+  if (first === "secret" && values[0] === "form" && values[1] === "status") {
+    if (yes || wait || follow || stdin) throw new InvalidCommandError();
+    values.splice(0, 2);
+    const requestId = values.shift();
+    const options = parseOptions(values, ["--project", "--environment"]);
+    if (
+      requestId === undefined ||
+      !/^[a-f0-9]{64}$/u.test(requestId) ||
+      !ORGANIZATION_ULID.test(options["--project"]) ||
+      !ORGANIZATION_ULID.test(options["--environment"])
+    )
+      throw new InvalidCommandError();
+    return {
+      kind: "secret-form-status",
+      projectId: options["--project"],
+      environmentId: options["--environment"],
+      requestId,
       credentialStore,
     };
   }
@@ -3985,13 +4389,25 @@ export const parseProductCliCommand = (argv: readonly string[]): ProductCliComma
       };
       label = "mail messages list";
     } else if (area === "messages" && sub === "get") {
-      request = { ...scope, action: "message_get", messageId: required("--message") };
+      const messageId = required("--message");
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(messageId)) {
+        throw new InvalidCommandError(
+          "mail messages get inspects inbound received mail using an inbound ULID from 'ohmyhost mail messages list', not an outbound mail.send() messageId (UUID-shaped ids are rejected here). Outbound mail.send() returns a provider messageId, typically a UUID and absent when the state is uncertain; delivery status is not queried via mail messages.",
+        );
+      }
+      request = { ...scope, action: "message_get", messageId };
       label = "mail messages get";
     } else if (area === "messages" && sub === "retry") {
+      const messageId = required("--message");
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(messageId)) {
+        throw new InvalidCommandError(
+          "mail messages retry retries inbound webhook delivery using an inbound ULID from 'ohmyhost mail messages list', not an outbound mail.send() messageId (UUID-shaped ids are rejected here).",
+        );
+      }
       request = {
         ...scope,
         action: "message_retry",
-        messageId: required("--message"),
+        messageId,
         idempotencyKey: required("--idempotency-key"),
       };
       label = "mail messages retry";
@@ -4133,7 +4549,7 @@ const validGithubBranchName = (value: string): boolean =>
 
 const validPaidHostname = (value: string): boolean =>
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(value) &&
-  !value.endsWith(".poc.aixyte.com") &&
+  !value.endsWith(".poc.installation.example.test") &&
   value !== "omh.st" &&
   !value.endsWith(".omh.st") &&
   value !== "ohmyho.st" &&

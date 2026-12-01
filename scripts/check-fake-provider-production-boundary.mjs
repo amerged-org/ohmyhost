@@ -25,7 +25,7 @@ const APP_AUXILIARY_BUILD_CONTRACTS = Object.freeze({
     "node scripts/prepare-pages.mjs": Object.freeze({
       kind: "reviewed-static-pages",
       path: "scripts/prepare-pages.mjs",
-      sha256: "993492ebaa68cfae748904240acf1462e406a2e8b232567139f9bdeda856eaaf",
+      sha256: "899131d7c8b15bb9add47a9ff626146fe7de0edc88de4bf0d1c8b20f485a8838",
     }),
   }),
   "@ohmyhost/project-provisioning-worker": Object.freeze({

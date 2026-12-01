@@ -19,6 +19,11 @@ import type { PgcfManagementDependencies } from "./pgcf-runtime.js";
 import { readD1PgcfConfiguration, type D1PgcfConfiguration } from "./d1-bindings.js";
 import { readPgcfRollups } from "./pgcf-rollups.js";
 import { productionPgcfDataConnection, queryPgcfProject } from "./pgcf-data-operations.js";
+import {
+  deleteGuestPgcfDatabase,
+  exportGuestPgcfDatabase,
+  importGuestPgcfDatabase,
+} from "./guest-database.js";
 import { createProjectDatabaseWriter } from "./database-write.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
@@ -394,6 +399,43 @@ export class NeonManagementService extends WorkerEntrypoint<Bindings> {
   }
   public async revokeDatabaseAccess(input: unknown) {
     return this.#d1Access().revoke(input);
+  }
+  /** Exports user-table rows and sequences from an unclaimed guest-pool PGCF database for R2 archival or claim transfer. */
+  public async exportGuestDatabase(input: unknown) {
+    const bindings = readD1ProductDatabaseBindings(this.env);
+    return exportGuestPgcfDatabase(
+      {
+        readTarget: (scope) => bindings.DATABASE_PRODUCT_RUNTIME.readProductDiagnosticTarget(scope),
+        provider: createProductionPgcfProvider(bindings),
+        connect: this.#managementConnect ?? pgcfManagementConnect(),
+      },
+      input,
+    );
+  }
+  /** Restores an exported guest database snapshot into a newly claimed customer project's migrated PGCF database. */
+  public async importGuestDatabase(input: unknown) {
+    const bindings = readD1ProductDatabaseBindings(this.env);
+    return importGuestPgcfDatabase(
+      {
+        readTarget: (scope) => bindings.DATABASE_PRODUCT_RUNTIME.readProductDiagnosticTarget(scope),
+        provider: createProductionPgcfProvider(bindings),
+        connect: this.#managementConnect ?? pgcfManagementConnect(),
+      },
+      input,
+    );
+  }
+  /** Deletes an unclaimed or retired guest-pool PGCF database and revokes its runtime registration. */
+  public async deleteGuestDatabase(input: unknown) {
+    const bindings = readD1PgcfManagementBindings(this.env);
+    return deleteGuestPgcfDatabase(
+      {
+        provider: createProductionPgcfProvider(bindings),
+        admin: (region) =>
+          region === "eu" ? bindings.PROJECT_DATABASE_ADMIN_EU : bindings.PROJECT_DATABASE_ADMIN_US,
+        ...(this.#managementSleep ? { sleep: this.#managementSleep } : {}),
+      },
+      input,
+    );
   }
 }
 

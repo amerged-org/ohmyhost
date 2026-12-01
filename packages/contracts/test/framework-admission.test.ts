@@ -2055,6 +2055,18 @@ describe("framework source rules", () => {
       frameworkVersionAdmissions("nextjs", { devDependencies: { next: "16.4.1" } }, null),
     ).toEqual([]);
     expect(frameworkVersionAdmissions("functions", manifest, null)).toEqual([]);
+    const outdatedNext = {
+      name: "pnpm-lock.yaml",
+      text: "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      next:\n        specifier: 16.4.4\n        version: 16.4.4\n",
+    } as const;
+    for (const [declared, resolved, status] of [
+      ["16.4.4", "16.4.4", "unsupported"],
+      ["16.4.5", null, "admitted"],
+    ] as const) {
+      expect(
+        frameworkVersionAdmissions("nextjs", { dependencies: { next: declared } }, outdatedNext),
+      ).toMatchObject([{ declared, resolved, status }]);
+    }
 
     const vite = (value: Readonly<Record<string, unknown>>) =>
       parseOhmyhostConfig({

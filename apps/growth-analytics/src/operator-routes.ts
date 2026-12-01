@@ -43,6 +43,16 @@ export interface OperatorDependencies {
     operator: string;
   }): Promise<{ name: string | null; email: string | null }>;
 }
+
+function matchesCsrfToken(token: string | null, cookie: string | undefined): boolean {
+  if (!token || !/^[a-f0-9-]{36}$/u.test(token) || cookie?.length !== token.length) return false;
+  let difference = 0;
+  for (let i = 0; i < token.length; i++) {
+    difference |= token.charCodeAt(i) ^ cookie.charCodeAt(i);
+  }
+  return difference === 0;
+}
+
 export async function handleGrowthOperatorRequest(
   request: Request,
   deps: OperatorDependencies,
@@ -127,8 +137,7 @@ export async function handleGrowthOperatorRequest(
           .map((x) => x.trim())
           .find((x) => x.startsWith("__Host-growth-csrf="))
           ?.slice("__Host-growth-csrf=".length);
-        if (!token || token !== cookie || !/^[a-f0-9-]{36}$/.test(token))
-          return new Response("Forbidden", { status: 403 });
+        if (!matchesCsrfToken(token, cookie)) return new Response("Forbidden", { status: 403 });
         body = Object.fromEntries(params);
         const formBody = body as Record<string, unknown>;
         if (formBody["action"] === "register") {
@@ -243,14 +252,20 @@ export async function handleGrowthOperatorRequest(
   if (!["all", "test", "non_test", "unknown"].includes(segmentParam))
     return new Response("Invalid segment", { status: 400 });
   const segment = segmentParam as SegmentFilter;
-  const dashboard = await deps.readDashboard({ limit: 50, cursor, segment });
+  const accountView = url.searchParams.get("accounts") === "1";
+  const timelineView = url.pathname === "/growth/timeline";
+  const dashboard = await deps.readDashboard({
+    limit: 50,
+    cursor: accountView || timelineView ? null : cursor,
+    segment,
+  });
   let accounts:
     | {
         accounts: { subject: string; firstSeen: string; lastSeen: string }[];
         nextCursor: string | null;
       }
     | undefined;
-  if (url.searchParams.get("accounts") === "1") {
+  if (accountView) {
     if (!principal.permissions.includes("growth.read_identity"))
       return new Response("Forbidden", { status: 403 });
     if (!deps.readAccounts) return new Response("Accounts unavailable", { status: 503 });
@@ -267,7 +282,7 @@ export async function handleGrowthOperatorRequest(
     | undefined;
   let timeline: TimelinePage | undefined;
   let timelineBase: string | undefined;
-  if (url.pathname === "/growth/timeline") {
+  if (timelineView) {
     const subject = url.searchParams.get("subject"),
       scope = url.searchParams.get("scope");
     if (

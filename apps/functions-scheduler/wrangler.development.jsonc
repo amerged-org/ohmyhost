@@ -16,7 +16,7 @@
       "binding": "CUSTOMER_DISPATCH",
       "namespace": "ohmyho-poc-private-fullstack",
       "outbound": {
-        "service": "ohmyho-wfp-egress-v3-poc-private-fullstack",
+        "service": "ohmyho-wfp-egress-v5-poc-private-fullstack",
         "parameters": ["EGRESS_CONTEXT"],
       },
     },

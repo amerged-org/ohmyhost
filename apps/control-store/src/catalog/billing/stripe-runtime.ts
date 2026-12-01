@@ -6,6 +6,7 @@ import {
   readOrganizationPaid,
   readStripeBillingCustomer,
 } from "./stripe-metadata.js";
+import { recordPaidCheckoutActor } from "./paid-conversions.js";
 import { recordStripeSubscriptionEnd } from "./stripe-subscription.js";
 import { claimStripeBillingClosure, finishStripeBillingClosure } from "./stripe-closure.js";
 import {
@@ -32,6 +33,7 @@ export function createStripeBillingCommands(
   ) => (input: unknown) => Promise<Result>,
 ) {
   return Object.freeze({
+    recordPaidCheckoutActor: fenced(recordPaidCheckoutActor),
     prepareStripeCustomer: fenced(prepareStripeCustomer),
     confirmStripeCustomer: fenced(confirmStripeCustomer),
     renewStripeCustomerIntent: fenced(renewStripeCustomerIntent),

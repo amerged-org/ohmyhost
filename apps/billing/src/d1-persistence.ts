@@ -8,6 +8,7 @@ import type {
 
 /** Closed billing capability only; this binding never accepts SQL or a generic grant instruction. */
 export interface BillingRuntimeBinding {
+  recordPaidCheckoutActor(input: unknown): Promise<unknown>;
   prepareStripeCustomer(input: unknown): Promise<unknown>;
   confirmStripeCustomer(input: unknown): Promise<unknown>;
   renewStripeCustomerIntent(input: unknown): Promise<unknown>;
@@ -127,6 +128,11 @@ export type PaymentRef =
   | { kind: "recharge"; paymentIntentId: string };
 
 export interface BillingPersistence {
+  recordPaidCheckoutActor(input: {
+    organizationId: string;
+    userId: string;
+    checkoutId: string;
+  }): Promise<void>;
   prepareStripeCustomer(input: {
     organizationId: string;
     actorId: string;
@@ -177,6 +183,7 @@ export interface BillingPersistence {
       | {
           kind: "invoice";
           invoice: BillingPaidInvoice;
+          firstPaidCheckoutId?: string;
           /** Stripe's end of the subscription when it has ended. */
           endedAt: string | null;
         }
@@ -242,6 +249,11 @@ export function createD1BillingPersistence(
   const now = () => clock.now().toISOString();
   const rpc = binding as unknown as Record<string, (input: unknown) => Promise<unknown>>;
   return {
+    async recordPaidCheckoutActor(input) {
+      const row = record(await call(rpc, "recordPaidCheckoutActor", { ...input, now: now() }));
+      keys(row, ["recorded"]);
+      if (row["recorded"] !== true) throw invalid();
+    },
     async prepareStripeCustomer(input) {
       const row = record(
         await call(rpc, "prepareStripeCustomer", {
@@ -336,6 +348,9 @@ export function createD1BillingPersistence(
               kind: "invoice",
               invoiceId: payment.invoice.invoiceId,
               subscriptionId: payment.invoice.subscriptionId,
+              ...(payment.firstPaidCheckoutId
+                ? { firstPaidCheckoutId: payment.firstPaidCheckoutId }
+                : {}),
               paymentIntentId: payment.invoice.paymentIntentId,
               amountSubtotal: payment.invoice.amountSubtotal,
               amountTotal: payment.invoice.amountTotal,

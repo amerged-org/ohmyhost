@@ -239,7 +239,11 @@ export function createEnvironmentSecretCipherKeyring(input: {
     throw new EnvironmentSecretCipherInputError();
   }
   for (const [rawVersion, keyBase64] of Object.entries(additional)) {
-    if (!/^[2-9][0-9]{0,8}$/u.test(rawVersion) || typeof keyBase64 !== "string") {
+    if (
+      rawVersion === "1" ||
+      !/^[1-9][0-9]{0,8}$/u.test(rawVersion) ||
+      typeof keyBase64 !== "string"
+    ) {
       throw new EnvironmentSecretCipherInputError();
     }
     const keyVersion = Number(rawVersion);

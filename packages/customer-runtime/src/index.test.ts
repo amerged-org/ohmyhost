@@ -8,10 +8,13 @@ describe("customer runtime package", () => {
       "CustomerDatabaseError",
       "CustomerRuntimeError",
       "CustomerRuntimeGatewayError",
+      "DATABASE_CLIENT_LIMITS",
+      "clearResolvedOhMyHostEnvCache",
       "createMailAttachmentClient",
       "createPrivateDatabaseClient",
       "createPrivateStorageClient",
       "createTransactionalMailClient",
+      "resolveOhMyHostEnv",
       "verifyMailWebhook",
     ]);
   });

@@ -102,9 +102,7 @@ it("forwards the delegation on every identity mutation that accepts it", async (
 it("maps a missing identity and a conflict to their reviewed error codes", async () => {
   const { reply, adapter } = fixture();
   reply.value = null;
-  await expect(adapter.readApplicationDomainIdentity(proofScope)).rejects.toThrow(
-    "application_identity_not_found",
-  );
+  await expect(adapter.readApplicationDomainIdentity(proofScope)).resolves.toBeNull();
   reply.value = { status: "conflict", code: "application_identity_dns_pending" };
   await expect(adapter.verifyApplicationDomainIdentity(revise)).rejects.toThrow(
     "application_identity_dns_pending",

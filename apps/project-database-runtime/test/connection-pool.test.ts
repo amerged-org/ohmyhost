@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 
 import type { PoolClient } from "pg";
@@ -6,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import {
   DatabaseLanePool,
+  pooledClientDependencies,
   WAKE_REFUSAL_BUDGET_MS,
   WAKE_REFUSAL_STATES,
   WAKE_RETRY_CAP_MS,
@@ -29,21 +31,81 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("waits for DISCARD ALL before returning a lease and destroys it on cleanup failure", async () => {
+  for (const outcome of ["reuse", "cleanup failure", "abort", "invalidation"] as const) {
+    const pool = new DatabaseLanePool(connectionString, 1, target);
+    const discard = Promise.withResolvers<undefined>();
+    const release = vi.fn();
+    const backend = Object.assign(new EventEmitter(), {
+      query: vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [] })
+        .mockImplementationOnce(() => discard.promise),
+      release,
+      end: vi.fn(async () => {
+        backend.emit("error", new Error("backend terminated"));
+        pool.emit("remove", backend);
+      }),
+    });
+    const connect = vi.spyOn(Pool.prototype, "connect").mockImplementationOnce(() => {
+      pool.emit("connect", backend);
+      return Promise.resolve(backend as unknown as PoolClient);
+    });
+    const client = pooledClientDependencies(pool).createClient({});
+    const applicationError = vi.fn();
+    client.on?.("error", applicationError);
+    await client.connect();
+    await expect(client.query({ text: "SELECT 1", values: [] })).resolves.toEqual({ rows: [] });
+    if (outcome === "abort") {
+      await client.terminate?.();
+      expect(backend.query).toHaveBeenCalledTimes(1);
+      expect(backend.end).toHaveBeenCalledOnce();
+      expect(applicationError).not.toHaveBeenCalled();
+    } else if (outcome === "invalidation") {
+      await pool.invalidate();
+      expect(backend.query).toHaveBeenCalledTimes(1);
+      expect(backend.end).toHaveBeenCalledOnce();
+    } else {
+      const ending = client.end();
+      expect(backend.query).toHaveBeenLastCalledWith("DISCARD ALL");
+      expect(release).not.toHaveBeenCalled();
+      if (outcome === "cleanup failure") discard.reject(new Error("cleanup failed"));
+      else discard.resolve(undefined);
+      await ending;
+      if (outcome === "cleanup failure")
+        expect(() => backend.emit("error", new Error("late cleanup failure"))).not.toThrow();
+    }
+    expect(release).toHaveBeenCalledExactlyOnceWith(outcome !== "reuse");
+    if (outcome !== "invalidation") await pool.end();
+    connect.mockRestore();
+  }
+});
+
 it("retries a connection refused with 53300 once after one second and then connects", async () => {
   vi.useFakeTimers();
-  const client = { release: vi.fn() } as unknown as PoolClient;
+  const release = vi.fn();
+  const client = { release } as unknown as PoolClient;
   const connect = vi
     .spyOn(Pool.prototype, "connect")
     .mockRejectedValueOnce(sqlstateError("53300"))
     .mockImplementationOnce(() => Promise.resolve(client));
   const pool = new DatabaseLanePool(connectionString, 1, target);
 
-  const acquired = pool.connect();
+  const acquired = new Promise<PoolClient>((resolve, reject) => {
+    pool.connect((error, leased, done) => {
+      if (leased === undefined) reject(error);
+      else {
+        done();
+        resolve(leased);
+      }
+    });
+  });
   await vi.advanceTimersByTimeAsync(999);
   expect(connect).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
 
   expect(await acquired).toBe(client);
+  expect(release).toHaveBeenCalledExactlyOnceWith(undefined);
   expect(connect).toHaveBeenCalledTimes(2);
 });
 
@@ -51,7 +113,16 @@ it("never retries a rejected password (28P01) and fails at once", async () => {
   const connect = vi.spyOn(Pool.prototype, "connect").mockRejectedValue(sqlstateError("28P01"));
   const pool = new DatabaseLanePool(connectionString, 1, target);
 
-  await expect(pool.connect()).rejects.toMatchObject({ code: "28P01" });
+  const rejected = new Promise((resolve) => {
+    pool.connect((error, leased, done) => {
+      done();
+      resolve({ error, leased });
+    });
+  });
+  await expect(rejected).resolves.toEqual({
+    error: expect.objectContaining({ code: "28P01" }),
+    leased: undefined,
+  });
   expect(connect).toHaveBeenCalledTimes(1);
 });
 

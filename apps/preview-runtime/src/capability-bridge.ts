@@ -12,6 +12,22 @@ import { sameSourceVersion } from "./source-sync.js";
 import type { PreviewDatabaseService } from "./database-handles.js";
 
 const MAX_BODY = 2 * 1024 * 1024;
+/**
+ * No hop of a capability call may hold the guest's request for minutes: the authority read, the guest's body and the
+ * database each answer within these bounds. The database bound is below the guest's own 30 seconds, so the guest gets
+ * the typed answer (outcome unknown) before it gives up on its side.
+ */
+const DEADLINES = { authorityMs: 10_000, databaseMs: 25_000, bodyMs: 10_000 };
+class DeadlineExceeded extends Error {}
+function within<T>(work: Promise<T>, milliseconds: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DeadlineExceeded()), milliseconds);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 type DatabaseOperation = "query" | "transaction";
 export interface PreviewCapabilityBindings {
   readonly authority: Pick<ProjectPreviewRuntime, "authorizeRuntime">;
@@ -31,6 +47,8 @@ export interface PreviewCapabilityBindings {
         }): Promise<unknown>;
       }
     | undefined;
+  /** Overrides of the hop deadlines, for tests. */
+  readonly deadlines?: Partial<typeof DEADLINES>;
   readonly platform?: {
     fetchPreview(request: Request, fence: PreviewRuntimeFence): Promise<Response>;
   };
@@ -97,6 +115,7 @@ async function body(request: Request): Promise<unknown> {
 
 /** Only the trusted outbound intercept supplies the fence. The guest cannot choose identity. */
 export function createPreviewCapabilityHandler(bindings: PreviewCapabilityBindings) {
+  const limit = { ...DEADLINES, ...bindings.deadlines };
   return async (
     request: Request,
     fence: PreviewRuntimeFence,
@@ -108,7 +127,7 @@ export function createPreviewCapabilityHandler(bindings: PreviewCapabilityBindin
       return error(404);
     let initial: PreviewRuntimeRecord | null;
     try {
-      initial = await bindings.authority.authorizeRuntime(fence);
+      initial = await within(bindings.authority.authorizeRuntime(fence), limit.authorityMs);
     } catch {
       return error(503);
     }
@@ -122,7 +141,7 @@ export function createPreviewCapabilityHandler(bindings: PreviewCapabilityBindin
     const current = initial;
     const after = async () => {
       try {
-        const next = await bindings.authority.authorizeRuntime(fence);
+        const next = await within(bindings.authority.authorizeRuntime(fence), limit.authorityMs);
         return (
           sameAuthority(current, next) &&
           sameSourceVersion(next?.targetSource ?? null, selection.source) &&
@@ -143,17 +162,20 @@ export function createPreviewCapabilityHandler(bindings: PreviewCapabilityBindin
       if (!database || !selection.database) return error(503);
       let input: unknown;
       try {
-        input = await body(request);
-      } catch {
-        return error(400);
+        input = await within(body(request), limit.bodyMs);
+      } catch (failure) {
+        return error(failure instanceof DeadlineExceeded ? 503 : 400);
       }
       if (!(await after())) return error(403);
       try {
-        const result = await database.execute({
-          fence,
-          operation: match[1] as DatabaseOperation,
-          input,
-        });
+        const result = await within(
+          database.execute({
+            fence,
+            operation: match[1] as DatabaseOperation,
+            input,
+          }),
+          limit.databaseMs,
+        );
         if (!(await after())) return error(409);
         return new Response(encodePreviewValue(result ?? null), {
           headers: { "content-type": "application/json", "cache-control": "no-store" },
@@ -169,23 +191,26 @@ export function createPreviewCapabilityHandler(bindings: PreviewCapabilityBindin
     if (held && request.method === "POST" && !url.search && selection.database) {
       let input: unknown;
       try {
-        input = await body(request);
-      } catch {
-        return error(400);
+        input = await within(body(request), limit.bodyMs);
+      } catch (failure) {
+        return error(failure instanceof DeadlineExceeded ? 503 : 400);
       }
       if (!(await after())) return error(403);
       try {
-        const result = await bindings.heldDatabase({
-          fence,
-          region: current.region,
-          operation: held[1] as
-            | "open"
-            | "openRls"
-            | "connection-query"
-            | "connection-commit"
-            | "connection-close",
-          input,
-        });
+        const result = await within(
+          bindings.heldDatabase({
+            fence,
+            region: current.region,
+            operation: held[1] as
+              | "open"
+              | "openRls"
+              | "connection-query"
+              | "connection-commit"
+              | "connection-close",
+            input,
+          }),
+          limit.databaseMs,
+        );
         if (!(await after())) return error(409);
         return new Response(encodePreviewValue(result ?? null), {
           headers: { "content-type": "application/json", "cache-control": "no-store" },
@@ -200,7 +225,10 @@ export function createPreviewCapabilityHandler(bindings: PreviewCapabilityBindin
       const cookie = request.headers.get("cookie") ?? "";
       if (!auth || !selection.auth || cookie.length > 16_384) return error(503);
       try {
-        const result = await auth.validatePreviewSession({ fence, cookie, publicOrigin });
+        const result = await within(
+          auth.validatePreviewSession({ fence, cookie, publicOrigin }),
+          limit.authorityMs,
+        );
         if (!(await after())) return error(409);
         return new Response(encodePreviewValue(result), {
           headers: { "content-type": "application/json", "cache-control": "no-store" },

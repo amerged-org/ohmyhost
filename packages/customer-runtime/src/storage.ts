@@ -6,6 +6,7 @@ import {
   invalidResponse,
   postGatewayJson,
   requireConfiguredUlid,
+  resolveGatewayUrl,
   validateGatewayConnection,
   throwGatewayRelayError,
   type GatewayConnection,
@@ -199,7 +200,7 @@ export function createPrivateStorageClient(
     if (new TextEncoder().encode(serialized).byteLength > 4 * 1024 * 1024) invalidRequest();
     return fetchWithTimeout(
       connection.fetch,
-      new Request(new URL(path, connection.endpoint), {
+      new Request(resolveGatewayUrl(connection.endpoint, path), {
         method: "POST",
         headers: { authorization: `Bearer ${connection.key}`, "content-type": "application/json" },
         body: serialized,

@@ -35,9 +35,17 @@ export function createWorkosSessionStatusChecker(input: {
   readonly transport: WorkosSessionTransport;
   readonly answerCache: WorkosSessionAnswerCache;
 }): WorkosSessionStatusChecker {
-  const providerAnswer = (key: string, now: number, ask: () => Promise<boolean>) => {
+  const providerAnswer = (
+    key: string,
+    now: number,
+    ask: () => Promise<boolean>,
+    fresh: boolean,
+  ) => {
     const cached = input.answerCache.get(key);
-    if (cached !== undefined && cached.expiresAt > now) return cached.active;
+    if (cached !== undefined && cached.expiresAt > now && !fresh) return cached.active;
+    // A fresh check replaces whatever the cache holds for this session, so a later plain check never meets an answer
+    // that the provider has since contradicted.
+    if (fresh) input.answerCache.delete(key);
     // Only a true answer stays: a false or an error leaves the cache as soon as it settles, and nothing is served stale.
     const active = ask().then(
       (answer) => {
@@ -85,6 +93,7 @@ export function createWorkosSessionStatusChecker(input: {
           input.resolver.withWorkosManagementCredential((credential) =>
             input.transport.isSessionActive(credential, request),
           ),
+        request.fresh === true,
       );
       return parseWorkosSessionStatusResponse({ active });
     },

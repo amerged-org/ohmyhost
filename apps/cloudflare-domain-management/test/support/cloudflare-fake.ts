@@ -25,11 +25,18 @@ export class FakeCustomerDnsProvider {
   constructor(configuration: { fetch: Fetcher }) {
     this.#fetch = configuration.fetch;
   }
+  exchangeAuthorizationCode(code?: string, verifier?: string): Promise<ReturnType<typeof tokens>>;
   async exchangeAuthorizationCode() {
     await request(this.#fetch, "exchange-code");
     return tokens(0);
   }
-  async observeZone(_token: string, zone: string) {
+  async observeZone(
+    _token: string,
+    zone: string,
+  ): Promise<
+    | { state: "absent"; zoneName: string }
+    | { state: "found"; zoneId: string; zoneName: string; accountId: string }
+  > {
     await request(this.#fetch, "observe-zone");
     return {
       state: "found" as const,

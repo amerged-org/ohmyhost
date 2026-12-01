@@ -120,13 +120,25 @@ const result: Parse<"created" | "existing"> = (raw) =>
   raw === "created" || raw === "existing" ? raw : invalid();
 
 function deletion(raw: unknown, input: Input) {
+  const pending =
+    raw !== null && typeof raw === "object" && Object.hasOwn(raw, "jobResourcesPending");
+  const jobResourcesPending = pending && (raw as Input)["jobResourcesPending"] === true;
+  if (pending && !jobResourcesPending) return invalid();
+  const value = pending
+    ? Object.fromEntries(
+        Object.entries(raw as Input).filter(([key]) => key !== "jobResourcesPending"),
+      )
+    : raw;
   const owned = { organizationId: input["organizationId"], projectId: input["projectId"] };
-  return record({
-    candidates: list(within(candidate, owned)),
-    activeGateways: list(
-      within((one) => parseSharedGatewayReceipt(one), { ...owned, active: true }),
-    ),
-  })(raw);
+  return {
+    ...record({
+      candidates: list(within(candidate, owned)),
+      activeGateways: list(
+        within((one) => parseSharedGatewayReceipt(one), { ...owned, active: true }),
+      ),
+    })(value),
+    ...(jobResourcesPending ? { jobResourcesPending: true as const } : {}),
+  };
 }
 function cleanup(raw: unknown, input: Input) {
   const own = within(providerScope, {

@@ -30,6 +30,7 @@
     "test": "vitest run --root ../.. apps/diagnostic-ingestion"
   },
   "dependencies": {
+    "@ohmyhost/contracts": "workspace:*",
     "@ohmyhost/database": "workspace:*"
   },
   "devDependencies": {

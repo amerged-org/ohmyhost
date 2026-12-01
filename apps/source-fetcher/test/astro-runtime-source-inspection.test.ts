@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { inspectReachableRuntimeSources } from "../src/runtime-source-inspection.js";
+import {
+  inspectReachableRuntimeSources,
+  RuntimeSourceInspectionLimitError,
+} from "../src/runtime-source-inspection.js";
 import type { FrameworkPlan } from "@ohmyhost/platform";
 
 const plan = { adapter: "astro", runtime: "edge", applicationRoot: "." } as FrameworkPlan;
@@ -69,6 +72,23 @@ describe("Astro server source graph", () => {
       'const name = "cloudflare:" + "sockets";\nexport default { fetch: () => import(name).then(() => new Response()) };\n',
     ])
       expect(inspect(source), source).toBeNull();
+  });
+  it("inspects Next.js instrumentation and Astro server actions as runtime entrypoints", () => {
+    const next = { ...plan, adapter: "nextjs" } as FrameworkPlan;
+    for (const [framework, entrypoint] of [
+      [next, "instrumentation.ts"],
+      [next, "src/instrumentation.js"],
+      [plan, "src/actions/index.ts"],
+      [plan, "src/actions/nested/server.ts"],
+    ] as const) {
+      expect(
+        inspectReachableRuntimeSources(
+          framework,
+          archive({ [entrypoint]: 'import "cloudflare:sockets";' }),
+        ).socketPrimitivePath,
+        entrypoint,
+      ).toBe(entrypoint);
+    }
   });
   it("refuses non-functional Workers imports and server template imports including script attributes and dynamic browser script imports", () => {
     expect(() =>
@@ -146,5 +166,13 @@ describe("Astro server source graph", () => {
         archive({ "src/pages/index.astro": "---\nconst value = 1;" }),
       ),
     ).toThrowError(expect.objectContaining({ path: "src/pages/index.astro" }));
+  });
+  it("throws RuntimeSourceInspectionLimitError when an archive omits a non-oversized reachable module body", () => {
+    expect(() =>
+      inspectReachableRuntimeSources(
+        plan,
+        new Map<string, Uint8Array | null>([["src/pages/index.astro", null]]),
+      ),
+    ).toThrow(RuntimeSourceInspectionLimitError);
   });
 });

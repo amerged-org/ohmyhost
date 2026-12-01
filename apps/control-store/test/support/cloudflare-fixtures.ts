@@ -37,7 +37,7 @@ export async function declareZone(
 ) {
   await control.core
     .prepare(
-      "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,?3,NULL,'awaiting_deployment','user:owner',unhex(?4),unhex(?4),?5,?5,NULL)",
+      "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,?3,NULL,'awaiting_deployment','user:owner',unhex(?4),unhex(?4),?5,?5,NULL,?5)",
     )
     .bind(p.organizationId, p.projectId, `${p.handle}.${zoneName}`, "31".repeat(32), STORED_NOW)
     .run();

@@ -21,7 +21,7 @@ import {
 } from "../src/composition.js";
 import { GeneratedSdkProductApi } from "../src/product-api.js";
 import { OwnerOnlyProjectLinkStore, readProjectLinks } from "../src/project-link-store.js";
-import { createSourceSnapshot, inspectSourceWorkspace } from "../src/source-workspace.js";
+import { createSourceSnapshot } from "../src/source-workspace.js";
 import { publishSourceSnapshot } from "../src/source-publisher.js";
 import {
   prepareLocalSourcePublication,
@@ -373,7 +373,6 @@ function cli(
     apiToken: "private-user-token",
     commandPrefix: "ohmyhost",
     sourceDirectory: root,
-    sourceWorkspace: () => inspectSourceWorkspace(root),
     linkedSourceProvider,
     deviceFlow: {} as WorkosDeviceFlowClient,
     deviceAuthorizationPresenter: { present: async () => undefined },
@@ -682,7 +681,9 @@ describe("managed source consumers", () => {
     const control = new SourceControl();
     const client = cli(control, root);
     const identity = await client.run(["whoami", "--json"]);
-    expect(JSON.parse(identity.stdout).next_action).toContain("Ask once");
+    // An unbound checkout is published as it is; GitHub is only the later step.
+    expect(JSON.parse(identity.stdout).next_action).toContain("publish this directory as it is");
+    expect(JSON.parse(identity.stdout).next_action).not.toContain("Ask once");
     expect(control.calls.some((call) => call.path.includes("github"))).toBe(false);
     const published = await client.run([
       "source",

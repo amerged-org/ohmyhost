@@ -46,6 +46,8 @@ it("applies an accepted intermediate save before diffing a newer save without st
     appliedSource: version(1),
     rowVersion: 1,
     lastActivityAt: new Date(1).toISOString(),
+    expiresAt: new Date(86_400_000).toISOString(),
+    failure: null,
   };
   const written: string[] = [];
   let stopped = false;

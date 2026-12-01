@@ -10,6 +10,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { createCreditWarningRecipients } from "./credit-warning-recipients.js";
 import { createSignupFeedbackRecipient } from "./signup-feedback-recipient.js";
 import { createD1SignupFeedbackClaimReader } from "./d1-signup-feedback-port.js";
+import { sweepWorkosSignups } from "./signup-sweep.js";
 
 import type { WorkosPollResult } from "./poller.js";
 import { createWorkosOrganizationOnboarding } from "./organization-onboarding.js";
@@ -27,6 +28,16 @@ export interface WorkosManagementScheduledController {
 }
 
 /**
+ * The signup sweep is only the safety net for accounts that never send an authenticated request (the first one
+ * creates the workspace synchronously), so it runs once a day in the 04:00 UTC tick of the existing minute cron
+ * instead of the inbox poll; a release never changes a live Worker's schedules.
+ */
+export function isSignupSweepTick(scheduledTime: number): boolean {
+  const at = new Date(scheduledTime);
+  return at.getUTCHours() === 4 && at.getUTCMinutes() === 0;
+}
+
+/**
  * One scheduled run claims events one after another (each keeps its own claim and lease) until the queue is idle,
  * this many events are done, the time budget is spent, or events keep failing. The cron runs every minute, so the
  * time budget keeps one run from overlapping the next, and the failure stop keeps a provider outage from spending
@@ -37,6 +48,7 @@ export const SCHEDULED_POLL_BUDGET_MS = 25_000;
 export const SCHEDULED_POLL_MAX_CONSECUTIVE_FAILURES = 3;
 
 export type WorkosManagementScheduledOutcome =
+  | { readonly ok: true; readonly sweep: true }
   | {
       readonly ok: true;
       readonly recovery: WorkosPollResult | null;
@@ -152,12 +164,32 @@ export function createWorkosManagementWorkerEntrypoint(input: {
       }
     },
     async scheduled(
-      _controller: WorkosManagementScheduledController,
+      controller: WorkosManagementScheduledController,
       bindings: Partial<WorkosManagementWorkerBindings>,
     ): Promise<WorkosManagementScheduledOutcome> {
+      let parsedBindings: WorkosManagementWorkerBindings;
       try {
-        const parsedBindings = parseWorkosManagementWorkerBindings(bindings);
-        const clock = new SystemClock();
+        parsedBindings = parseWorkosManagementWorkerBindings(bindings);
+      } catch {
+        return { ok: false, error: { code: "unavailable" } };
+      }
+      const clock = new SystemClock();
+      if (isSignupSweepTick(controller.scheduledTime)) {
+        try {
+          await sweepWorkosSignups({
+            runtime: parsedBindings.CONTROL_RUNTIME,
+            credential: parsedBindings.WORKOS_MANAGEMENT_CREDENTIAL,
+            fetcher: input.fetcher,
+            clock,
+            ids: createUlidFactory({ clock, entropy: new SystemEntropy() }),
+          });
+          return { ok: true, sweep: true };
+        } catch {
+          // The next daily run resumes from the persisted cursor and retry rows.
+          return { ok: false, error: { code: "unavailable" } };
+        }
+      }
+      try {
         const identity = createD1WorkosIdentityPort({ runtime: parsedBindings.CONTROL_RUNTIME });
         const runtime = runtimeFactory({
           bindings: parsedBindings,

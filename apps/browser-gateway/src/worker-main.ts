@@ -1,9 +1,11 @@
 export { BrowserSettlementJournal } from "./journal.js";
+import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   createUlidFactory,
   SystemClock,
   SystemEntropy,
   type BrowserGatewayRuntime,
+  type BrowserKeyScope,
 } from "@ohmyhost/platform";
 import {
   createBrowserGateway,
@@ -12,6 +14,10 @@ import {
   type Limiter,
   type WaitUntilContext,
 } from "./gateway.js";
+
+interface JournalNamespace {
+  getByName(name: string): { record(value: unknown): Promise<void>; clear(): Promise<void> };
+}
 
 const ids = createUlidFactory({ clock: new SystemClock(), entropy: new SystemEntropy() });
 function field(object: unknown, name: string): unknown {
@@ -42,16 +48,27 @@ export function gatewayFromEnvironment(env: unknown): BrowserGateway | null {
     runtime: runtime as BrowserGatewayRuntime,
     browser: browser as BrowserBinding,
     journal: {
-      record: (input) =>
-        (journal as { getByName(name: string): { record(value: unknown): Promise<void> } })
-          .getByName(input.reservationId)
-          .record(input),
+      record: (input) => (journal as JournalNamespace).getByName(input.reservationId).record(input),
+      clear: (reservationId) => (journal as JournalNamespace).getByName(reservationId).clear(),
     },
     limiter: limiter as Limiter,
     authLimiter: authLimiter as Limiter,
     newReservationId: () => ids.next(),
   });
 }
+/** Bound only by Control API's Owner-authenticated local runtime bridge. */
+export class BrowserLocalBridgeEntrypoint extends WorkerEntrypoint<unknown> {
+  public async fetchTrusted(request: Request, scope: BrowserKeyScope): Promise<Response> {
+    const gateway = gatewayFromEnvironment(this.env);
+    return gateway === null
+      ? Response.json(
+          { error: { code: "browser_unavailable" } },
+          { status: 503, headers: { "cache-control": "no-store" } },
+        )
+      : gateway.fetchTrusted(request, scope, this.ctx);
+  }
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: WaitUntilContext): Promise<Response> {
     const gateway = gatewayFromEnvironment(env);

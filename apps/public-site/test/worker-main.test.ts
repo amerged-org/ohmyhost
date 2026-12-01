@@ -188,17 +188,18 @@ describe("public entry and unassigned Free-host fallback", () => {
     ).toContain("OHMYHOST_SIGNUP_SOURCE=''");
     expect(installerText).toContain(`omh_release='${CLIENT_RELEASE}'`);
     expect(installerText).toContain(
-      "Read the current project source binding first and continue its saved source. For an unbound directory, honor an explicit source choice without asking again.",
+      "Read the current project source binding first and continue its saved source. A saved binding and an explicit request for GitHub win; an unbound directory is published as it is, with or without a GitHub remote, and GitHub is the later step for deployment on every push.",
     );
+    // A machine without a terminal gets the install line instead of a dead end.
     expect(installerText).toContain(
-      "Otherwise keep a relevant authorized GitHub repository when present; only an unbound directory without one needs the single choice of saving versions with ohmyho.st or setting up GitHub.",
+      "npm install --global @amerged/ohmyhost-cli @amerged/ohmyhost-mcp (Node 22 or newer)",
     );
     expect(installerText).toContain("Plan and deploy the exact saved version");
     expect(installerText).not.toContain("using only my explicitly authorized GitHub repository");
     expect(installerText).not.toMatch(/upload source path|source uploads/u);
     expect(installerText).toContain("Hermes 0.21 or newer is required for interactive onboarding.");
     expect(installerText.indexOf("Hermes 0.21 or newer")).toBeLessThan(
-      installerText.indexOf("npm install --global"),
+      installerText.indexOf("npm install --global --prefix"),
     );
     expect(installerText).toContain("Project directory (JSON string): $omh_project_json");
     expect(installerText).toContain("do not deploy a different workspace");
@@ -209,11 +210,11 @@ describe("public entry and unassigned Free-host fallback", () => {
     expect(installerText).toContain("manifest.json");
     expect(installerText).toContain("source_commit");
     expect(installerText.indexOf("failed its published checksum")).toBeLessThan(
-      installerText.indexOf("npm install --global"),
+      installerText.indexOf("npm install --global --prefix"),
     );
     // The EXIT trap never runs after exec, so the downloaded tarballs are removed explicitly before the agent starts.
     const cleanup = installerText.indexOf('\nrm -rf "$omh_work"\n');
-    expect(cleanup).toBeGreaterThan(installerText.indexOf("npm install --global"));
+    expect(cleanup).toBeGreaterThan(installerText.indexOf("npm install --global --prefix"));
     expect(cleanup).toBeLessThan(installerText.indexOf('\ncase "$omh_agent" in'));
     expect((await worker.fetch(new Request("http://omh.st/0.sh"))).status).toBe(308);
     expect(html).toContain("ohmyhost-get-started");
@@ -262,6 +263,19 @@ describe("public entry and unassigned Free-host fallback", () => {
       new Request("https://ohmyho.st/login?r=hostmebaby&next=https://foreign.example&token=secret"),
     );
     expect(login.headers.get("location")).toBe("https://app.ohmyho.st/login?r=hostmebaby");
+    // The sign-up hint travels beside the source, and only as the exact value `signup`.
+    for (const [query, forwarded] of [
+      ["intent=signup", "?intent=signup"],
+      ["r=hostmebaby&intent=signup&next=https://foreign.example", "?r=hostmebaby&intent=signup"],
+      ["intent=login&r=hostmebaby", "?r=hostmebaby"],
+      ["intent=signup&intent=signup", ""],
+    ])
+      expect(
+        (await worker.fetch(new Request(`https://ohmyho.st/login?${query}`))).headers.get(
+          "location",
+        ),
+        query,
+      ).toBe(`https://app.ohmyho.st/login${forwarded}`);
     expect(home.headers.get("link")).toContain("/index.md");
     expect(home.headers.get("content-security-policy")).toContain("font-src 'self'");
     expect(html).not.toMatch(/fonts\.googleapis|fonts\.gstatic/u);
@@ -394,6 +408,8 @@ describe("public entry and unassigned Free-host fallback", () => {
     const index = await worker.fetch(new Request("https://ohmyho.st/llms.txt"));
     const text = await index.text();
     expect(text).toContain("https://docs.ohmyho.st/quickstart.md");
+    expect(text).toContain("https://github.com/amerged-org/ohmyhost) under Elastic License 2.0");
+    expect(text).toContain("https://github.com/amerged-org/cloudflare-postgres");
     expect(text).not.toContain("https://ohmyho.st/docs/");
     expect(text).toContain("https://ohmyho.st/mcp.json");
     expect(text).toContain("https://app.ohmyho.st/mcp");
@@ -405,7 +421,8 @@ describe("public entry and unassigned Free-host fallback", () => {
     const rules = await (await worker.fetch(new Request("https://ohmyho.st/AGENTS.md"))).text();
     expect(rules.match(/^\d\. /gmu)).toHaveLength(5);
     expect(rules).toContain("server's current source binding comes first");
-    expect(rules).toContain("An explicit choice skips that question");
+    expect(rules).toContain("published as it is, with or without a GitHub remote");
+    expect(rules).not.toContain("ask once");
     expect(rules).toContain("Source choice follows the app across local and cloud agents");
     expect(rules).toContain("secret_input_request and its private portal link");
     expect(rules).toContain("stdin command from secret_set_command");

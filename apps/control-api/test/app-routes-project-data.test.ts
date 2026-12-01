@@ -487,6 +487,64 @@ describe("GET /v1/project-handles/:handle", () => {
     expect(throttled.status).toBe(429);
     expect(taken).not.toHaveBeenCalled();
   });
+
+  it("requires one project action allowed by both credential action ceilings", async () => {
+    const taken = vi.fn(async () => new Set<string>());
+    const lookup = (caps: Partial<typeof PRINCIPAL>) =>
+      check(
+        handlesApp(taken, {
+          authentication: { authenticate: async () => ({ ...PRINCIPAL, ...caps }) },
+        }),
+        "calm-otter",
+      );
+    for (const caps of [
+      { authorizationRestriction: { actions: ["secrets:read"] } },
+      { authorizationScopeConstraint: ["secrets:read"] },
+      {
+        authorizationRestriction: { actions: ["projects:read"] },
+        authorizationScopeConstraint: ["projects:create"],
+      },
+    ] as const) {
+      const response = await lookup(caps);
+      expect.soft(response.status).toBe(403);
+      expect.soft(await response.json()).toMatchObject({ code: "forbidden" });
+    }
+    expect.soft(taken).not.toHaveBeenCalled();
+    expect(
+      (await lookup({ authorizationRestriction: { actions: ["projects:read"] } })).status,
+    ).toBe(200);
+    expect((await lookup({ authorizationScopeConstraint: ["projects:create"] })).status).toBe(200);
+  });
+
+  it("refuses a handle lookup when the credential has no authorized workspace", async () => {
+    const taken = vi.fn(async () => new Set<string>());
+    const connectPrincipal = {
+      ...PRINCIPAL,
+      organizationIds: [],
+      connectUser: {
+        issuer: "https://connect.example.test",
+        audience: [`${API}/mcp`],
+        clientId: "client_test",
+        userId: "user_1",
+        workosOrganizationId: "org_1",
+        consentId: "app_consent_test",
+        tokenId: null,
+        tokenExpiresAt: Date.parse(NOW) / 1000 + 300,
+      },
+    };
+    for (const principal of [
+      connectPrincipal,
+      { ...PRINCIPAL, authorizationRestriction: { organizationIds: [] } },
+    ]) {
+      const response = await check(
+        handlesApp(taken, { authentication: { authenticate: async () => principal } }),
+        "calm-otter",
+      );
+      expect.soft(response.status).toBe(403);
+      expect.soft(await response.json()).toMatchObject({ code: "forbidden" });
+    }
+    expect(taken).not.toHaveBeenCalled();
+  });
 });
 
 describe("POST /v1/projects/:project_id/database/write", () => {

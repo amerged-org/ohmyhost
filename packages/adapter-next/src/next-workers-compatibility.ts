@@ -2,8 +2,9 @@ import { parse } from "@babel/parser";
 
 const SOURCE_PATH_PATTERN =
   /^(?:(?:(?:src\/)?(?:app|pages)\/)[\s\S]*|(?:src\/)?(?:middleware|proxy))\.(?:[cm]?[jt]sx?)$/u;
+const TEST_SOURCE_PATH_PATTERN = /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const MAXIMUM_SOURCE_FILES = 2_000;
-const MAXIMUM_SOURCE_BYTES = 256 * 1024;
+const MAXIMUM_SOURCE_BYTES = 1024 * 1024;
 const MAXIMUM_TOTAL_SOURCE_BYTES = 8 * 1024 * 1024;
 const NON_FUNCTIONAL_NODE_MODULES = new Set([
   "node:_stream_wrap",
@@ -24,7 +25,10 @@ const NON_FUNCTIONAL_NODE_MODULES = new Set([
   "node:worker_threads",
 ]);
 export class NextRuntimeSourceSyntaxError extends TypeError {
-  public constructor(public readonly path: string) {
+  public constructor(
+    public readonly path: string,
+    public readonly location?: Readonly<{ line: number; column: number }>,
+  ) {
     super("Next.js runtime source contains invalid JavaScript or TypeScript");
     this.name = "NextRuntimeSourceSyntaxError";
   }
@@ -60,8 +64,15 @@ export class NextWorkersIncompatibleError extends Error {
   }
 }
 
+/** A test file is never Next runtime source; the archive reader and the adapter both use this rule. */
+export function isNextTestSourcePath(path: string): boolean {
+  return TEST_SOURCE_PATH_PATTERN.test(path);
+}
+
 export function nextRuntimeSourcePaths(files: readonly string[]): readonly string[] {
-  const paths = files.filter((path) => SOURCE_PATH_PATTERN.test(path)).sort(compareText);
+  const paths = files
+    .filter((path) => SOURCE_PATH_PATTERN.test(path) && !isNextTestSourcePath(path))
+    .sort(compareText);
   if (paths.length > MAXIMUM_SOURCE_FILES || new Set(paths).size !== paths.length) {
     throw new TypeError("Next.js runtime source inventory is invalid");
   }
@@ -144,8 +155,18 @@ function importedModules(source: string, path: string): ReadonlySet<string> {
       attachComment: false,
       allowUndeclaredExports: true,
     });
-  } catch {
-    throw new NextRuntimeSourceSyntaxError(path);
+  } catch (error) {
+    const location: unknown = error instanceof SyntaxError ? Reflect.get(error, "loc") : undefined;
+    const { line, column } =
+      typeof location === "object" && location !== null
+        ? (location as Record<string, unknown>)
+        : {};
+    throw new NextRuntimeSourceSyntaxError(
+      path,
+      typeof line === "number" && typeof column === "number"
+        ? { line, column: column + 1 }
+        : undefined,
+    );
   }
   const modules = new Set<string>();
   const pending: unknown[] = [tree];

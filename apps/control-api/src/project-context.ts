@@ -193,7 +193,7 @@ export function renderProjectContext(input: {
     if (domain.suspensionReason) lines.push(`Domain issue: ${domain.suspensionReason}`);
     if (domain.status === "awaiting_deployment")
       lines.push(
-        "The hostname is declared; no DNS records, certificate or domain charges have started. Authorize Cloudflare now, deploy successfully to Prod on the platform address, then repeat domain_paid_apply (when that tool is unavailable, REST PUT /v1/projects/{project_id}/paid-domain) with the same hostname and idempotency key to activate it.",
+        "The hostname is declared. DNS records, the certificate and domain charges start at provisioning. Cloudflare DNS authorization is optional and separate from publishing the live site. Ask the customer before starting a Prod deployment. Once Prod works on the platform address, repeat domain_paid_apply (when that tool is unavailable, REST PUT /v1/projects/{project_id}/paid-domain) with the same hostname and idempotency key to activate it.",
       );
     else if (domain.hostname && domain.customHostnameStatus !== null)
       lines.push(`DNS CNAME: ${text(domain.hostname)} -> ${text(domain.cnameTarget)}`);

@@ -17,7 +17,8 @@ overrides:
   "vitest@4.1.12>vite": "7.3.7"
   "minimatch@^3": "11.0.3"
   "minimatch@^10": "11.0.3"
-  "node-pg-migrate>glob": "14.0.3"
+  "node-pg-migrate>glob": "14.0.6"
+  "cross-spawn@^7": "7.1.2"
 
 patchedDependencies:
   "pdf-lib@1.17.1": "patches/pdf-lib@1.17.1.patch"

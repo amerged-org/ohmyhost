@@ -494,7 +494,7 @@ function recordingExecutor(workRoot, { failing = [] } = {}) {
   return { commands, execute };
 }
 
-test("runs the build phases in the order of the retired buildspec without any platform secret", async () => {
+test("runs install, root dependency inventory, and customer build in order without any platform secret", async () => {
   const workRoot = fs.realpathSync(temporaryDirectory());
   fs.writeFileSync(path.join(workRoot, "source.tar.gz"), SOURCE);
   process.env.BUILD_AGENT_TOKEN = TOKEN;
@@ -517,6 +517,49 @@ test("runs the build phases in the order of the retired buildspec without any pl
     env: rootEnvironment,
     ...extra,
   });
+  const userPhase = (phase, appendOutput) => ({
+    file: "setpriv",
+    args: [
+      "--no-new-privs",
+      "--reuid=10001",
+      "--regid=10001",
+      "--clear-groups",
+      "env",
+      "-i",
+      "HOME=/home/ohmyho-build",
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+      "CI=true",
+      "NEXT_TELEMETRY_DISABLED=1",
+      "INSTALL_COMMAND=pnpm install --frozen-lockfile --ignore-scripts",
+      "BUILD_COMMAND=pnpm run build",
+      "FRAMEWORK_ADAPTER=vite-static",
+      "FRAMEWORK_RUNTIME=static",
+      "BUILD_OUTPUT_DIRECTORY=dist",
+      "SERVER_OUTPUT_DIRECTORY=",
+      "SERVER_ENTRYPOINT=",
+      "SERVER_CONFIG_PATH=",
+      "COMPATIBILITY_DATE=2026-08-21",
+      "COMPATIBILITY_FLAGS=",
+      "FUNCTIONS_REQUIREMENT_JSON=",
+      path.join(workRoot, "user-build.sh"),
+      applicationRoot,
+      phase,
+    ],
+    cwd: workRoot,
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+    stdoutPath: path.join(workRoot, "user-build.log"),
+    appendOutput,
+    mergeStderr: true,
+  });
+  const sweep = [
+    { file: "pkill", args: ["-9", "-u", "10001"], cwd: workRoot, env: rootEnvironment },
+    {
+      file: "pgrep",
+      args: ["-u", "10001", "-r", "D,R,S,T,t,W,X,I"],
+      cwd: workRoot,
+      env: rootEnvironment,
+    },
+  ];
   assert.deepEqual(recorder.commands, [
     runtime(["write-user-build-script", path.join(workRoot, "user-build.sh")]),
     runtime(["write-root-package-script", path.join(workRoot, "root-package.sh")]),
@@ -550,45 +593,19 @@ test("runs the build phases in the order of the retired buildspec without any pl
       cwd: workRoot,
       env: rootEnvironment,
     },
-    {
-      file: "setpriv",
-      args: [
-        "--no-new-privs",
-        "--reuid=10001",
-        "--regid=10001",
-        "--clear-groups",
-        "env",
-        "-i",
-        "HOME=/home/ohmyho-build",
-        "PATH=/usr/local/bin:/usr/bin:/bin",
-        "CI=true",
-        "NEXT_TELEMETRY_DISABLED=1",
-        "INSTALL_COMMAND=pnpm install --frozen-lockfile --ignore-scripts",
-        "BUILD_COMMAND=pnpm run build",
-        "FRAMEWORK_ADAPTER=vite-static",
-        "FRAMEWORK_RUNTIME=static",
-        "BUILD_OUTPUT_DIRECTORY=dist",
-        "SERVER_OUTPUT_DIRECTORY=",
-        "SERVER_ENTRYPOINT=",
-        "SERVER_CONFIG_PATH=",
-        "COMPATIBILITY_DATE=2026-08-21",
-        "COMPATIBILITY_FLAGS=",
-        "FUNCTIONS_REQUIREMENT_JSON=",
-        path.join(workRoot, "user-build.sh"),
-        applicationRoot,
-      ],
-      cwd: workRoot,
-      env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
-      stdoutPath: path.join(workRoot, "user-build.log"),
+    userPhase("install", false),
+    ...sweep,
+    runtime(["installed-lockfile", path.join(workRoot, "package-manager.json")], {
+      cwd: applicationRoot,
+      stdoutPath: path.join(workRoot, "installed-lockfile.json"),
+    }),
+    runtime(["dependency-inventory", path.join(workRoot, "resolved-dependencies.json")], {
+      cwd: applicationRoot,
+      stdoutPath: path.join(workRoot, "dependency-inventory.log"),
       mergeStderr: true,
-    },
-    { file: "pkill", args: ["-9", "-u", "10001"], cwd: workRoot, env: rootEnvironment },
-    {
-      file: "pgrep",
-      args: ["-u", "10001", "-r", "D,R,S,T,t,W,X,I"],
-      cwd: workRoot,
-      env: rootEnvironment,
-    },
+    }),
+    userPhase("build", true),
+    ...sweep,
     {
       file: "chown",
       args: ["-R", "root:root", path.join(workRoot, "source")],
@@ -652,7 +669,7 @@ test("stops at the first failed phase and always ends the customer's processes",
     "build command failed: validate-archive",
     ["write-user-build-script", "write-root-package-script", "validate-archive"],
   ]);
-  const beforeBuild = [
+  const beforeInstall = [
     "write-user-build-script",
     "write-root-package-script",
     "validate-archive",
@@ -665,31 +682,29 @@ test("stops at the first failed phase and always ends the customer's processes",
   const cleanup = ["cleanup-tanstack-platform-config", "cleanup-next-platform-config"];
   assert.deepEqual(await phases(["write-package-manager"]), [
     "build command failed: write-package-manager",
-    beforeBuild.slice(0, -1),
+    beforeInstall.slice(0, -1),
   ]);
+  const userPhase = ["setpriv", "pkill", "pgrep"];
   assert.deepEqual(await phases(["setpriv"]), [
     "build command failed: setpriv",
-    [...beforeBuild, "setpriv", "pkill", "pgrep", ...cleanup],
+    [...beforeInstall, ...userPhase, ...cleanup],
   ]);
+  const throughBuild = [
+    ...beforeInstall,
+    ...userPhase,
+    "installed-lockfile",
+    "dependency-inventory",
+    ...userPhase,
+  ];
   assert.deepEqual(await phases(["root-package.sh"]), [
     "build command failed: root-package.sh",
-    [...beforeBuild, "setpriv", "pkill", "pgrep", "chown", "chmod", "root-package.sh", ...cleanup],
+    [...throughBuild, "chown", "chmod", "root-package.sh", ...cleanup],
   ]);
   // Deliberate rewrite: a failed pkill is tolerated only because it exits 1 when nothing matched;
   // pgrep then confirms that no customer process remains, so the build proceeds.
   assert.deepEqual(await phases(["pkill", ...cleanup]), [
     "succeeded",
-    [
-      ...beforeBuild,
-      "setpriv",
-      "pkill",
-      "pgrep",
-      "chown",
-      "chmod",
-      "root-package.sh",
-      ...cleanup,
-      "archive",
-    ],
+    [...throughBuild, "chown", "chmod", "root-package.sh", ...cleanup, "archive"],
   ]);
 
   const workRoot = fs.realpathSync(temporaryDirectory());
@@ -757,6 +772,11 @@ test("fails closed while customer processes survive, and chowns the tree to root
     "setpriv",
     "pkill",
     "pgrep",
+    "pkill",
+    "pgrep",
+    "installed-lockfile",
+    "dependency-inventory",
+    "setpriv",
     "pkill",
     "pgrep",
     "chown",

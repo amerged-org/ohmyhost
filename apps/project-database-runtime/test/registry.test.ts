@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createDatabaseRegistry,
+  databaseRegistryKeyRing,
   readDatabaseBindingScope,
   type DatabaseRegistryKeyRing,
 } from "../src/registry.js";
@@ -28,16 +29,40 @@ const input = {
 };
 const binding = { ...scope, environmentId, registrationVersion: 1 };
 
+it("requires an explicit earlier version for the previous registry key", () => {
+  const configuration = {
+    DATABASE_REGISTRY_KEY: btoa("c".repeat(32)),
+    DATABASE_REGISTRY_KEY_VERSION: "2",
+    DATABASE_REGISTRY_KEY_PREVIOUS: btoa("p".repeat(32)),
+  };
+  expect(() => databaseRegistryKeyRing(configuration)).toThrow();
+  for (const version of ["2", "3", "invalid"]) {
+    expect(() =>
+      databaseRegistryKeyRing({
+        ...configuration,
+        DATABASE_REGISTRY_KEY_PREVIOUS_VERSION: version,
+      }),
+    ).toThrow();
+  }
+  expect(
+    databaseRegistryKeyRing({ ...configuration, DATABASE_REGISTRY_KEY_PREVIOUS_VERSION: "1" }),
+  ).toEqual({
+    current: { keyVersion: 2, keyBase64: configuration.DATABASE_REGISTRY_KEY },
+    previous: { keyVersion: 1, keyBase64: configuration.DATABASE_REGISTRY_KEY_PREVIOUS },
+  });
+});
+
 const CURRENT_KEY = { keyVersion: 1, keyBase64: btoa("k".repeat(32)) };
 function harness(initial?: unknown, keyRing: DatabaseRegistryKeyRing = { current: CURRENT_KEY }) {
   let value: unknown = initial;
   let invalidations = 0;
+  const read = vi.fn(async () => value);
   const registry = createDatabaseRegistry({
     region: "us",
     keyRing,
     storage: {
       async get<T>() {
-        return value as T | undefined;
+        return (await read()) as T | undefined;
       },
       async put(_key: string, next: unknown) {
         value = structuredClone(next);
@@ -47,7 +72,7 @@ function harness(initial?: unknown, keyRing: DatabaseRegistryKeyRing = { current
       invalidations += 1;
     },
   });
-  return { registry, stored: () => value, invalidations: () => invalidations };
+  return { registry, read, stored: () => value, invalidations: () => invalidations };
 }
 
 describe("regional database registry", () => {
@@ -157,6 +182,10 @@ describe("regional database registry", () => {
     ).toThrow();
     expect(() => readDatabaseBindingScope(binding, "eu")).toThrow();
     expect(await harness(stored()).registry.authorize(binding)).toBe(input.pooledConnectionString);
+    const reloaded = harness(stored());
+    reloaded.read.mockRejectedValueOnce(new Error("Transient registration lookup failure"));
+    await expect(reloaded.registry.isActive(binding)).rejects.toThrow("Transient registration");
+    await expect(reloaded.registry.isActive(binding)).resolves.toBe(true);
     const tampered = structuredClone(stored()) as { receipt: { branchId: string } };
     tampered.receipt.branchId = "br-tampered";
     await expect(harness(tampered).registry.authorize(binding)).rejects.toThrow(

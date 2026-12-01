@@ -82,7 +82,7 @@ it("serves the authorization, refresh and project deletion of a project through 
     actor = { ...scope, actorId: "user:user_consent" };
   await control.core
     .prepare(
-      "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,'app.worker.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL)",
+      "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,'app.worker.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL,?5)",
     )
     .bind(
       scope.organizationId,
@@ -93,25 +93,27 @@ it("serves the authorization, refresh and project deletion of a project through 
     )
     .run();
 
-  // The general flow: ticket, callback (the scoped table does not know it, so the general one answers), status.
+  // The general flow confirms a private project handoff, then exchanges the code in the same browser.
   const begun = await service.beginAuthorization({
     ...actor,
     zone: "worker.test",
     idempotencyKeySha256: digest("worker key"),
     requestSha256: digest("worker request"),
   });
-  const state = new URL((begun as { authorizationUrl: string }).authorizationUrl).searchParams.get(
-    "state",
-  );
+  const request =
+    new URL((begun as { authorizationUrl: string }).authorizationUrl).searchParams.get("request") ??
+    "";
+  const browser = (value: string) => `${"c".repeat(43)}.${digest(value).slice(7)}`;
+  const confirmation = browser(request);
+  const target = await service.startAuthorization({ request, confirmation });
+  const state = new URL(String(target)).searchParams.get("state");
   expect(
     await service.completeAuthorization({
       code: "fixture-code-1",
       state,
-      principalId: actor.actorId,
+      confirmation,
     }),
-  ).toEqual({
-    status: "authorized",
-  });
+  ).toEqual({ status: "authorized" });
   expect(providerLog).toEqual(["exchange-code", "observe-zone"]);
   expect(await service.getStatus(actor)).toMatchObject({
     status: "authorized",
@@ -155,7 +157,7 @@ it("serves the authorization, refresh and project deletion of a project through 
     )?.key_version,
   ).toBe(20261106);
   expect(providerLog.slice(2)).toEqual(["observe-refresh-token"]);
-  // State issued by an old invocation is consumed by its persisted digest after the primary changes.
+  // The handoff issued by the old primary can be opened and confirmed after rotation.
   const pendingProject = await seedProject(control, { handle: "old-primary-callback" });
   const pendingActor = {
     organizationId: pendingProject.organizationId,
@@ -164,7 +166,7 @@ it("serves the authorization, refresh and project deletion of a project through 
   };
   await control.core
     .prepare(
-      "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,'app.pending.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL)",
+      "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,'app.pending.test',NULL,'awaiting_deployment','user:user_consent',?3,?4,?5,?5,NULL,?5)",
     )
     .bind(
       pendingActor.organizationId,
@@ -181,17 +183,24 @@ it("serves the authorization, refresh and project deletion of a project through 
     requestSha256: digest("old-primary-pending-request"),
   };
   const oldPrimaryAuthorization = await service.beginAuthorization(pendingRequest);
-  await expect(rotated.beginAuthorization(pendingRequest)).rejects.toThrow(
-    "Cloudflare domain-management state conflicts with the requested operation",
-  );
-  const oldPrimaryState = new URL(
-    (oldPrimaryAuthorization as { authorizationUrl: string }).authorizationUrl,
-  ).searchParams.get("state");
+  expect(await rotated.beginAuthorization(pendingRequest)).toEqual({
+    status: "authorization_closed",
+  });
+  const oldPrimaryHandoff =
+    new URL(
+      (oldPrimaryAuthorization as { authorizationUrl: string }).authorizationUrl,
+    ).searchParams.get("request") ?? "";
+  const rotatedConfirmation = browser(oldPrimaryHandoff);
+  const rotatedTarget = await rotated.startAuthorization({
+    request: oldPrimaryHandoff,
+    confirmation: rotatedConfirmation,
+  });
+  const oldPrimaryState = new URL(String(rotatedTarget)).searchParams.get("state");
   expect(
     await rotated.completeAuthorization({
       code: "fixture-code-2",
       state: oldPrimaryState,
-      principalId: pendingActor.actorId,
+      confirmation: rotatedConfirmation,
     }),
   ).toEqual({ status: "authorized" });
   expect(

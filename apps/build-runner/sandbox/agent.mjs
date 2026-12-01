@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { URL, fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  DEPENDENCY_INVENTORY_FILENAME,
   PACKAGING_LINE_PREFIX,
   readBuildFailureExcerpt,
   validateApplicationRoot,
@@ -27,6 +28,7 @@ const PLATFORM_FAILURE_ACTION =
   "Report this operation ID through feedback; change source only when diagnostics identify a source error or output limit.";
 const PACKAGING_FAILURE_LINES = Object.freeze({
   recheck: `ohmyho.st platform: the build's re-check of the planned package manager and build script failed before any dependency was installed. ${PLATFORM_FAILURE_ACTION}`,
+  inventory: `ohmyho.st platform: recording the installed dependency inventory failed before running the application build. ${PLATFORM_FAILURE_ACTION}`,
   package: `ohmyho.st platform: the application build completed, but validating and packaging its output failed. ${PLATFORM_FAILURE_ACTION}`,
   archive: `ohmyho.st platform: the application build completed, but creating the deployment archive failed. ${PLATFORM_FAILURE_ACTION}`,
   sweep:
@@ -106,11 +108,20 @@ const USER_BUILD_ENVIRONMENT_NAMES = Object.freeze([
 ]);
 
 /** Runs one command with exactly `env`; resolves to its exit code (128 when a signal ended it). */
-export function executeCommand({ file, args, cwd, env, stdoutPath, mergeStderr = false }) {
+export function executeCommand({
+  file,
+  args,
+  cwd,
+  env,
+  stdoutPath,
+  appendOutput = false,
+  mergeStderr = false,
+}) {
   return new Promise((resolve, reject) => {
     let output = "inherit";
     try {
-      if (stdoutPath !== undefined) output = fs.openSync(stdoutPath, "wx", 0o600);
+      if (stdoutPath !== undefined)
+        output = fs.openSync(stdoutPath, appendOutput ? "a" : "wx", 0o600);
     } catch (error) {
       reject(error);
       return;
@@ -217,7 +228,7 @@ export async function runBuildPhases({ environment, workRoot, toolPath, execute 
     "recheck",
   );
   await run({ file: "chown", args: ["-R", `${BUILD_USER}:${BUILD_USER}`, at("source")] });
-  try {
+  const userPhase = async (phase) => {
     try {
       // setpriv, not runuser: runuser ends a build whose tooling tears down its process group.
       await run({
@@ -243,15 +254,34 @@ export async function runBuildPhases({ environment, workRoot, toolPath, execute 
           ),
           at("user-build.sh"),
           applicationRoot,
+          phase,
         ],
         env: { PATH: toolPath },
         stdoutPath: at("user-build.log"),
+        appendOutput: phase === "build",
         mergeStderr: true,
       });
     } finally {
-      // Nothing of the customer's may still run while root packages the output.
+      // Nothing from either unprivileged phase may still run while root reads its output.
       await endCustomerProcesses();
     }
+  };
+  try {
+    await userPhase("install");
+    await run(
+      runtime(["installed-lockfile", at("package-manager.json")], {
+        cwd: applicationRoot,
+        stdoutPath: at("installed-lockfile.json"),
+      }),
+    );
+    await packaging(
+      runtime(["dependency-inventory", at(DEPENDENCY_INVENTORY_FILENAME)], {
+        cwd: applicationRoot,
+      }),
+      "dependency-inventory.log",
+      "inventory",
+    );
+    await userPhase("build");
     // A survivor that dodged the sweep must not be able to create or swap paths in the tree: root owns it, and
     // nothing in it stays writable for group or others.
     await run({ file: "chown", args: ["-R", "root:root", at("source")] });

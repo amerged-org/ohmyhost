@@ -286,6 +286,67 @@ it("cannot retrieve foreign messages or deliver after disablement", async () => 
   expect(providerCalls).toBe(0);
 }, 60_000);
 
+it("leaves an invalidated claim uncompleted when no webhook request started", async () => {
+  const owned = {
+    organizationId: parseUlid(newUlid()),
+    projectId: parseUlid(newUlid()),
+    environmentId: parseUlid(newUlid()),
+    messageId: parseUlid(newUlid()),
+  };
+  const row = {
+    organization_id: owned.organizationId,
+    project_id: owned.projectId,
+    environment_id: owned.environmentId,
+    message_id: owned.messageId,
+    domain_id: newUlid(),
+    domain: "inbox.example.com",
+    provider_message_id: "received-fixture",
+    received_at: new Date(TIME),
+    expires_at: new Date(Date.parse(TIME) + 72 * HOUR),
+    state: "pending",
+    attempts: 0,
+    first_attempt_at: null,
+    lease_until: null,
+    webhook_url: "https://receiver.example.com/mail",
+    webhook_secret_generation: 0,
+  };
+  let claimed = false;
+  const complete = vi.fn(async () => {});
+  const service = createInboundMailDelivery({
+    persistence: {
+      read: async () => (claimed ? null : row),
+      async claim() {
+        claimed = true;
+        return { ...row, attempts: 1, first_attempt_at: new Date(TIME) };
+      },
+      complete,
+      list: async () => [],
+      due: async () => [],
+      defer: async () => {},
+      expire: async () => {},
+    },
+    apiKey: "re_test",
+    signingKey,
+    now: () => new Date(TIME),
+    publicTarget: async (value) => new URL(value),
+    fetch: async (url) => {
+      expect(isProviderApi(url)).toBe(true);
+      return Response.json({
+        id: row.provider_message_id,
+        from: "guest@example.com",
+        to: [`bookings@${row.domain}`],
+        subject: "Booking",
+        text: "Please confirm",
+        html: null,
+        message_id: "<original@example.com>",
+        attachments: [],
+      });
+    },
+  });
+  expect(await service.deliver({ ...owned, manual: true })).toEqual({ attempted: false });
+  expect(complete).not.toHaveBeenCalled();
+});
+
 it("suspends unpaid receiving upstream and resumes the same domain after Paid access returns", async () => {
   const { control: core, domain, scope } = await rig(),
     patches: unknown[] = [];

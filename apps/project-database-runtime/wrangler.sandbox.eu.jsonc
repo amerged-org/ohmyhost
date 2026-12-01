@@ -24,6 +24,7 @@
     },
   ],
   "services": [
+    { "binding": "PASSWORD_WORKER", "service": "ohmyho-project-password-sandbox" },
     {
       "binding": "OHMYHOST_MAIL_GATEWAY",
       "entrypoint": "DatabaseMailEntrypoint",

@@ -31,6 +31,7 @@ export interface RecordedReport {
   readonly requestId: string;
   readonly code: string;
   readonly route: string;
+  readonly cause?: string;
 }
 
 /** The smallest complete dependency set; every route test overrides only the port it exercises. */

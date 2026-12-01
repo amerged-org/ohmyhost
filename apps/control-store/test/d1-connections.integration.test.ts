@@ -151,6 +151,125 @@ test("browser handoffs and callback claims are one-use and enforce current owner
         workspaceOnly: true,
       }),
     ).toMatchObject([{ grantId: workspaceGrantId, state: "active" }]);
+    const credentialRequest = {
+      organizationId: scope.organizationId,
+      principalId: scope.principalId,
+      grantId: workspaceGrantId,
+      requestId: "ab".repeat(32),
+    };
+    const credentialSelection = {
+      ...credentialRequest,
+      inputDigest: "ac".repeat(32),
+      providerOrganizationId: 123,
+      teamId: 456,
+      zone: "we",
+      grantGeneration: 1,
+      mutationAuthority: { kind: "mcp" as const, ...scope.originatingDelegation },
+    };
+    expect(await store.readMakeCredentialRequest(credentialRequest)).toBeNull();
+    expect(
+      await store.admitMakeCredentialRequest({ ...credentialSelection, grantGeneration: 2 }),
+    ).toBe("denied");
+    expect(
+      await store.admitMakeCredentialRequest({
+        ...credentialSelection,
+        mutationAuthority: {
+          ...credentialSelection.mutationAuthority,
+          consentHash: "ae".repeat(32),
+        },
+      }),
+    ).toBe("denied");
+    expect(
+      (
+        await Promise.all([
+          store.admitMakeCredentialRequest(credentialSelection),
+          store.admitMakeCredentialRequest(credentialSelection),
+        ])
+      ).sort(),
+    ).toEqual(["admitted", "existing"]);
+    expect(await store.readMakeCredentialRequest(credentialRequest)).toMatchObject({
+      state: "running",
+      inputDigest: credentialSelection.inputDigest,
+      zone: "we",
+    });
+    const completedCredentialRequest = {
+      ...credentialRequest,
+      state: "created" as const,
+      providerRequestId: crypto.randomUUID(),
+      encryptedLink: { nonce: "a".repeat(16), ciphertext: "b".repeat(24) },
+    };
+    expect(await store.finishMakeCredentialRequest(completedCredentialRequest)).toBe(true);
+    expect(await store.finishMakeCredentialRequest(completedCredentialRequest)).toBe(false);
+    expect(await store.readMakeCredentialRequest(credentialRequest)).toMatchObject({
+      state: "created",
+      providerOrganizationId: 123,
+      teamId: 456,
+      providerRequestId: completedCredentialRequest.providerRequestId,
+    });
+    expect(await store.readMakeCredentialRequest(credentialRequest)).not.toHaveProperty(
+      "encryptedLink",
+    );
+    const replayAuthority = {
+      ...credentialSelection.mutationAuthority,
+      grantId: crypto.randomUUID(),
+      clientId: "client-credential-replay",
+    };
+    await control.core
+      .prepare(
+        "INSERT INTO mcp_client_grants(organization_id,grant_id,user_id,client_id,consent_hash,allow_publish,revision,created_at) VALUES(?1,?2,'user_connect',?3,?4,0,1,?5)",
+      )
+      .bind(
+        p.organizationId,
+        replayAuthority.grantId,
+        replayAuthority.clientId,
+        replayAuthority.consentHash,
+        STORED_NOW,
+      )
+      .run();
+    const credentialReplay = { ...credentialRequest, mutationAuthority: replayAuthority };
+    expect(await store.readMakeCredentialRequest(credentialReplay)).toMatchObject({
+      encryptedLink: completedCredentialRequest.encryptedLink,
+    });
+    await control.core
+      .prepare("UPDATE mcp_client_grants SET revoked_at=?1 WHERE grant_id=?2")
+      .bind(STORED_NOW, replayAuthority.grantId)
+      .run();
+    expect(await store.readMakeCredentialRequest(credentialReplay)).toBeNull();
+    expect(await store.readMakeCredentialRequest(credentialRequest)).toMatchObject({
+      state: "created",
+      providerRequestId: completedCredentialRequest.providerRequestId,
+    });
+    expect(
+      await store.readMakeCredentialRequest({
+        ...credentialRequest,
+        principalId: "user:user_other",
+      }),
+    ).toBeNull();
+    expect(
+      await store.readMakeCredentialRequest({ ...credentialRequest, organizationId: newUlid() }),
+    ).toBeNull();
+    const uncertainCredentialRequest = { ...credentialRequest, requestId: "ad".repeat(32) };
+    expect(
+      await store.admitMakeCredentialRequest({
+        ...credentialSelection,
+        ...uncertainCredentialRequest,
+      }),
+    ).toBe("admitted");
+    expect(
+      await store.finishMakeCredentialRequest({
+        ...uncertainCredentialRequest,
+        state: "uncertain",
+      }),
+    ).toBe(true);
+    expect(
+      await store.admitMakeCredentialRequest({
+        ...credentialSelection,
+        ...uncertainCredentialRequest,
+      }),
+    ).toBe("existing");
+    expect(await store.readMakeCredentialRequest(uncertainCredentialRequest)).toMatchObject({
+      state: "uncertain",
+    });
     const importInput = {
       organizationId: scope.organizationId,
       principalId: scope.principalId,
@@ -185,6 +304,26 @@ test("browser handoffs and callback claims are one-use and enforce current owner
         principalId: "user:user_other",
       }),
     ).toBeNull();
+    // A plugin saves an import with the proof of the destination project; the workspace proof is refused.
+    const pluginImport = {
+      ...importInput,
+      idempotencyKey: "plugin-import",
+      mutationAuthority: { kind: "mcp" as const, ...scope.originatingDelegation },
+    };
+    expect(await store.createConnectionImport(pluginImport)).toBeNull();
+    const projectProofId = crypto.randomUUID();
+    await control.core
+      .prepare(
+        "INSERT INTO mcp_client_grants(organization_id,grant_id,user_id,client_id,consent_hash,project_id,ownership_version,billing_epoch_id,allow_publish,revision,created_at) SELECT ?1,?2,'user_connect','client-connect',?3,?4,ownership_version,active_billing_epoch_id,0,1,?5 FROM projects WHERE organization_id=?1 AND project_id=?4",
+      )
+      .bind(p.organizationId, projectProofId, consentHash, p.projectId, STORED_NOW)
+      .run();
+    expect(
+      await store.createConnectionImport({
+        ...pluginImport,
+        mutationAuthority: { ...pluginImport.mutationAuthority, grantId: projectProofId },
+      }),
+    ).toEqual(imported);
     const bindingInput = {
       organizationId: scope.organizationId,
       principalId: scope.principalId,
@@ -337,6 +476,10 @@ test("browser handoffs and callback claims are one-use and enforce current owner
         encryptedTokens: { nonce: "04".repeat(12), ciphertext: "06".repeat(32), keyVersion: 1 },
       }),
     ).toBe(true);
+    expect(await store.readMakeCredentialRequest(credentialRequest)).toMatchObject({
+      state: "created",
+      providerRequestId: completedCredentialRequest.providerRequestId,
+    });
     expect(
       await store.disconnectConnectionGrant({
         organizationId: scope.organizationId,
@@ -346,6 +489,7 @@ test("browser handoffs and callback claims are one-use and enforce current owner
         mutationAuthority: importInput.mutationAuthority,
       }),
     ).toBe(true);
+    expect(await store.readMakeCredentialRequest(credentialRequest)).toBeNull();
     expect(await store.createConnectionImport(importInput)).toBeNull();
     expect(await store.readMakeActionBinding(bindingRef)).toBeNull();
     expect(

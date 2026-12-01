@@ -104,6 +104,29 @@ describe("private WorkOS session-status checker", () => {
     expect(answerCache.size).toBeLessThanOrEqual(10_000);
   });
 
+  it("asks the provider again for a fresh check and replaces the cached answer, positive or negative", async () => {
+    const time = { now: Date.parse("2026-08-19T10:00:00.000Z") };
+    const transport = new FixtureTransport();
+    transport.sessionActive = true;
+    const statusChecker = checker({
+      transport,
+      clock: { now: () => new Date(time.now) },
+      answerCache: new Map(),
+    });
+    await statusChecker.check(request);
+    expect(transport.sessionRequests).toHaveLength(1);
+    // The session ended at the provider while its positive answer is still cached.
+    transport.sessionActive = false;
+    await expect(statusChecker.check(request)).resolves.toEqual({ active: true });
+    await expect(statusChecker.check({ ...request, fresh: true })).resolves.toEqual({
+      active: false,
+    });
+    expect(transport.sessionRequests).toHaveLength(2);
+    // The fresh answer replaced the cached positive one, so a plain check no longer reads it.
+    await expect(statusChecker.check(request)).resolves.toEqual({ active: false });
+    expect(transport.sessionRequests).toHaveLength(3);
+  });
+
   it("never caches a provider false or an error, and never serves a stale true after its TTL", async () => {
     const time = { now: Date.parse("2026-08-19T10:00:00.000Z") };
     const transport = new FixtureTransport();

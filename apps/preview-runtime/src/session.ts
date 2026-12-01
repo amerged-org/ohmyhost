@@ -1,4 +1,7 @@
 import type {
+  PreviewSourceDatabase,
+  PreviewFailureCode,
+  PreviewFailureDetail,
   PreviewRuntimeFence,
   PreviewRuntimeRecord,
   ProjectPreviewRuntime,
@@ -18,6 +21,8 @@ const RUN_KEY = "product-run-v1";
 const TARGET_KEY = "product-source-notification-v1";
 const INTENT_KEY = "product-run-intent-v1";
 const STOP_KEY = "product-stop-intent-v1";
+// The preview's immutable deadline, kept so the actor stops its VM there without asking Core.
+const EXPIRY_KEY = "product-expiry-v1";
 
 function reservationRejected(error: unknown): boolean {
   return (
@@ -48,6 +53,7 @@ interface SessionState {
     | "idle"
     | "admission"
     | "source"
+    | "native_auth"
     | "container"
     | "restore"
     | "apply"
@@ -64,8 +70,12 @@ interface SessionState {
     | "backup"
     | "startup"
     | "native_preparing"
+    | "native_auth_launch_unavailable"
+    | "paid_plan_required"
     | null;
   readonly failedAt: SessionState["phase"] | null;
+  /** The typed reason, recorded in Core as well; the status page names it. */
+  readonly failureCode?: PreviewFailureCode | null;
   readonly fence: PreviewRuntimeFence | null;
   readonly applied: SourceVersion | null;
   readonly plan: FrameworkPlan | null;
@@ -73,6 +83,108 @@ interface SessionState {
   readonly region: "eu" | "us" | null;
   readonly lastActivityAt: number;
 }
+export function isNativeAuthPolicyFailure(
+  value: unknown,
+): value is "native_auth_launch_unavailable" | "paid_plan_required" {
+  return value === "native_auth_launch_unavailable" || value === "paid_plan_required";
+}
+function classifyWakeFailure(
+  phase: SessionState["phase"],
+  error: unknown,
+): NonNullable<SessionState["failure"]> {
+  if (phase === "native_auth" && error instanceof Error && isNativeAuthPolicyFailure(error.message))
+    return error.message;
+  if (error instanceof Error && error.message === "preview_native_preparing")
+    return "native_preparing";
+  if (phase === "admission") return "admission";
+  if (phase === "source" || phase === "apply") return "source";
+  if (phase === "backup" || phase === "restore") return "backup";
+  return "startup";
+}
+
+const shortText = (value: unknown): string | null =>
+  typeof value === "string" && value.length > 0 ? value.slice(0, 160) : null;
+
+/**
+ * The closed code and facts Core stores for a failed start. SourceFetcher's typed refusals arrive
+ * with their own `code`; everything else is read from the phase and the platform's error names.
+ * A transient admission race has no code: nothing is wrong with the app.
+ */
+export function classifyPreviewFailure(
+  phase: SessionState["phase"],
+  error: unknown,
+): { readonly code: PreviewFailureCode; readonly detail: PreviewFailureDetail | null } | null {
+  const refusal = typeof error === "object" && error !== null ? Reflect.get(error, "code") : null;
+  if (refusal === "source_migration_filename_noncanonical") {
+    const raw = Reflect.get(error as object, "paths");
+    const paths = (Array.isArray(raw) ? raw : [])
+      .map(shortText)
+      .filter((path): path is string => path !== null)
+      .sort()
+      .slice(0, 5);
+    return {
+      code: "source_migration_filename_noncanonical",
+      detail: paths.length === 0 ? null : { paths },
+    };
+  }
+  if (refusal === "source_framework_conversion_required") {
+    const diagnostic = Reflect.get(error as object, "diagnostic");
+    const fact = (key: string) =>
+      typeof diagnostic === "object" && diagnostic !== null
+        ? shortText(Reflect.get(diagnostic, key))
+        : null;
+    const rule = fact("code") ?? shortText(Reflect.get(error as object, "requirement"));
+    const path = fact("path");
+    return {
+      code: "source_refused",
+      detail:
+        rule === null && path === null
+          ? null
+          : { ...(rule ? { rule } : {}), ...(path ? { path } : {}) },
+    };
+  }
+  if (refusal === "source_repository_configuration_missing")
+    return { code: "source_configuration_missing", detail: null };
+  const message = error instanceof Error ? error.message : "";
+  if (/guard_insufficient_credits/u.test(message))
+    return { code: "admission_credits", detail: null };
+  if (message === "preview_native_preparing") return { code: "native_preparing", detail: null };
+  if (phase === "native_auth" && isNativeAuthPolicyFailure(message))
+    return { code: message, detail: null };
+  if (message === "preview_install_configuration_invalid")
+    return { code: "startup_install_failed", detail: null };
+  if (
+    phase === "install" &&
+    /^preview_install_(?:lockfile_(?:outdated|update_failed|update_refused)|timeout)$/u.test(
+      message,
+    )
+  )
+    return {
+      code: "startup_install_failed",
+      detail: { rule: message.slice("preview_install_".length) },
+    };
+  if (message === "preview_framework_not_ready")
+    return { code: "startup_server_not_ready", detail: null };
+  if (message === "preview_framework_failed")
+    return { code: "startup_server_exited", detail: null };
+  switch (phase) {
+    case "admission":
+      return message === "preview_scope_unavailable"
+        ? { code: "admission_scope", detail: null }
+        : null;
+    case "source":
+    case "apply":
+      return { code: "source_unavailable", detail: null };
+    case "backup":
+    case "restore":
+      return { code: "backup_recovery", detail: null };
+    case "install":
+      return { code: "startup_install_failed", detail: null };
+    default:
+      return { code: "startup_failed", detail: null };
+  }
+}
+
 export interface PreviewSessionDriver {
   running(): boolean;
   ensureUsageAuthority(): Promise<string>;
@@ -163,6 +275,7 @@ export class PreviewSessionController {
   private async guest<T>(
     operation: AbortController,
     run: (signal: AbortSignal) => Promise<T>,
+    timeoutFailure?: string,
   ): Promise<T> {
     this.assertActive(operation);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -171,6 +284,7 @@ export class PreviewSessionController {
       rejectAbort = () => reject(new Error("preview_operation_cancelled"));
       operation.signal.addEventListener("abort", rejectAbort, { once: true });
       timer = setTimeout(() => {
+        if (timeoutFailure) reject(new Error(timeoutFailure));
         void this.abortRun().catch(() => undefined);
       }, GUEST_WAIT_MS);
     });
@@ -235,6 +349,7 @@ export class PreviewSessionController {
       ...state,
       phase,
       failure: null,
+      failureCode: null,
       failedAt: null,
     });
   }
@@ -246,6 +361,7 @@ export class PreviewSessionController {
   private async recordApplied(
     fence: PreviewRuntimeFence,
     source: SourceVersion,
+    database: PreviewSourceDatabase,
     operation: AbortController,
   ): Promise<PreviewRuntimeRecord> {
     let current = await this.current(fence);
@@ -264,6 +380,7 @@ export class PreviewSessionController {
           ...fence,
           expectedRowVersion: current.rowVersion,
           source,
+          database,
         });
         this.assertActive(operation);
         return result;
@@ -305,7 +422,8 @@ export class PreviewSessionController {
   ): Promise<number | undefined> {
     let record = await this.current(fence);
     for (;;) {
-      const expiry = Date.parse(record.lastActivityAt) + 30 * 24 * 60 * 60 * 1000;
+      // A checkpoint lives exactly as long as its preview.
+      const expiry = Date.parse(record.expiresAt);
       try {
         this.assertActive(operation);
         await this.ports.core.recordBackup({
@@ -355,6 +473,14 @@ export class PreviewSessionController {
       candidates.push(this.now() + 2_000);
     const backup = await this.ports.backups.current(this.now()).catch(() => null);
     if (backup) candidates.push(backup.expiresAt);
+    // The deadline stops a running VM without waiting for the cleanup sweep.
+    const expiresAt = await this.ports.storage.get<number>(EXPIRY_KEY);
+    if (
+      typeof expiresAt === "number" &&
+      expiresAt > this.now() &&
+      (run || state.state === "starting" || state.state === "ready")
+    )
+      candidates.push(expiresAt);
     if (candidates.length)
       await this.ports.storage.setAlarm(Math.max(this.now() + 1, Math.min(...candidates)));
     else await this.ports.storage.deleteAlarm();
@@ -469,6 +595,8 @@ export class PreviewSessionController {
   public async wake(fence: PreviewRuntimeFence, publicOrigin: string): Promise<void> {
     this.publicOrigin = publicOrigin;
     let failurePhase: SessionState["phase"] = "admission";
+    let installTimedOut = false;
+    let failureSequence: number | null = null;
     try {
       return await this.serial(async () => {
         await this.recoverIntent();
@@ -481,6 +609,8 @@ export class PreviewSessionController {
           fence = { ...fence, runtimeGeneration: recovered.runtimeGeneration };
         let state = await this.state();
         let current = await this.current(fence);
+        // An actor that ran before the deadline existed learns it on its next wake.
+        await this.ports.storage.put(EXPIRY_KEY, Date.parse(current.expiresAt));
         if (
           state.state === "ready" &&
           this.ports.driver.running() &&
@@ -495,6 +625,8 @@ export class PreviewSessionController {
           await this.stopRun();
           current = await this.current(fence);
         }
+        failureSequence = current.targetSource?.sequence ?? null;
+        await this.ports.storage.put(EXPIRY_KEY, Date.parse(current.expiresAt));
         const operation = this.beginOperation();
         try {
           if (!current.targetSource) throw new Error("preview_source_unavailable");
@@ -580,6 +712,8 @@ export class PreviewSessionController {
               backup = null;
               from = null;
             }
+            if (source.inspection.frameworkPlan.auth.provider === "omh-native")
+              failurePhase = "native_auth";
             await this.ports.driver.ensurePrepared(runtimeFence, source);
             failurePhase = "container";
             await this.phase("container", operation);
@@ -617,11 +751,15 @@ export class PreviewSessionController {
                 signal,
               ),
             );
-            current = await this.recordApplied(runtimeFence, source.to, operation);
+            current = await this.recordApplied(runtimeFence, source.to, source.database, operation);
             if (!backup || source.dependenciesChanged) {
               failurePhase = "install";
               await this.phase("install", operation);
-              await this.guest(operation, (signal) => this.ports.driver.install(source, signal));
+              await this.guest(
+                operation,
+                (signal) => this.ports.driver.install(source, signal),
+                "preview_install_timeout",
+              );
               failurePhase = "backup";
               await this.phase("backup", operation);
               await this.guest(operation, () =>
@@ -665,7 +803,12 @@ export class PreviewSessionController {
             if (current.targetSource && current.targetSource.sequence > source.to.sequence)
               this.ports.waitUntil(this.synchronize());
           } catch (error) {
-            await this.stopRun().catch(() => undefined);
+            installTimedOut =
+              failurePhase === "install" &&
+              error instanceof Error &&
+              error.message === "preview_install_timeout";
+            if (installTimedOut) void this.abortRun().catch(() => undefined);
+            else await this.stopRun().catch(() => undefined);
             throw error;
           }
         } finally {
@@ -673,27 +816,38 @@ export class PreviewSessionController {
         }
       });
     } catch (error) {
-      const failure: SessionState["failure"] =
-        error instanceof Error && error.message === "preview_native_preparing"
-          ? "native_preparing"
-          : failurePhase === "admission"
-            ? "admission"
-            : failurePhase === "source" || failurePhase === "apply"
-              ? "source"
-              : failurePhase === "backup" || failurePhase === "restore"
-                ? "backup"
-                : "startup";
-      const state = await this.state();
-      if (
-        state.state !== "ready" &&
-        !(error instanceof Error && error.message === "preview_operation_cancelled")
-      )
-        await this.ports.storage.put(SESSION_KEY, {
-          ...state,
-          phase: "failed",
-          failure,
-          failedAt: failurePhase,
-        });
+      try {
+        const failure = classifyWakeFailure(failurePhase, error);
+        const state = await this.state();
+        if (
+          state.state !== "ready" &&
+          !(error instanceof Error && error.message === "preview_operation_cancelled")
+        ) {
+          const typed = classifyPreviewFailure(failurePhase, error);
+          await this.ports.storage.put(SESSION_KEY, {
+            ...state,
+            phase: "failed",
+            failure,
+            failedAt: failurePhase,
+            failureCode: typed?.code ?? null,
+          });
+          // Core, not the actor's private storage, is what the tools read; best effort, the next start retries.
+          if (typed)
+            try {
+              await this.ports.core.recordFailure({
+                ...(failurePhase === "admission" ? fence : (state.fence ?? fence)),
+                code: typed.code,
+                detail: typed.detail,
+                sourceSequence: failureSequence,
+              });
+            } catch {
+              /* The recorded failure is a courtesy; the original error still reaches the caller. */
+            }
+        }
+      } finally {
+        // Persist the install deadline even when native teardown is slow.
+        if (installTimedOut) this.ports.waitUntil(this.stopRun().catch(() => undefined));
+      }
       throw error;
     }
   }
@@ -707,12 +861,13 @@ export class PreviewSessionController {
     if (selected.state !== "ready" || !selected.fence) return;
     const now = this.now();
     const current = await this.current(selected.fence);
+    if ((await this.ports.storage.get(EXPIRY_KEY)) === undefined)
+      await this.ports.storage.put(EXPIRY_KEY, Date.parse(current.expiresAt));
     await this.ports.core.renewActivity({
       ...selected.fence,
       expectedRowVersion: current.rowVersion,
       occurredAt: new Date(now).toISOString(),
     });
-    await this.ports.backups.renew(now, async () => undefined);
     await this.ports.storage.put(SESSION_KEY, { ...selected, lastActivityAt: now });
     await this.arm();
   }
@@ -768,6 +923,19 @@ export class PreviewSessionController {
               latest.targetSource.sourceGeneration === target.sourceGeneration
             )
               continue;
+            // A refused save must be visible while the previous version keeps running.
+            const typed = classifyPreviewFailure("source", error);
+            if (typed)
+              try {
+                await this.ports.core.recordFailure({
+                  ...fence,
+                  code: typed.code,
+                  detail: typed.detail,
+                  sourceSequence: target.sequence,
+                });
+              } catch {
+                /* The original error still reaches the caller. */
+              }
             throw error;
           }
           if (
@@ -780,13 +948,33 @@ export class PreviewSessionController {
             await this.stopRun();
             break;
           }
-          await this.ports.driver.ensurePrepared(fence, source);
+          try {
+            await this.ports.driver.ensurePrepared(fence, source);
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              isNativeAuthPolicyFailure(error.message) &&
+              source.inspection.frameworkPlan.auth.provider === "omh-native"
+            ) {
+              this.assertActive(operation);
+              // Block the old revision while stopRun closes the run. A later wake can resume the stop.
+              await this.ports.storage.put(SESSION_KEY, {
+                ...state,
+                state: "starting",
+                phase: "failed",
+                failedAt: "native_auth",
+                failure: error.message,
+              } satisfies SessionState);
+              await this.stopRun();
+            }
+            throw error;
+          }
           try {
             await this.guest(operation, (signal) =>
               applySourceDelta(source, applied, this.writer(signal), true),
             );
             // This acknowledges delivery of the accepted event, not the VM's executing code.
-            const latest = await this.recordApplied(fence, target, operation);
+            const latest = await this.recordApplied(fence, target, source.database, operation);
             state = {
               ...state,
               applied: target,
@@ -951,12 +1139,21 @@ export class PreviewSessionController {
       await this.serial(() => this.stopRun(stoppedAt));
     });
     const state = await this.state();
-    if (state.state === "ready" && !this.ports.driver.running()) {
+    if (
+      (state.state === "ready" && !this.ports.driver.running()) ||
+      (state.state === "starting" && isNativeAuthPolicyFailure(state.failure))
+    ) {
       const stoppedAt = await this.abortRun();
       await this.serial(() => this.stopRun(stoppedAt));
       return { synchronization: this.queue };
     }
-    if (state.state === "ready" && this.now() >= state.lastActivityAt + IDLE_MS) {
+    const expiresAt = await this.ports.storage.get<number>(EXPIRY_KEY);
+    if (
+      (state.state === "ready" && this.now() >= state.lastActivityAt + IDLE_MS) ||
+      ((state.state === "ready" || state.state === "starting") &&
+        typeof expiresAt === "number" &&
+        this.now() >= expiresAt)
+    ) {
       const stoppedAt = await this.abortRun();
       await this.serial(() => this.stopRun(stoppedAt));
     }

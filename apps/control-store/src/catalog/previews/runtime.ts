@@ -5,6 +5,7 @@ import type {
 } from "@ohmyhost/contracts/previews";
 import { readDatabaseManagementRuntimeBinding } from "../database/management.js";
 import { guard } from "../../guards.js";
+import { storedTimestamp } from "../../timestamps.js";
 import type { CatalogContext } from "../common.js";
 import { hexBytes, newUlid, publicTimestamp, routeOrganization, ulid, instant } from "../common.js";
 import { runtimeDecisionFromResults, runtimeDecisionStatements } from "../credit/decision.js";
@@ -13,6 +14,8 @@ import {
   LIVE_ROW,
   LIVE_SOURCE,
   backup,
+  failureCode,
+  failureDetail,
   fail,
   nowOf,
   rowById,
@@ -20,6 +23,7 @@ import {
   previewAuthorityFingerprint,
   runtimeGuard,
   runtimeRecord,
+  sourceDatabase,
   sourceVersion,
   type PreviewRow,
 } from "./common.js";
@@ -33,6 +37,8 @@ const stateInput = runtimeFence.extend({
 const appliedInput = runtimeFence.extend({
   expectedRowVersion: z.number().int().positive().safe(),
   source: sourceVersion,
+  // A runtime older than the database state sends none: the applied database is then unknown, never assumed ready.
+  database: sourceDatabase.optional(),
 });
 const backupInput = runtimeFence.extend({
   expectedRowVersion: z.number().int().positive().safe(),
@@ -42,6 +48,13 @@ const activityInput = runtimeFence.extend({
   expectedRowVersion: z.number().int().positive().safe(),
   occurredAt: instant,
 });
+const failureInput = runtimeFence.extend({
+  code: failureCode,
+  detail: failureDetail.nullable(),
+  sourceSequence: z.number().int().positive().safe().nullable(),
+});
+const CLEAR_FAILURE =
+  "failure_code=NULL,failure_detail=NULL,failure_source_sequence=NULL,failed_at=NULL";
 const sourceInput = z.strictObject({
   previewId: ulid,
   runtimeGeneration: z.number().int().positive().safe(),
@@ -142,7 +155,7 @@ export async function recordPreviewState(context: CatalogContext, raw: unknown) 
     runtimeGuard(db, row, now, true),
     db
       .prepare(
-        `UPDATE project_previews SET state=?2,row_version=row_version+1,updated_at=?3 WHERE preview_id=?1 ${noOpen}`,
+        `UPDATE project_previews SET state=?2,${i.state === "ready" ? `${CLEAR_FAILURE},` : ""}row_version=row_version+1,updated_at=?3 WHERE preview_id=?1 ${noOpen}`,
       )
       .bind(i.previewId, i.state, now),
   ]);
@@ -164,7 +177,18 @@ export async function recordPreviewAppliedSource(context: CatalogContext, raw: u
       row["applied_commit"] !== i.source.commitSha
     )
       fail("source_conflict");
-    return runtimeRecord(row);
+    // A source applied before its database was recorded (an older runtime) gets it when the runtime applies it again.
+    if (row["applied_database"] != null || i.database === undefined) return runtimeRecord(row);
+    const results = await db.batch([
+      runtimeGuard(db, row, now, true),
+      db
+        .prepare(
+          "UPDATE project_previews SET applied_database=?2,row_version=row_version+1,updated_at=?3 WHERE preview_id=?1 AND applied_database IS NULL",
+        )
+        .bind(i.previewId, JSON.stringify(i.database), now),
+    ]);
+    if (results[1]?.meta.changes !== 1) fail("source_conflict");
+    return updated(context, i.previewId);
   }
   if (
     i.source.sequence > target ||
@@ -176,7 +200,7 @@ export async function recordPreviewAppliedSource(context: CatalogContext, raw: u
     runtimeGuard(db, row, now, true),
     db
       .prepare(
-        `UPDATE project_previews SET applied_connection_id=?2,applied_generation=?3,applied_sequence=?4,applied_commit=?5,row_version=row_version+1,updated_at=?6
+        `UPDATE project_previews SET applied_connection_id=?2,applied_generation=?3,applied_sequence=?4,applied_commit=?5,applied_database=?7,row_version=row_version+1,updated_at=?6
  WHERE preview_id=?1 AND EXISTS(SELECT 1 FROM project_preview_source_events e WHERE e.organization_id=project_previews.organization_id AND e.project_id=project_previews.project_id AND e.source_connection_id=?2 AND e.source_generation=?3 AND e.sequence=?4 AND e.commit_sha=?5)`,
       )
       .bind(
@@ -186,6 +210,7 @@ export async function recordPreviewAppliedSource(context: CatalogContext, raw: u
         i.source.sequence,
         i.source.commitSha,
         now,
+        i.database === undefined ? null : JSON.stringify(i.database),
       ),
   ]);
   if (results[1]?.meta.changes !== 1) fail("source_conflict");
@@ -205,12 +230,14 @@ export async function recordPreviewBackup(context: CatalogContext, raw: unknown)
       row["applied_commit"] !== s.commitSha
     )
       fail("backup_source_conflict");
-    const expiry = new Date(
-      Date.parse(String(row["last_activity_at"])) + 30 * 86400000,
-    ).toISOString();
-    if (Date.parse(i.backup.expiresAt) !== Date.parse(expiry)) fail("backup_expiry_conflict");
   }
   const b = i.backup;
+  // A checkpoint is deleted with its preview: a longer expiry (an older runtime sends 30 days) is cut to the deadline.
+  const deadline = String(row["expires_at"]);
+  const expiresAt =
+    b === null || Date.parse(b.expiresAt) >= Date.parse(deadline)
+      ? deadline
+      : storedTimestamp(b.expiresAt);
   await db.batch([
     runtimeGuard(db, row, now, true),
     ...(row["backup_handle"] !== null && row["backup_handle"] !== b?.handle
@@ -229,7 +256,7 @@ export async function recordPreviewBackup(context: CatalogContext, raw: unknown)
       .bind(
         i.previewId,
         b?.handle ?? null,
-        b?.expiresAt ?? null,
+        b === null ? null : expiresAt,
         b?.source.sourceConnectionId ?? null,
         b?.source.sourceGeneration ?? null,
         b?.source.sequence ?? null,
@@ -246,14 +273,13 @@ export async function renewPreviewActivity(context: CatalogContext, raw: unknown
     row = await mutable(context, i, i.expectedRowVersion);
   if (Date.parse(i.occurredAt) > Date.parse(now)) fail("activity_time_invalid");
   if (i.occurredAt <= String(row["last_activity_at"])) return runtimeRecord(row);
-  const expires = new Date(Date.parse(i.occurredAt) + 30 * 86400000).toISOString();
   await db.batch([
     runtimeGuard(db, row, now, true),
     db
       .prepare(
-        "UPDATE project_previews SET last_activity_at=?2,backup_expires_at=CASE WHEN backup_handle IS NULL THEN NULL ELSE ?3 END,row_version=row_version+1,updated_at=?4 WHERE preview_id=?1",
+        "UPDATE project_previews SET last_activity_at=?2,row_version=row_version+1,updated_at=?3 WHERE preview_id=?1",
       )
-      .bind(i.previewId, i.occurredAt, expires, now),
+      .bind(i.previewId, i.occurredAt, now),
   ]);
   return updated(context, i.previewId);
 }
@@ -534,6 +560,45 @@ export async function recordPreviewStopped(context: CatalogContext, raw: unknown
         "UPDATE project_previews SET state=CASE WHEN state='starting' THEN 'cold' ELSE 'sleeping' END,row_version=row_version+1,updated_at=?4 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='none' AND state IN ('starting','ready')",
       )
       .bind(i.previewId, i.runtimeGeneration, i.tokenGeneration, now),
+  ]);
+  return updated(context, i.previewId);
+}
+
+/** The actor tells Core why its start attempt failed; it settles even after authority is lost. */
+export async function recordPreviewFailure(context: CatalogContext, raw: unknown) {
+  const i = failureInput.parse(raw),
+    now = nowOf(i),
+    db = context.directory;
+  const row = await rowById(db, i.previewId);
+  if (
+    !row ||
+    Number(row["runtime_generation"]) !== i.runtimeGeneration ||
+    Number(row["token_generation"]) !== i.tokenGeneration ||
+    row["retirement"] !== "none"
+  )
+    fail("version_conflict");
+  await routeOrganization(context, String(row["organization_id"]));
+  const detail = i.detail === null ? null : JSON.stringify(i.detail);
+  await db.batch([
+    guard(
+      db,
+      "precondition_changed",
+      "NOT EXISTS(SELECT 1 FROM project_previews WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='none')",
+      [i.previewId, i.runtimeGeneration, i.tokenGeneration],
+    ),
+    db
+      .prepare(
+        "UPDATE project_previews SET failure_code=?4,failure_detail=?5,failure_source_sequence=?6,failed_at=?7,row_version=row_version+1,updated_at=?7 WHERE preview_id=?1 AND runtime_generation=?2 AND token_generation=?3 AND retirement='none'",
+      )
+      .bind(
+        i.previewId,
+        i.runtimeGeneration,
+        i.tokenGeneration,
+        i.code,
+        detail,
+        i.sourceSequence,
+        now,
+      ),
   ]);
   return updated(context, i.previewId);
 }

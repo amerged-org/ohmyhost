@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   createPrivateDatabaseClient,
+  DATABASE_CLIENT_LIMITS,
   type CustomerDatabaseJson,
   type CustomerDatabaseRlsTransaction,
 } from "./database.js";
@@ -122,6 +123,11 @@ describe("private customer database client", () => {
     await expect(database.withRls(null, (tx) => tx.query(statement))).rejects.toMatchObject({
       code: "23505",
     });
+    query.mockResolvedValueOnce({ type: "ohmyhost.database-error/v1", sqlstate: "OH001" });
+    await expect(database.withRls(null, (tx) => tx.query(statement))).rejects.toMatchObject({
+      code: "guest_database_limit_exceeded",
+      retryable: false,
+    });
     const held = Promise.withResolvers<unknown>();
     query.mockImplementationOnce(() => held.promise);
     const cleanupCount = close.mock.calls.length;
@@ -230,6 +236,29 @@ describe("private customer database client", () => {
     ]);
     expect(JSON.stringify(database)).not.toContain("must-not-leak");
     expect(Object.isFrozen(database)).toBe(true);
+  });
+
+  it("fails as unavailable after 30 seconds when the binding never answers", async () => {
+    const never = () => new Promise<never>(() => {});
+    const database = createPrivateDatabaseClient({
+      query: never,
+      transaction: never,
+      open: never,
+      openRls: never,
+    } as never);
+    vi.useFakeTimers();
+    try {
+      const calls = [
+        database.query({ text: "select 1", values: [] }),
+        database.transaction([{ text: "select 1", values: [] }]),
+        database.withConnection(async () => 1),
+        database.withRls(null, async () => 1),
+      ].map((call) => expect(call).rejects.toMatchObject({ code: "database_unavailable" }));
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.all(calls);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("holds one connection for a read-decide-write and always releases it", async () => {
@@ -649,5 +678,61 @@ describe("private customer database client", () => {
         code: "database_response_invalid",
       });
     }
+  });
+
+  it("exports DATABASE_CLIENT_LIMITS and names exceeded limits and HTTP 400/413 query rejections", async () => {
+    expect(DATABASE_CLIENT_LIMITS).toEqual({
+      maxQueryBytes: 64 * 1024,
+      maxParameters: 100,
+      maxParameterBytes: 1024 * 1024,
+      maxJsonParameterBytes: 64 * 1024,
+      maxKeyBytes: 128,
+      maxTransactionQueries: 25,
+      maxResultRows: 1_000,
+      maxResultNodes: 10_000,
+      maxResultBytes: 1024 * 1024,
+      maxValueDepth: 8,
+    });
+    expect(Object.isFrozen(DATABASE_CLIENT_LIMITS)).toBe(true);
+    const query = vi.fn();
+    const database = createPrivateDatabaseClient({ query, transaction: vi.fn() });
+    await expect(
+      database.query({ text: "select 1", values: new Array(101).fill(1) }),
+    ).rejects.toThrow(/maxParameters \(100\)/u);
+    await expect(
+      database.query({ text: "select " + "a".repeat(64 * 1024), values: [] }),
+    ).rejects.toThrow(/maxQueryBytes \(65536\)/u);
+    await expect(
+      database.query({ text: "select $1::jsonb", values: [{ note: "x".repeat(65_536) }] }),
+    ).rejects.toThrow(/maxJsonParameterBytes \(65536\)/u);
+    await expect(
+      database.transaction(new Array(26).fill({ text: "select 1", values: [] })),
+    ).rejects.toThrow(/maxTransactionQueries \(25\)/u);
+    query.mockResolvedValueOnce({
+      type: "ohmyhost.database-query-error/v1",
+      reason: "payload_too_large",
+    });
+    await expect(database.query({ text: "select 1", values: [] })).rejects.toMatchObject({
+      code: "database_query_invalid",
+      retryable: false,
+      message: expect.stringContaining("HTTP 413"),
+    });
+    query.mockResolvedValueOnce({
+      type: "ohmyhost.database-query-error/v1",
+      reason: "query_invalid",
+    });
+    await expect(database.query({ text: "select 1", values: [] })).rejects.toMatchObject({
+      code: "database_query_invalid",
+      retryable: false,
+      message: expect.stringContaining("HTTP 400"),
+    });
+    query.mockResolvedValueOnce({
+      type: "ohmyhost.database-query-error/v1",
+      reason: "forged_reason",
+    });
+    await expect(database.query({ text: "select 1", values: [] })).rejects.toMatchObject({
+      code: "database_response_invalid",
+      retryable: false,
+    });
   });
 });

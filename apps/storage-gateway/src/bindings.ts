@@ -61,6 +61,7 @@ export function requireStorageGatewayBindings(value: unknown): StorageGatewayBin
     "CONTROL_CORE_DATABASE_ID",
     "STORAGE_GATEWAY_RUNTIME",
     "STORAGE_DATA_RUNTIME",
+    "JOB_INPUT_AUTHORITY",
   ]);
   if (names.some((k) => !allowed.has(k)))
     throw new StorageGatewayReadinessError("binding inventory");

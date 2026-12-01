@@ -21,6 +21,27 @@ export const OBSERVABLE_CLAIM_SQL = `SELECT 1 FROM product_provider_mutation_cla
 /** The accepted provider mutation claim. Parameters: ?1 organization, ?2 project, ?3 physical environment, ?4 operation, ?5 claim. */
 export const CLAIM_SQL = OBSERVABLE_CLAIM_SQL;
 
+/**
+ * The running database migration job of the physical environment: its own operation id is its claim id, its lease is
+ * unexpired (execution time, never a caller clock), and the owner, epoch, lifecycle and the environment's data
+ * assignment are the ones it was accepted under. Same parameters as `CLAIM_SQL`.
+ */
+export const MIGRATION_AUTHORITY_SQL = `SELECT 1 FROM pgcf_database_migrations j
+  JOIN projects p ON p.organization_id=j.organization_id AND p.project_id=j.project_id
+  JOIN operations op ON op.organization_id=j.organization_id AND op.project_id=j.project_id AND op.operation_id=j.operation_id
+ WHERE j.organization_id=?1 AND j.project_id=?2 AND j.data_environment_id=?3 AND j.operation_id=?4 AND j.operation_id=?5
+   AND j.completed_at IS NULL AND j.claim_expires_at>(strftime('%Y-%m-%dT%H:%M:%f','now')||'000Z')
+   AND j.accepted_lifecycle_version=p.lifecycle_version AND j.billing_epoch_id=p.active_billing_epoch_id
+   AND p.owner_state='active' AND p.lifecycle_state='active' AND op.state='running' AND op.billing_epoch_id=j.billing_epoch_id
+   AND EXISTS(SELECT 1 FROM environments e WHERE e.organization_id=j.organization_id AND e.project_id=j.project_id AND e.environment_id=j.environment_id AND e.name IN('dev','prod')
+     AND ${currentDataEnvironment("e.organization_id", "e.project_id", "e.environment_id")}=j.data_environment_id)`;
+
+/**
+ * The accepted deployment claim or the running migration job. Only the steps that place and register a database use
+ * it; deletion, resizing and every other provider step keep requiring the claim of a workflow or their own job.
+ */
+export const PLACEMENT_AUTHORITY_SQL = `${CLAIM_SQL} UNION ALL ${MIGRATION_AUTHORITY_SQL}`;
+
 export interface ClaimScope {
   readonly organizationId: string;
   readonly projectId: string;

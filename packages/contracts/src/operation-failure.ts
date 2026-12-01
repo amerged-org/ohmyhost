@@ -50,6 +50,14 @@ const failures = {
     "Read current compute and report this operation ID through feedback. Preserve existing data. After the provider problem is resolved, submit a new confirmed size change.",
   ],
 
+  database_migrate_failed: [
+    "The database migration files were not applied; none of the files of this request took effect.",
+    "Read error.migration.file and error.migration.reason. Preserve the database and keep applied files unchanged. Fix the pending migration using the function and trigger replacement rules at https://docs.ohmyho.st/migrations. Save the corrected source with source_changes and run database_migrate again with its commit_sha and a new idempotency key.",
+  ],
+  database_migrate_unavailable: [
+    "The database could not be created or migrated in time; nothing from this request was left half applied.",
+    "Call database_migrate again with the same commit_sha and a new idempotency key: files that were applied are skipped. If it fails again, report this operation ID through feedback.",
+  ],
   recovery_dispatch_failed: [
     "The export executor could not confirm completion after bounded delivery attempts.",
     "Report the export operation ID through feedback. Check the original status before requesting another export after next_request_at.",
@@ -104,7 +112,7 @@ const failures = {
   ],
   database_migration_failed: [
     "The database migrations were not applied; none of this deployment's new migration files took effect.",
-    "Read the DATABASE_MIGRATION_FAILED item in 'ohmyhost deployment logs --project PROJECT_ULID --deployment DEPLOYMENT_ULID --json' (next page: --cursor <next_cursor>) and fix what it names; run 'ohmyhost init --dry-run --json' for migration_sql_not_admitted. Keep applied files unchanged, give new files later timestamps, and add to existing tables only nullable columns without default and non-unique indexes. Save or push the corrected version and plan its commit; never reset the database.",
+    "Read error.migration.file and error.migration.reason. Run 'ohmyhost deployment logs --project PROJECT_ULID --deployment DEPLOYMENT_ULID --json' for the diagnostic. Preserve the database and keep applied files unchanged. Fix the pending migration using https://docs.ohmyho.st/migrations. Run 'ohmyhost init --dry-run --json', then save or push the corrected source and plan its commit.",
   ],
   runtime_candidate_failed: [
     "The deployed candidate failed its runtime checks.",
@@ -114,9 +122,13 @@ const failures = {
     "The runtime refused to load the built Worker.",
     "The built Worker could not be loaded: top-level code throws or calls fetch, timers or random values outside a handler, an import cannot be resolved, a Worker module such as src/ohmyhost/companion.ts has no default export, or the bundle is too large. Fix that, save or push the corrected version and plan its commit; replaying this operation cannot pass. If none of this applies, report the operation ID through feedback.",
   ],
+  native_auth_launch_unavailable: [
+    "Native Auth rollout access is unavailable for this project.",
+    "Ask ohmyho.st support to check Native Auth rollout access for this workspace and project. Once access is enabled, plan the saved commit again. Then check the project’s Paid access, verified sender and approved application origin.",
+  ],
   storage_jurisdiction_conflict: [
     "storage.jurisdiction must match the project's recorded storage jurisdiction.",
-    "Read 'Storage jurisdiction' in 'ohmyhost project context --project ULID --json' and set storage.jurisdiction in ohmyhost.yaml to that recorded value (us or eu). Existing R2 buckets and reservations keep their jurisdiction after a project-region migration; only new storage without a recorded bucket uses the project region. If context reports unavailable, report the request ID through feedback rather than guessing. Save or push the corrected version and plan its commit; for promotion, deploy it to Dev and promote again. Do not delete or recreate the project to move files.",
+    "Run 'ohmyhost project context --project ULID --json'. Set storage.jurisdiction in ohmyhost.yaml to its recorded value (us or eu). Existing buckets and reservations keep their jurisdiction after a project-region migration. New storage without a recorded bucket uses the project region. If the value is unavailable, report the request ID through feedback. Save or push the correction and plan its commit. For promotion, deploy it to Dev and promote again. Keep the existing project and files.",
   ],
   provider_state_absent: [
     "Reconciliation confirmed that the required deployment resources are absent.",
@@ -143,8 +155,8 @@ const failures = {
     "Run 'ohmyhost project handle check --handle NAME --json' or MCP project_handle_check, choose a handle that is still free, then submit the rename again with the current ETag and a new idempotency key. Replaying this terminal operation cannot take the handle.",
   ],
   managed_source_dispatch_failed: [
-    "The managed source change could not be dispatched for processing, so it was ended.",
-    "Read the current source to confirm it did not change, then submit the change again with a new idempotency key.",
+    "The managed source change was uploaded and sealed, but processing it did not finish after repeated attempts (the processing time limit or a service error), so it was ended and nothing was committed.",
+    "Read the current source to confirm it did not change, then submit the change again with a new idempotency key. If it fails again, report this operation id to support.",
   ],
 } as const;
 
@@ -221,14 +233,43 @@ export function parseMigrationFailureDiagnostic(value: unknown): MigrationFailur
   });
 }
 
+export const operationReconciliationCauses = {
+  PROVIDER_OBSERVATION_UNCERTAIN: {
+    failing_step: "provider_verification",
+    cause: "provider_observation_uncertain",
+  },
+  PHYSICAL_WORKFLOW_TERMINAL: { failing_step: "workflow_execution", cause: "workflow_ended" },
+  DELIVERY_UNCONFIRMED: { failing_step: "dispatch", cause: "delivery_unconfirmed" },
+} as const;
+
 export interface OperationReconciliationObservation {
   readonly state: "required" | "pending";
   readonly attempt_id: string | null;
   readonly observed_at: string;
+  readonly recovery?: {
+    readonly failing_step:
+      | "provider_verification"
+      | "workflow_execution"
+      | "dispatch"
+      | "workflow_recovery";
+    readonly cause:
+      | "provider_observation_uncertain"
+      | "workflow_ended"
+      | "delivery_unconfirmed"
+      | "unknown";
+    readonly can_reconcile: boolean;
+  };
 }
 
-export interface PublicOperationReconciliation extends OperationReconciliationObservation {
+export interface PublicOperationReconciliation
+  extends Omit<OperationReconciliationObservation, "recovery"> {
   readonly suggested_action: string;
+  readonly code?: "reconciliation_required";
+  readonly failing_step?: NonNullable<
+    OperationReconciliationObservation["recovery"]
+  >["failing_step"];
+  readonly cause?: NonNullable<OperationReconciliationObservation["recovery"]>["cause"];
+  readonly can_reconcile?: boolean;
 }
 
 /** Reconciliation is an observation, not a terminal operation event or provider error. */
@@ -238,21 +279,73 @@ export function publicOperationReconciliation(
   if (
     !["required", "pending"].includes(observation.state) ||
     !Number.isFinite(Date.parse(observation.observed_at)) ||
+    new Date(observation.observed_at).toISOString() !== observation.observed_at ||
     (observation.state === "required"
       ? observation.attempt_id !== null
       : typeof observation.attempt_id !== "string" ||
         !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/u.test(observation.attempt_id))
   )
     throw new TypeError("Operation reconciliation observation is invalid");
+  const recovery = observation.state === "required" ? observation.recovery : undefined;
   return Object.freeze({
     state: observation.state,
     attempt_id: observation.attempt_id,
     observed_at: observation.observed_at,
+    ...(recovery === undefined ? {} : { code: "reconciliation_required" as const, ...recovery }),
     suggested_action:
       observation.state === "required"
-        ? "Confirm reconciliation of this same operation with POST /v1/operations/{operation_id}:reconcile; preserve its existing build, data and resources. Do not submit another deployment or data change."
+        ? recovery?.can_reconcile === false
+          ? "Submit feedback with this operation ID. Do not submit another deployment or data change."
+          : "Confirm reconciliation of this same operation with POST /v1/operations/{operation_id}:reconcile; preserve its existing build, data and resources. Do not submit another deployment or data change."
         : "Reconciliation is running. Poll this same operation after 60 seconds; do not start another reconciliation or deployment.",
   });
+}
+
+export function parsePublicOperationReconciliation(value: unknown): PublicOperationReconciliation {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new TypeError("Invalid reconciliation guidance");
+  const record = value as Record<string, unknown>;
+  const {
+    state,
+    attempt_id,
+    observed_at,
+    suggested_action,
+    code,
+    failing_step,
+    cause,
+    can_reconcile,
+  } = record;
+  const hasRecovery = code !== undefined;
+  if (
+    Object.keys(record).sort().join(",") !==
+      (hasRecovery
+        ? "attempt_id,can_reconcile,cause,code,failing_step,observed_at,state,suggested_action"
+        : "attempt_id,observed_at,state,suggested_action") ||
+    (state !== "required" && state !== "pending") ||
+    typeof observed_at !== "string" ||
+    (attempt_id !== null && typeof attempt_id !== "string") ||
+    (hasRecovery &&
+      (state !== "required" ||
+        code !== "reconciliation_required" ||
+        typeof can_reconcile !== "boolean" ||
+        ![
+          ...Object.values(operationReconciliationCauses),
+          { failing_step: "workflow_recovery", cause: "unknown" },
+        ].some((known) => known.failing_step === failing_step && known.cause === cause)))
+  )
+    throw new TypeError("Invalid reconciliation guidance");
+  const recovery = hasRecovery
+    ? ({ failing_step, cause, can_reconcile } as OperationReconciliationObservation["recovery"])
+    : undefined;
+  const parsed = publicOperationReconciliation({
+    state,
+    attempt_id,
+    observed_at,
+    ...(recovery === undefined ? {} : { recovery }),
+  });
+  if (parsed.suggested_action !== suggested_action)
+    throw new TypeError("Invalid reconciliation guidance");
+  return parsed;
 }
 
 /**
@@ -271,7 +364,9 @@ export function publicOperationFailure(
   const detail =
     code === "auto_deploy_plan_rejected" ? frameworkConversionDetail(diagnostic) : null;
   const migration =
-    code === "database_migration_failed" ? parseMigrationFailureDiagnostic(diagnostic) : null;
+    code === "database_migration_failed" || code === "database_migrate_failed"
+      ? parseMigrationFailureDiagnostic(diagnostic)
+      : null;
   return Object.freeze({
     code,
     message,

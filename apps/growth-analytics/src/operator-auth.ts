@@ -1,7 +1,14 @@
 import type { OperatorPrincipal } from "./operator-routes.js";
 
 type AccessKey = JsonWebKey & { kid?: string; alg?: string };
-const cache = new Map<string, { until: number; keys: AccessKey[] }>();
+type CachedKeys = {
+  fetchedAt: number;
+  until: number;
+  keys: AccessKey[];
+  refresh?: Promise<AccessKey[]>;
+};
+const caches = new WeakMap<typeof fetch, Map<string, CachedKeys>>();
+const KEY_REFRESH_COOLDOWN_MS = 60_000;
 async function readKeys(response: Response): Promise<AccessKey[]> {
   if (!response.ok || !response.body) throw new Error("access keys unavailable");
   const reader = response.body.getReader(),
@@ -102,18 +109,36 @@ export async function verifyOperatorAccess(
         : c["aud"] === config.audience)
     )
       return null;
+    const fetchKeys = config.fetcher ?? fetch;
+    let cache = caches.get(fetchKeys);
+    if (!cache) {
+      cache = new Map<string, CachedKeys>();
+      caches.set(fetchKeys, cache);
+    }
     const cached = cache.get(config.issuer);
-    let keys =
-      config.fetcher === undefined && cached && cached.until > Date.now() ? cached.keys : null;
-    if (!keys || !keys.some((k) => k.kid === h["kid"])) {
-      keys = await readKeys(
-        await (config.fetcher ?? fetch)(`${config.issuer}/cdn-cgi/access/certs`, {
-          redirect: "error",
-          signal: AbortSignal.timeout(10000),
-        }),
-      );
-      if (config.fetcher === undefined)
-        cache.set(config.issuer, { until: Date.now() + 300000, keys });
+    const nowMs = Date.now();
+    let keys = cached && cached.until > nowMs ? cached.keys : [];
+    if (!keys.some((k) => k.kid === h["kid"])) {
+      if (cached?.refresh) {
+        keys = await cached.refresh;
+      } else {
+        if (cached && nowMs - cached.fetchedAt < KEY_REFRESH_COOLDOWN_MS) return null;
+        const entry: CachedKeys = { fetchedAt: nowMs, until: cached?.until ?? 0, keys };
+        entry.refresh = (async () => {
+          entry.keys = await readKeys(
+            await fetchKeys(`${config.issuer}/cdn-cgi/access/certs`, {
+              redirect: "error",
+              signal: AbortSignal.timeout(10000),
+            }),
+          );
+          entry.until = Date.now() + 300_000;
+          return entry.keys;
+        })().finally(() => {
+          delete entry.refresh;
+        });
+        cache.set(config.issuer, entry);
+        keys = await entry.refresh;
+      }
     }
     const jwk = keys.find(
       (k) =>

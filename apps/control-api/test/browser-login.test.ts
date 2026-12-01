@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import { createGrowthReporter, reportBrowserGrowth } from "../src/growth-events.js";
 import { handleBrowserLogin } from "../src/browser-login.js";
 import { openBrowserSession, closeBrowserSession } from "../src/browser-session.js";
+import { conversionPorts } from "../src/portal-conversions.js";
 import { PORTAL_CLIENT_RELEASE, PORTAL_SCRIPT } from "../src/generated-portal-assets.js";
 import { portalPrompt, renderPortalPage } from "../src/portal-page.js";
 import { redirectToPortalLogin } from "../src/portal-login-resume.js";
@@ -11,8 +12,12 @@ const origin = "https://app.ohmyho.st",
   org = "01M21T9VB6J0P0QWQJ4J3086ZH",
   project = "01M21T9VB6J0P0QWQJ4J3086ZJ",
   password = "test-only-portal-password-32-characters";
+/** A refused (or, with "throw", an unanswered) call on the token routes. */
+type KeyFault = { status: number; code?: string } | "throw";
 class LoginTransport {
   calls: Request[] = [];
+  keyFault: Partial<Record<string, KeyFault>> = {};
+  listReads = 0;
   tokenStatus = 200;
   identityStatus = 200;
   refreshes = 0;
@@ -49,12 +54,9 @@ class LoginTransport {
   keyNames = new Map<string, string>();
   loseNextKeyResponse = false;
   keyValue = "sk_portal_test_only_secret_123456789";
-  flag = { project_id: project, enabled: false, enabled_at: null as string | null };
-  flagRequired = false;
   paidUntil: string | null = null;
   budgetStatus = 200;
   devAccessStatus = 200;
-  flagStatus = 200;
   budget = {
     project_id: project,
     amount_micros: null as string | null,
@@ -107,6 +109,17 @@ class LoginTransport {
       );
     }
     expect(request.headers.get("authorization")).toBe("Bearer test-access-token");
+    if (request.method === "GET" && url.pathname === `/v1/organizations/${org}/user-api-keys`)
+      this.listReads++;
+    const fault = url.pathname.startsWith(`/v1/organizations/${org}/user-api-keys`)
+      ? this.keyFault[request.method]
+      : undefined;
+    if (fault === "throw") throw new TypeError("The token service did not answer.");
+    if (fault)
+      return Response.json(
+        { status: fault.status, ...(fault.code ? { code: fault.code } : {}) },
+        { status: fault.status },
+      );
     if (url.pathname === `/v1/organizations/${org}/user-api-keys`) {
       if (request.method === "GET")
         return Response.json({ data: this.userKeys, next_cursor: null });
@@ -230,21 +243,6 @@ class LoginTransport {
         organization_id: org,
         referral_url: `https://ohmyho.st/?r=ref-${org.toLowerCase()}`,
       });
-    if (url.pathname.endsWith("/powered-by-flag")) {
-      if (request.method === "PUT" && this.flagStatus !== 200)
-        return Response.json({ status: this.flagStatus }, { status: this.flagStatus });
-      if (request.method === "PUT") {
-        if (this.flagRequired)
-          return Response.json({ status: 409, code: "powered_by_flag_required" }, { status: 409 });
-        const { enabled } = (await request.json()) as { enabled: boolean };
-        this.flag = {
-          project_id: project,
-          enabled,
-          enabled_at: enabled ? "2026-09-13T12:00:00.000Z" : null,
-        };
-      }
-      return Response.json(this.flag);
-    }
     if (url.pathname.endsWith("/credit-budget")) {
       if (request.method === "PUT" && this.budgetStatus !== 200)
         return Response.json({ status: this.budgetStatus }, { status: this.budgetStatus });
@@ -390,7 +388,7 @@ it("resumes a protected form after login using only the browser's sealed link", 
     const location = saved?.headers.get("location") ?? "";
     const query = new URL(location, origin).search.slice(1);
     const setCookie = saved?.headers.get("set-cookie") ?? "";
-    expect(setCookie).toContain("Secure; HttpOnly; SameSite=Lax; Max-Age=600");
+    expect(setCookie).toContain("Secure; HttpOnly; SameSite=Lax; Max-Age=1800");
     expect(location + setCookie).not.toContain(handoff);
     const cookie = setCookie.split(";")[0] ?? "";
     const missing = await handleBrowserLogin(new Request(origin + location), d);
@@ -419,7 +417,7 @@ it("resumes a protected form after login using only the browser's sealed link", 
   const expired = await redirectToPortalLogin(
     new URL(paths[0] ?? "", origin),
     password,
-    now - 600000,
+    now - 1800000,
   );
   const expiredEntry = await handleBrowserLogin(
     new Request(origin + expired?.headers.get("location"), {
@@ -586,9 +584,6 @@ it("keeps the other projects on Projects and Usage while one project is deleting
             latest_operation: { state: "succeeded" },
             cleanup_state: "not_started",
           });
-        // The powered-by-flag read covers only active projects, so the deleting project answers 404.
-        if (url.pathname === `/v1/projects/${deleting}/powered-by-flag`)
-          return Response.json({ status: 404 }, { status: 404 });
         return t.fetch(request);
       },
     };
@@ -598,8 +593,6 @@ it("keeps the other projects on Projects and Usage while one project is deleting
   expect(overview?.status).toBe(200);
   expect(html).toContain("Old application");
   expect(html).toContain('class="account-badge">Deleting</span>');
-  expect(html).toContain(`id="flag-${project}"`);
-  expect(html).not.toContain(`id="flag-${deleting}"`);
   const usage = await handleBrowserLogin(
     new Request(origin + "/usage", { headers: { cookie, accept: "text/markdown" } }),
     d,
@@ -610,7 +603,7 @@ it("keeps the other projects on Projects and Usage while one project is deleting
   expect(markdown).toContain("Used: 123.4 credits; limit: none; mode: continue");
 });
 
-it("lets the owner show the powered-by flag and explains why a Free domain keeps it", async () => {
+it("has no powered-by flag control in the portal; the flag lives in the API, CLI and MCP", async () => {
   const t = new LoginTransport(),
     d = config(t);
   const { cookie } = await login(d);
@@ -621,30 +614,18 @@ it("lets the owner show the powered-by flag and explains why a Free domain keeps
         d,
       )
     )?.text()) ?? "";
-  expect(await card()).toContain("Show ohmyho.st flag</button>");
+  const html = await card();
+  expect(html).not.toContain("ohmyho.st flag");
+  expect(html).not.toContain('action="/flag"');
+  expect(html).not.toContain("adds 250 credits");
   // The account menu ends with the workspace's referral link as a one-click copy chip.
-  expect(await card()).toContain(
+  expect(html).toContain(
     `<input type="hidden" id="referral-link" value="https://ohmyho.st/?r=ref-${org.toLowerCase()}"><button type="button" class="referral-chip" data-copy-target="referral-link" data-copy-feedback="icon"`,
   );
-  expect(await card()).toContain("<span>Refer and earn</span>");
-  expect(await card()).toContain("adds 250 credits");
-  const shown = await post(d, cookie, "/flag", {
-    project,
-    cursor: "next-page",
-    enabled: "true",
-    request_key: "portal-flag",
-  });
-  expect(shown?.headers.get("location")).toBe("/?cursor=next-page#flag-" + project);
-  expect(t.flag.enabled).toBe(true);
-  expect(await card()).toContain("Hide ohmyho.st flag</button>");
-  t.flagRequired = true;
-  const kept = await post(d, cookie, "/flag", { project, enabled: "false", request_key: "k2" });
-  expect(kept?.status).toBe(409);
-  expect(await kept?.text()).toContain("The flag keeps your domain online.");
-  expect(t.flag.enabled).toBe(true);
+  expect(html).toContain("<span>Refer and earn</span>");
   expect(
-    (await post(d, cookie, "/flag", { project, enabled: "maybe", request_key: "k3" }))?.status,
-  ).toBe(400);
+    await post(d, cookie, "/flag", { project, enabled: "true", request_key: "k1" }),
+  ).toBeNull();
 });
 
 it("preserves old usage links and returns budget changes to the same project modal", async () => {
@@ -762,7 +743,7 @@ it("names the signed-in user, workspace and project in every copied prompt, in H
   expect(prompts[1]).toContain("build and deploy my application");
   expect(prompts[1]).toContain("Keep the project's saved source choice");
   expect(prompts[1]).toContain(
-    "offer direct deployment with ohmyho.st versioning or GitHub setup once",
+    "an unbound checkout is published as it is, and GitHub is the later step",
   );
   expect(prompts[1]).toContain(
     "In a new chat without a workspace, start with ohmyho.st versioning",
@@ -1338,7 +1319,8 @@ it("manages own permanent API tokens through the authenticated SDK and reveals t
   expect(retryKey).toBe("original-uncertain-request");
   const observed = await post(d, cookie, "/tokens", { ...fields, request_key: retryKey ?? "" });
   const observedBody = await observed?.text();
-  expect(observedBody).toContain("Token already created");
+  expect(observedBody).toContain("This token already exists. Its value cannot be retrieved.");
+  expect(observedBody).not.toContain("Token already created");
   expect(observedBody).toContain('class="fbrandrow"');
   expect(t.userKeys).toHaveLength(1);
   expect(t.keyRequests.size).toBe(2);
@@ -1382,48 +1364,23 @@ it("sends the same Strict-Transport-Security value on the portal pages as on the
   );
 });
 
-it("signs in a verified user whose first workspace creation is refused, and keeps a server failure retryable", async () => {
-  // A deleted first workspace or a removed membership makes the replayed creation answer 403 on every
-  // retry. The sign-in must still open a session; only an unknown failure keeps the retryable page.
+it("keeps a verified portal sign-in when workspace creation is refused or still pending", async () => {
   const t = new LoginTransport();
   t.hasOrg = false;
-  t.createStatus = 403;
   const d = config(t);
-  const refused = await login(d);
-  expect(refused.callback?.status).toBe(303);
-  expect(refused.callback?.headers.get("location")).toBe("/");
-  expect(refused.cookie).toMatch(/^__Host-omh-session=/u);
+  // A removed membership returns 403. A concurrent sweep can return 503 while its provider claim is active.
+  for (const status of [403, 503]) {
+    t.createStatus = status;
+    const pending = await login(d);
+    expect(pending.callback?.status).toBe(303);
+    expect(pending.callback?.headers.get("location")).toBe("/");
+    expect(pending.cookie).toMatch(/^__Host-omh-session=/u);
+  }
 
   t.createStatus = 500;
   const failed = await login(d);
   expect(failed.callback?.status).toBe(503);
   expect(failed.cookie).toBe("");
-});
-
-it("gives a changed token name a fresh request key after the same key answered a different name", async () => {
-  // The uncertain first answer keeps the form's key. Changing the name and resubmitting that key is
-  // refused with 409 every time, so the form must not offer the old key again for the new name.
-  const t = new LoginTransport();
-  const d = config(t);
-  const { cookie } = await login(d);
-  const requestKey = "token-request-1";
-  t.loseNextKeyResponse = true;
-  const first = await post(d, cookie, "/tokens", {
-    organization: org,
-    name: "Automation A",
-    request_key: requestKey,
-  });
-  expect(first?.status).toBe(503);
-  const second = await post(d, cookie, "/tokens", {
-    organization: org,
-    name: "Automation B",
-    request_key: requestKey,
-  });
-  const html = (await second?.text()) ?? "";
-  expect(second?.status).toBe(409);
-  expect(html).toMatch(/already used for another token name/u);
-  expect(html).toContain('name="name" value="Automation B"');
-  expect(html).not.toContain(`name="request_key" value="${requestKey}"`);
 });
 
 it("keeps the signed-in shell and the refusal text when a signed-in form is refused", async () => {
@@ -1472,7 +1429,7 @@ it("refuses a monthly limit the budget API cannot store, and says so instead of 
   expect(await refused?.text()).toContain("Check the limit.");
 });
 
-it("answers a refused Dev access or flag change with its own page, not the temporary failure page", async () => {
+it("answers a refused Dev access change with its own page, not the temporary failure page", async () => {
   const t = new LoginTransport(),
     d = config(t);
   const { cookie } = await login(d);
@@ -1480,16 +1437,6 @@ it("answers a refused Dev access or flag change with its own page, not the tempo
   const dev = await post(d, cookie, "/dev-access", { project });
   expect(dev?.status).toBe(400);
   expect(await dev?.text()).toContain("Dev access is not ready.");
-  t.flagStatus = 404;
-  const flag = await post(d, cookie, "/flag", {
-    project,
-    enabled: "true",
-    request_key: "flag-refused",
-  });
-  const flagHtml = (await flag?.text()) ?? "";
-  expect(flag?.status).toBe(404);
-  expect(flagHtml).toContain("Reload this page and try again.");
-  expect(flagHtml).not.toContain("Please retry the same request");
 });
 
 it("adopts a workspace created after a session was signed in without one", async () => {
@@ -1783,5 +1730,572 @@ it("keeps mail and connection management out of the signed-in portal", async () 
   }
   for (const path of ["/mail/binding", "/connections/begin", "/connections/import"]) {
     expect(await post(d, cookie, path, { organization: org })).toBeNull();
+  }
+});
+
+it("offers Sign in and Create account, hints the provider only for Create account, and holds a sign-in for 30 minutes", async () => {
+  const t = new LoginTransport();
+  let now = Date.parse("2026-09-13T12:00:00.000Z");
+  const d = { ...config(t), now: () => new Date(now) };
+  const get = (path: string) => handleBrowserLogin(new Request(origin + path), d);
+  const actions = (html: string) =>
+    [
+      ...html.matchAll(
+        /<form action="([^"]+)" method="post"><button class="portal-button[^"]*" type="submit">([^<]+?) <span/gu,
+      ),
+    ].map(([, action, label]) => ({ label, action: (action ?? "").replaceAll("&amp;", "&") }));
+  const sha256 = async (value: string) =>
+    Buffer.from(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode(value))).toString(
+      "base64url",
+    );
+  // The terms notice stays below the actions; only the order of the two actions follows the intent.
+  for (const [query, labels] of [
+    ["", ["Sign in", "Create account"]],
+    ["?r=hostmebaby", ["Sign in", "Create account"]],
+    ["?intent=signup", ["Create account", "Sign in"]],
+    ["?r=hostmebaby&intent=signup", ["Create account", "Sign in"]],
+  ] as const) {
+    const page = await get("/login" + query);
+    const html = (await page?.text()) ?? "";
+    expect(page?.status).toBe(200);
+    expect(actions(html).map((x) => x.label)).toEqual(labels);
+    for (const { label, action } of actions(html)) {
+      expect(action.startsWith("/login/start")).toBe(true);
+      expect(action.includes("intent=signup")).toBe(label === "Create account");
+      expect(action.includes("r=hostmebaby")).toBe(query.includes("r=hostmebaby"));
+    }
+    expect(html.indexOf("By signing up")).toBeGreaterThan(html.lastIndexOf("portal-button"));
+    expect(page?.headers.get("content-security-policy")).toContain(
+      "form-action 'self' https://api.workos.com",
+    );
+  }
+  for (const bad of ["intent=login", "intent=", "intent=SIGNUP", "intent=signup&intent=signup"]) {
+    expect((await get("/login?" + bad))?.status, bad).toBe(400);
+    const start = await handleBrowserLogin(
+      new Request(origin + "/login/start?" + bad, { method: "POST", headers: { origin } }),
+      d,
+    );
+    expect(start?.status, bad).toBe(400);
+  }
+  const startUrl = (action: string, headers: Record<string, string>, method = "POST") =>
+    handleBrowserLogin(new Request(origin + action, { method, headers }), d);
+  const page = await get("/login?r=hostmebaby&intent=signup");
+  for (const { label, action } of actions((await page?.text()) ?? "")) {
+    const hint = label === "Create account" ? "sign-up" : null;
+    expect((await startUrl(action, { origin: "https://evil.example" }))?.status).toBe(403);
+    expect((await startUrl(action, {}, "GET"))?.status).toBe(405);
+    const start = await startUrl(action, { origin });
+    const target = new URL(start?.headers.get("location") ?? "");
+    const pending = start?.headers.getSetCookie()[0] ?? "";
+    expect(pending).toContain("Max-Age=1800");
+    const saved = JSON.parse(
+      Buffer.from(
+        pending.split(";")[0]?.slice("__Host-omh-login=".length) ?? "",
+        "base64url",
+      ).toString(),
+    ) as { state: string; verifier: string; view: string };
+    expect(target.origin + target.pathname).toBe(
+      "https://api.workos.com/user_management/authorize",
+    );
+    expect(target.searchParams.get("screen_hint")).toBe(hint);
+    expect(target.searchParams.get("redirect_uri")).toBe(origin + "/login/callback");
+    expect(target.searchParams.get("code_challenge")).toBe(await sha256(saved.verifier));
+    expect(target.searchParams.get("state")).toBe(saved.state);
+    expect(saved.view).toBe("connect");
+    const callback = (state: string) =>
+      handleBrowserLogin(
+        new Request(origin + `/login/callback?code=test-code&state=${state}`, {
+          headers: { cookie: pending.split(";")[0] ?? "" },
+        }),
+        d,
+      );
+    const other = (saved.state.startsWith("a") ? "b" : "a") + saved.state.slice(1);
+    expect((await callback(other))?.status).toBe(400);
+    expect((await callback(saved.state))?.headers.get("location")).toBe("/");
+    now += 20 * 60_000;
+    expect((await callback(saved.state))?.headers.get("location")).toBe("/");
+    now += 11 * 60_000;
+    const late = await callback(saved.state);
+    const expired = (await late?.text()) ?? "";
+    expect(late?.status).toBe(400);
+    expect(late?.headers.get("location")).toBeNull();
+    expect(late?.headers.getSetCookie().some((c) => c.startsWith("__Host-omh-session="))).toBe(
+      false,
+    );
+    expect(actions(expired)).toEqual([
+      { label: "Sign in", action: "/login/start" },
+      { label: "Create account", action: "/login/start?intent=signup" },
+    ]);
+    expect(expired).toContain("That sign-in took too long. Start again.");
+    expect(expired).toContain('data-return-path="/login"');
+    now -= 31 * 60_000;
+  }
+  const missing = await get("/login/callback?code=test-code&state=" + "a".repeat(43));
+  expect(missing?.status).toBe(400);
+  expect(actions((await missing?.text()) ?? "").map((x) => x.label)).toEqual([
+    "Sign in",
+    "Create account",
+  ]);
+  // The allowlisted return view is still the only way to choose where the sign-in ends.
+  for (const [view, ok] of [
+    ["tokens", true],
+    ["mail", false],
+  ] as const) {
+    const start = await startUrl("/login/start?intent=signup&view=" + view, { origin });
+    expect(start?.status).toBe(ok ? 303 : 400);
+  }
+});
+
+it("answers every token outcome in its own words, keeps the form's request key and name, and shows the real list", async () => {
+  const key = "token-request-1";
+  const existing = {
+    id: "api_key_owned",
+    organization_id: org,
+    name: "Existing token",
+    obfuscated_value: "sk_…1234",
+    permissions: [],
+    expires_at: null,
+    created_at: "2026-09-14T00:00:00.000Z",
+    last_used_at: null,
+  };
+  const replay =
+    "This token already exists. Its value cannot be retrieved. If you do not have it, revoke the token below and start a new one.";
+  const unconfirmed =
+    "We could not confirm that the token was created. Submit again to check. If it is in the list below and you do not have its value, revoke it.";
+  const timeout = "ohmyho.st did not answer in time. Submit again to check the same request.";
+  const unavailable = "This token is not available to your account in this workspace.";
+  const noList = "The token list could not be loaded.";
+  const rows: Array<{
+    row: string;
+    prior?: string;
+    fault?: Record<string, KeyFault>;
+    revoke?: true;
+    status: number;
+    message: string;
+    list: boolean;
+  }> = [
+    { row: "replayed", prior: "My automation", status: 200, message: replay, list: true },
+    {
+      row: "uncertain",
+      fault: { POST: { status: 503, code: "api_key_creation_uncertain" } },
+      status: 503,
+      message: unconfirmed,
+      list: true,
+    },
+    {
+      row: "permissions",
+      fault: { POST: { status: 503, code: "api_key_permissions_unavailable" } },
+      status: 503,
+      message:
+        "Token creation is unavailable because of a fault on our side. Trying again will not help. We have recorded it.",
+      list: true,
+    },
+    {
+      row: "unavailable",
+      fault: { POST: { status: 503, code: "service_unavailable" } },
+      status: 503,
+      message: timeout,
+      list: true,
+    },
+    { row: "no status", fault: { POST: "throw" }, status: 503, message: timeout, list: true },
+    {
+      row: "rate limited",
+      fault: { POST: { status: 429, code: "rate_limited" } },
+      status: 429,
+      message: "Too many attempts. Wait a minute, then submit again.",
+      list: true,
+    },
+    {
+      row: "another name",
+      prior: "Other name",
+      status: 409,
+      message:
+        "This form already asked for a token with another name. Enter that name again to check it, or start a new token for this name.",
+      list: true,
+    },
+    { row: "403", fault: { POST: { status: 403 } }, status: 403, message: unavailable, list: true },
+    { row: "404", fault: { POST: { status: 404 } }, status: 404, message: unavailable, list: true },
+    {
+      row: "list fails too",
+      fault: { POST: { status: 503, code: "api_key_creation_uncertain" }, GET: { status: 503 } },
+      status: 503,
+      message: unconfirmed,
+      list: false,
+    },
+  ];
+  // Every failed request writes one structured line without a token name, key or account.
+  const logged: string[] = [];
+  const warn = vi.spyOn(console, "warn").mockImplementation((line: unknown) => {
+    logged.push(String(line));
+  });
+  for (const { row, prior, fault, status, message, list } of rows) {
+    const t = new LoginTransport(),
+      d = config(t);
+    const { cookie } = await login(d, "view=tokens");
+    t.userKeys.push({ ...existing });
+    if (prior)
+      await post(d, cookie, "/tokens", { organization: org, name: prior, request_key: key });
+    t.keyFault = fault ?? {};
+    const reads = t.listReads;
+    const response = await post(d, cookie, "/tokens", {
+      organization: org,
+      name: "My automation",
+      request_key: key,
+    });
+    const html = (await response?.text()) ?? "";
+    const lines = logged
+      .splice(0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line["code"] === "portal_token_failed");
+    // The replay finds its token and fails nothing; a failed list read is a second failure.
+    expect({ row, lines: lines.length }).toEqual({
+      row,
+      lines: row === "replayed" ? 0 : row === "list fails too" ? 2 : 1,
+    });
+    expect(JSON.stringify(lines), row).not.toMatch(/My automation|token-request-1/u);
+    if (row === "permissions")
+      expect(lines[0]).toMatchObject({
+        service: "control-api",
+        operation: "create",
+        error_code: "api_key_permissions_unavailable",
+        status: 503,
+      });
+    expect({ row, status: response?.status }).toEqual({ row, status });
+    expect(html, row).toContain(message);
+    expect(html, row).not.toContain("Token already created");
+    // The form that failed keeps its name and its key, and offers a deliberate way to a new key.
+    expect(html.match(/name="request_key" value="([^"]+)"/u)?.[1], row).toBe(key);
+    expect(html, row).toContain('name="name" value="My automation"');
+    expect(html, row).toContain('<a class="account-button" href="/tokens">Start a new token</a>');
+    expect({ row, reads: t.listReads - reads }).toEqual({ row, reads: 1 });
+    expect(html.includes("Existing token"), row).toBe(list);
+    expect(html.includes(noList), row).toBe(!list);
+    expect(html, row).not.toContain("No API tokens");
+    t.keyFault = {};
+    const fresh =
+      (await (
+        await handleBrowserLogin(new Request(origin + "/tokens", { headers: { cookie } }), d)
+      )?.text()) ?? "";
+    expect(fresh.match(/name="request_key" value="([^"]+)"/u)?.[1], row).not.toBe(key);
+    expect(fresh, row).toContain('name="name" value=""');
+    expect(fresh, row).not.toContain("Start a new token");
+  }
+  const t = new LoginTransport(),
+    d = config(t);
+  const { cookie } = await login(d, "view=tokens");
+  t.userKeys.push({ ...existing });
+  // Revoking keeps its own message and shows the real list afterwards.
+  t.keyFault = { DELETE: { status: 503 } };
+  const revoke = await post(d, cookie, "/tokens/revoke", {
+    organization: org,
+    key_id: existing.id,
+  });
+  const revoked = (await revoke?.text()) ?? "";
+  expect(revoke?.status).toBe(503);
+  expect(revoked).toContain("The token could not be revoked. Check the list below and try again.");
+  expect(revoked).toContain("Existing token");
+  // A failed form keeps its key on every later failure too: a rejected name and a failed revoke
+  // after a failed creation render the same request key, never a new one.
+  t.keyFault = {};
+  const draftPage = async (fields: Record<string, string>, path: string) =>
+    (await (await post(d, cookie, path, { organization: org, ...fields }))?.text()) ?? "";
+  const keyOf = (html: string) => html.match(/name="request_key" value="([^"]+)"/u)?.[1];
+  const rejected = await draftPage({ name: "   ", request_key: key }, "/tokens");
+  expect(keyOf(rejected)).toBe(key);
+  t.keyFault = { DELETE: { status: 503 } };
+  const failedRevoke = await draftPage(
+    { key_id: existing.id, name: "My automation", request_key: key },
+    "/tokens/revoke",
+  );
+  expect(keyOf(failedRevoke)).toBe(key);
+  expect(failedRevoke).toContain('name="name" value="My automation"');
+  t.keyFault = {};
+  // A page load whose list read fails says so instead of claiming there are no tokens.
+  t.keyFault = { GET: { status: 503 } };
+  const load = await handleBrowserLogin(
+    new Request(origin + "/tokens", { headers: { cookie } }),
+    d,
+  );
+  const loaded = (await load?.text()) ?? "";
+  expect(loaded).toContain(noList);
+  expect(loaded).not.toContain("No API tokens");
+  expect(loaded).toContain('name="request_key"');
+  // An expired session on any token request goes to the sign-in that returns to /tokens.
+  for (const [method, fault] of [
+    ["GET", { GET: { status: 401 } }],
+    ["POST", { POST: { status: 401 } }],
+  ] as const) {
+    t.keyFault = fault;
+    const response =
+      method === "GET"
+        ? await handleBrowserLogin(new Request(origin + "/tokens", { headers: { cookie } }), d)
+        : await post(d, cookie, "/tokens", {
+            organization: org,
+            name: "My automation",
+            request_key: key,
+          });
+    expect({ method, status: response?.status }).toEqual({ method, status: 303 });
+    expect(response?.headers.get("location")).toBe("/tokens");
+    expect(response?.headers.getSetCookie()).toContain(
+      "__Host-omh-session=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+    );
+    const signIn = await handleBrowserLogin(new Request(origin + "/tokens"), d);
+    expect(await signIn?.text()).toContain('action="/login/start?view=tokens"');
+  }
+  // Without any session cookie a form post answers with the sign-in that returns to /tokens as well.
+  const signedOut = await handleBrowserLogin(
+    new Request(origin + "/tokens", {
+      method: "POST",
+      headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ organization: org, name: "My automation", request_key: key }),
+    }),
+    d,
+  );
+  expect(signedOut?.status).toBe(401);
+  expect(await signedOut?.text()).toContain('action="/login/start?view=tokens"');
+  warn.mockRestore();
+});
+
+it("loads the pinned OpenAI conversion pixel only on production portal HTML pages", async () => {
+  const t = new LoginTransport();
+  const prodConfig = config(t);
+  const { cookie } = await login(prodConfig);
+  const expectedScript =
+    '!function(w,d,s,u){if(w.oaiq)return;var q=function(){q.q.push(arguments)};q.q=[];w.oaiq=q;var j=d.createElement(s);j.async=1;j.src=u;var f=d.getElementsByTagName(s)[0];f.parentNode.insertBefore(j,f);}(window,document,"script","https://bzrcdn.openai.com/sdk/oaiq.min.js");oaiq("init",{pixelId:"SfPX2M62tCoHqKxz13wywr",debug:true});';
+  const digest = Buffer.from(
+    await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode(expectedScript)),
+  ).toString("base64");
+  const expectedHash = `'sha256-${digest}'`;
+
+  for (const [path, headers] of [
+    ["/login", undefined],
+    ["/", { cookie }],
+    ["/billing", { cookie }],
+  ] as const) {
+    const response = await handleBrowserLogin(new Request(origin + path, { headers }), prodConfig);
+    expect(response?.status).toBe(200);
+    const html = (await response?.text()) ?? "";
+    const csp = response?.headers.get("content-security-policy") ?? "";
+    expect(html).toContain(`<script>${expectedScript}</script>`);
+    expect(csp).toContain(expectedHash);
+    expect(csp).toContain("https://bzrcdn.openai.com");
+    expect(csp).toContain("connect-src https://bzr.openai.com");
+    expect(csp.match(/script-src[^;]+/u)?.[0]).not.toContain("unsafe-inline");
+  }
+
+  const mdResponse = await handleBrowserLogin(
+    new Request(origin + "/index.md", { headers: { cookie } }),
+    prodConfig,
+  );
+  expect(await mdResponse?.text()).not.toContain("oaiq");
+
+  const devOrigin = "https://dev.app.ohmyho.st";
+  const devLogin = renderPortalPage({
+    request: new Request(devOrigin + "/login"),
+    origin: devOrigin,
+    login: true,
+  });
+  const devAccount = renderPortalPage({
+    request: new Request(devOrigin + "/"),
+    origin: devOrigin,
+    signedIn: true,
+    profile: t.profile(),
+    organizationId: org,
+  });
+  for (const response of [devLogin, devAccount]) {
+    const html = await response.text();
+    expect(html).not.toContain("bzrcdn.openai.com");
+    expect(html).not.toContain("SfPX2M62tCoHqKxz13wywr");
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp).not.toContain("bzrcdn.openai.com");
+    expect(csp).not.toContain("bzr.openai.com");
+  }
+
+  const now = prodConfig.now().getTime();
+  const consent = `omh_ga_conversions=v1.granted; omh_ga_conversions_since=${now - 1000}`;
+  const freshTransport = new LoginTransport();
+  freshTransport.hasOrg = false;
+  const freshConfig = {
+    ...config(freshTransport),
+    claimInitialSignupConversion: vi.fn().mockResolvedValue(true),
+  };
+  const query =
+    "utm_source=chatgpt&utm_medium=paid&utm_campaign=ohmyho_kampagne&utm_content=publish_with_ohmyhost&utm_id=cmpn_0123456789abcdef0123456789abcdef&utm_source_platform=chatgpt_ads&utm_term=business_apps";
+  const fresh = await login(freshConfig, query, consent);
+  const receipt = fresh.callback?.headers
+    .getSetCookie()
+    .find((c) => c.startsWith("__Host-omh-signup-receipt="))
+    ?.split(";")[0];
+  expect(receipt).toBeTruthy();
+  const session = await openBrowserSession(fresh.cookie, password, origin, now);
+  const collect = async (
+    deps: Parameters<typeof handleBrowserLogin>[1],
+    browserCookies: string,
+  ) => {
+    const request = new Request(origin + "/portal/measurement", {
+      method: "POST",
+      headers: { cookie: browserCookies, origin, "x-omh-csrf": session?.csrf ?? "" },
+    });
+    const response = await handleBrowserLogin(request, deps);
+    expect(response?.status).toBe(200);
+    if (!response) throw Error("expected receipt response");
+    return { data: await response.json(), cookies: response.headers.getSetCookie() };
+  };
+  const cookies = `${fresh.cookie}; ${receipt}`;
+  const first = await collect(freshConfig, cookies + "; " + consent);
+  expect(first.data.openai).toEqual(["registration_completed"]);
+  expect(first.data.ga).toHaveLength(1);
+  expect(first.data.ga[0]).toMatchObject({
+    event: "sign_up",
+    campaign: { utm_content: "publish_with_ohmyhost", utm_term: "business_apps" },
+  });
+  expect(
+    first.cookies.some(
+      (c) => c.startsWith("__Host-omh-signup-receipt=;") && c.includes("Max-Age=0"),
+    ),
+  ).toBe(true);
+  expect((await collect(freshConfig, fresh.cookie + "; " + consent)).data.ga).toEqual([]);
+  const returning = await login(freshConfig, query, consent);
+  expect(
+    returning.callback?.headers
+      .getSetCookie()
+      .some((c) => c.startsWith("__Host-omh-signup-receipt=")),
+  ).toBe(false);
+  const noGoogle = await collect(freshConfig, cookies);
+  expect(noGoogle.data.ga).toEqual([]);
+  const paid = {
+    receiptId: "a5cf6a08-f6ea-4c18-a7dd-86a34c754768",
+    currency: "USD",
+    valueMinor: 1000,
+    acquisition_creative: "publish_with_ohmyhost",
+    acquisition_context: "business_apps",
+  };
+  const claims = vi.fn().mockResolvedValue(paid);
+  const paymentConfig = {
+    ...freshConfig,
+    ...conversionPorts({
+      claimFirstPaidConversion: claims,
+      claimInitialSignupConversion: freshConfig.claimInitialSignupConversion,
+    }),
+  };
+  const verified = await collect(paymentConfig, fresh.cookie + "; " + consent);
+  expect(verified.data.ga).toEqual([
+    {
+      event: "purchase",
+      receipt_id: paid.receiptId,
+      currency: "USD",
+      value: 10,
+      acquisition_creative: "publish_with_ohmyhost",
+      acquisition_context: "business_apps",
+    },
+  ]);
+  expect(verified.data.openai).toEqual(["subscription_created"]);
+  expect(claims.mock.calls.map(([c]) => c.provider).sort()).toEqual(["ga4", "openai_ads"]);
+  const returned = await handleBrowserLogin(
+    new Request(origin + "/billing?checkout=subscription_created"),
+    freshConfig,
+  );
+  expect(await returned?.text()).not.toContain('data-oaiq-event="subscription_created"');
+  expect(claims).toHaveBeenCalledTimes(2);
+  const failure = vi.fn().mockRejectedValue(Error("core unavailable"));
+  const retryable = await collect(
+    {
+      ...freshConfig,
+      ...conversionPorts({
+        claimFirstPaidConversion: failure,
+        claimInitialSignupConversion: failure,
+      }),
+    },
+    cookies + "; " + consent,
+  );
+  expect(retryable.data).toEqual({ openai: [], ga: [], retrySignup: true, retryPaid: true });
+  expect(retryable.cookies.some((c) => c.startsWith("__Host-omh-signup-receipt=;"))).toBe(false);
+  const tokens = await handleBrowserLogin(
+    new Request(origin + "/tokens", { headers: { cookie: cookies + "; " + consent } }),
+    freshConfig,
+  );
+  expect(await tokens?.text()).toContain('data-portal-measurement="once"');
+});
+
+it("delivers verified browser receipts only to the isolated website frame while conversion consent remains granted", async () => {
+  const purchase = {
+    event: "purchase",
+    receipt_id: "77a92df6-23e1-418d-9782-c159c7e5770c",
+    currency: "USD",
+    value: 10,
+  };
+  const paid = ["subscription_created"];
+  for (const allow of [false, true]) {
+    const sent: unknown[] = [],
+      pixel: unknown[][] = [];
+    const frame: Record<string, unknown> = {
+      remove: vi.fn(),
+      contentWindow: {
+        postMessage: (data: Record<string, unknown>, target: string) => {
+          sent.push({ data, target });
+          fire?.({
+            origin: "https://ohmyho.st",
+            source: frame["contentWindow"],
+            data: {
+              type: "omh.conversion.result",
+              version: 1,
+              receipt_id: purchase.receipt_id,
+              status: "queued",
+            },
+          });
+        },
+      },
+    };
+    type Message = { origin: string; source: unknown; data: Record<string, unknown> };
+    let fire: ((e: Message) => void) | undefined;
+    const mockFetch = vi.fn(async (url: string, options: RequestInit) => {
+      expect(url).toBe("/portal/measurement");
+      expect(options.method).toBe("POST");
+      return Response.json({ openai: paid, ga: [purchase], retrySignup: false });
+    });
+    const environment = {
+      HTMLDialogElement: function HTMLDialogElement() {},
+      addEventListener: (kind: string, listener: (e: Message) => void) => {
+        if (kind === "message") fire = listener;
+      },
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      fetch: mockFetch,
+      oaiq: (...a: unknown[]) => pixel.push(a),
+      location: { pathname: "/billing", hash: "", search: "" },
+      document: {
+        querySelectorAll: () => [],
+        getElementById: () => null,
+        querySelector: () => ({ value: "portal-test-csrf" }),
+        cookie: allow ? "omh_ga_conversions=v1.granted" : "omh_ga_conversions=v1.denied",
+        createElement: () => frame,
+        body: {
+          dataset: { portalMeasurement: "once" },
+          append: () => {
+            fire?.({
+              origin: "https://ohmyho.st",
+              source: frame["contentWindow"],
+              data: { type: "omh.conversion.ready", version: 1 },
+            });
+          },
+        },
+      },
+    };
+    runInNewContext(PORTAL_SCRIPT, environment);
+    await vi.waitFor(() => expect(pixel).toHaveLength(1));
+    expect(mockFetch.mock.calls[0]?.[0]).toBe("/portal/measurement");
+    expect(pixel).toEqual([["measure", "subscription_created", { type: "plan_enrollment" }]]);
+    if (allow) {
+      expect(frame["src"]).toBe("https://ohmyho.st/analytics/conversion-receipt");
+      expect(frame["referrerPolicy"]).toBe("no-referrer");
+      expect(frame["remove"]).not.toHaveBeenCalled();
+      expect(sent).toEqual([
+        {
+          target: "https://ohmyho.st",
+          data: { type: "omh.conversion.record", version: 1, ...purchase },
+        },
+      ]);
+    } else expect(sent).toEqual([]);
   }
 });

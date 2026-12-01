@@ -1,3 +1,4 @@
+import { ACTIVE_WORKSPACE_OWNER } from "./workspace-owner-sql.js";
 import { z } from "zod";
 import type { D1PreparedStatement } from "../../d1-types.js";
 import { guard } from "../../guards.js";
@@ -73,6 +74,10 @@ export function createWorkosAuxiliaryCommands(bind: BindWorkosAuxiliaryCommand) 
   return Object.freeze({
     readCreditWarningScope: bind(readCreditWarningScope),
     isCreditWarningOwner: bind(isCreditWarningOwner),
+    readWorkosSignupSweep: bind(readWorkosSignupSweep),
+    advanceWorkosSignupSweep: bind(advanceWorkosSignupSweep),
+    recordWorkosSignupRetry: bind(recordWorkosSignupRetry),
+    isPendingWorkosOnboardingMembership: bind(isPendingWorkosOnboardingMembership),
     prepareWorkosOnboarding: bind(prepareWorkosOnboarding),
     claimWorkosOnboardingOrganization: bind(claimWorkosOnboardingOrganization),
     recordWorkosOnboardingOrganization: bind(recordWorkosOnboardingOrganization),
@@ -81,33 +86,137 @@ export function createWorkosAuxiliaryCommands(bind: BindWorkosAuxiliaryCommand) 
   });
 }
 
-// Closed metadata operations of the original WorkOS onboarding transactions.
-const onboardingRequestInput = z.strictObject({
-  initial: z.boolean().optional(),
-  userId: workosUserId,
-  sessionId: z.string().regex(/^session_[A-Za-z0-9_]{1,120}$/u),
-  name: z
-    .string()
-    .min(1)
-    .max(128)
-    .refine((value) => {
-      if (value !== value.trim()) return false;
-      for (const character of value) {
-        const point = character.codePointAt(0) ?? 0;
-        if (point <= 31 || point === 127) return false;
-      }
-      return true;
-    }),
-  signupSource: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u),
-  idempotencyKey: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/u),
+const eventCursor = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/u);
+const readSweepInput = z.strictObject({ limit: z.number().int().min(1).max(50) });
+const advanceSweepInput = z.strictObject({
+  after: eventCursor.nullable(),
+  eventId: eventCursor,
+  retryUserId: workosUserId.nullable(),
+  attemptedAt: exactInstant,
 });
+const recordSignupRetryInput = z.strictObject({
+  userId: workosUserId,
+  lastAttemptAt: instant,
+  attemptedAt: exactInstant,
+  succeeded: z.boolean(),
+});
+
+export async function readWorkosSignupSweep(context: CatalogContext, raw: unknown) {
+  const { limit } = readSweepInput.parse(raw);
+  const db = (await context.router.routeShard(0)).db;
+  const [sweep, retries] = await db.batch([
+    db.prepare("SELECT event_cursor FROM workos_signup_sweep WHERE singleton = 1"),
+    db
+      .prepare(
+        `SELECT workos_user_id AS userId, last_attempt_at AS lastAttemptAt
+         FROM workos_signup_retries ORDER BY last_attempt_at, workos_user_id LIMIT ?1`,
+      )
+      .bind(limit),
+  ]);
+  const state = rowsOf<{ event_cursor: string | null }>(sweep)[0];
+  if (!state) throw conflict("service_unavailable");
+  return {
+    cursor: state.event_cursor,
+    retries: rowsOf<{ userId: string; lastAttemptAt: string }>(retries),
+  };
+}
+
+/** A failed user is durable in the same batch that advances past their event. */
+export async function advanceWorkosSignupSweep(context: CatalogContext, raw: unknown) {
+  const { after, eventId, retryUserId, attemptedAt } = advanceSweepInput.parse(raw);
+  const db = (await context.router.routeShard(0)).db;
+  const [advanced] = await db.batch([
+    db
+      .prepare(
+        `UPDATE workos_signup_sweep SET event_cursor = ?2
+         WHERE singleton = 1 AND event_cursor IS ?1 AND event_cursor IS NOT ?2`,
+      )
+      .bind(after, eventId),
+    db
+      .prepare(
+        `INSERT INTO workos_signup_retries (workos_user_id, last_attempt_at)
+         SELECT ?1, ?2 WHERE changes() = 1 AND ?1 IS NOT NULL
+         ON CONFLICT (workos_user_id) DO NOTHING`,
+      )
+      .bind(retryUserId, attemptedAt),
+  ]);
+  return advanced?.meta.changes === 1;
+}
+
+export async function recordWorkosSignupRetry(context: CatalogContext, raw: unknown) {
+  const { userId, lastAttemptAt, attemptedAt, succeeded } = recordSignupRetryInput.parse(raw);
+  const db = (await context.router.routeShard(0)).db;
+  if (succeeded) {
+    await db
+      .prepare(
+        "DELETE FROM workos_signup_retries WHERE workos_user_id = ?1 AND last_attempt_at = ?2",
+      )
+      .bind(userId, lastAttemptAt)
+      .run();
+    return;
+  }
+  await db
+    .prepare(
+      `UPDATE workos_signup_retries SET last_attempt_at = ?3
+       WHERE workos_user_id = ?1 AND last_attempt_at = ?2 AND last_attempt_at < ?3`,
+    )
+    .bind(userId, lastAttemptAt, attemptedAt)
+    .run();
+}
+
+// Closed metadata operations of the original WorkOS onboarding transactions.
+const onboardingRequestInput = z
+  .strictObject({
+    initial: z.boolean().optional(),
+    userId: workosUserId,
+    sessionId: z
+      .string()
+      .regex(/^session_[A-Za-z0-9_]{1,120}$/u)
+      .nullable(),
+    name: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine((value) => {
+        if (value !== value.trim()) return false;
+        for (const character of value) {
+          const point = character.codePointAt(0) ?? 0;
+          if (point <= 31 || point === 127) return false;
+        }
+        return true;
+      }),
+    signupSource: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u),
+    idempotencyKey: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/u),
+  })
+  .refine((value) => value.sessionId !== null || value.initial === true);
 const prepareInput = z.strictObject({
   request: onboardingRequestInput,
   proposedRequestId: ulid.optional(),
   now: instant,
 });
 const requestScopeInput = z.strictObject({ requestId: ulid, userId: workosUserId });
+const claimInput = requestScopeInput.extend({ alreadyAttempted: z.boolean().default(false) });
 const recordOrganizationInput = requestScopeInput.extend({ workosOrganizationId });
+const pendingOnboardingMembershipInput = z.strictObject({
+  userId: workosUserId,
+  workosOrganizationId,
+});
+
+/** A matching active provider membership may be the result of our own incomplete creation attempt. */
+export async function isPendingWorkosOnboardingMembership(context: CatalogContext, raw: unknown) {
+  const { userId, workosOrganizationId } = pendingOnboardingMembershipInput.parse(raw);
+  const db = (await context.router.routeShard(0)).db;
+  const row = await db
+    .prepare(
+      `SELECT 1 FROM user_signup u JOIN onboarding_requests r ON r.request_id = u.first_request_id
+       WHERE u.workos_user_id = ?1 AND r.workos_user_id = ?1 AND r.workos_organization_id = ?2
+         AND r.membership_attempted = 1 AND r.organization_id IS NULL`,
+    )
+    .bind(userId, workosOrganizationId)
+    .first();
+  return row !== null;
+}
+
 interface RequestRow {
   readonly request_id: string;
   readonly workos_user_id: string;
@@ -169,6 +278,8 @@ function wireRequest(row: RequestRow) {
     request_digest: row.request_digest,
     name: row.name,
     signup_source: row.signup_source,
+    organization_attempted: row.organization_attempted === 1,
+    membership_attempted: row.membership_attempted === 1,
     workos_organization_id: row.workos_organization_id,
     organization_id: row.organization_id,
   };
@@ -187,13 +298,26 @@ interface PrepareState {
 export async function prepareWorkosOnboarding(context: CatalogContext, raw: unknown) {
   const input = prepareInput.parse(raw);
   const proposedRequestId = input.proposedRequestId ?? newUlid();
-  const [requestDigest, keyDigest] = await Promise.all([
-    digestText(JSON.stringify([input.request.name, input.request.signupSource])),
-    digestText(input.request.idempotencyKey),
-  ]);
   const db = (await context.router.routeShard(0)).db;
-  const key = hexBytes(keyDigest),
-    request = input.request;
+  let request = input.request;
+  if (request.initial === true && request.sessionId === null) {
+    const existingOrigin = await db
+      .prepare("SELECT origin_present, origin_source FROM user_signup WHERE workos_user_id = ?")
+      .bind(request.userId)
+      .first<{ origin_present: number; origin_source: string | null }>();
+    if (
+      existingOrigin?.origin_present === 1 &&
+      typeof existingOrigin.origin_source === "string" &&
+      /^[a-z0-9][a-z0-9_-]{0,63}$/u.test(existingOrigin.origin_source)
+    ) {
+      request = { ...request, signupSource: existingOrigin.origin_source };
+    }
+  }
+  const [requestDigest, keyDigest] = await Promise.all([
+    digestText(JSON.stringify([request.name, request.signupSource])),
+    digestText(request.idempotencyKey),
+  ]);
+  const key = hexBytes(keyDigest);
   const windowStart = addMilliseconds(input.now, -ONBOARDING_REQUEST_WINDOW_MS);
   return runCommand(db, {
     name: "identity.prepareWorkosOnboarding",
@@ -347,6 +471,8 @@ export async function prepareWorkosOnboarding(context: CatalogContext, raw: unkn
             request_digest: requestDigest,
             name: request.name,
             signup_source: request.signupSource,
+            organization_attempted: false,
+            membership_attempted: false,
             workos_organization_id: null,
             organization_id: null,
           },
@@ -356,18 +482,20 @@ export async function prepareWorkosOnboarding(context: CatalogContext, raw: unkn
   });
 }
 
-/** Save the at-most-once provider attempt before creating the external organization. */
+/** Claim the first organization attempt or recheck an observed claim before a keyed retry. */
 export async function claimWorkosOnboardingOrganization(
   context: CatalogContext,
   raw: unknown,
 ): Promise<boolean> {
-  const input = requestScopeInput.parse(raw),
+  const input = claimInput.parse(raw),
     db = (await context.router.routeShard(0)).db;
   const result = await db
     .prepare(
-      "UPDATE onboarding_requests SET organization_attempted=1 WHERE request_id=?1 AND workos_user_id=?2 AND organization_attempted=0",
+      `UPDATE onboarding_requests SET organization_attempted=1
+       WHERE request_id=?1 AND workos_user_id=?2 AND organization_attempted=?3
+         AND workos_organization_id IS NULL`,
     )
-    .bind(input.requestId, input.userId)
+    .bind(input.requestId, input.userId, Number(input.alreadyAttempted))
     .run();
   return result.meta.changes === 1;
 }
@@ -392,18 +520,20 @@ export async function recordWorkosOnboardingOrganization(
     ),
   ]);
 }
-/** The membership attempt is likewise durable before its provider POST. */
+/** Claim or retry the membership write while the onboarding row is still unfinished. */
 export async function claimWorkosOnboardingMembership(
   context: CatalogContext,
   raw: unknown,
 ): Promise<boolean> {
-  const input = requestScopeInput.parse(raw),
+  const input = claimInput.parse(raw),
     db = (await context.router.routeShard(0)).db;
   const result = await db
     .prepare(
-      "UPDATE onboarding_requests SET membership_attempted=1 WHERE request_id=?1 AND workos_user_id=?2 AND membership_attempted=0 AND organization_id IS NULL",
+      `UPDATE onboarding_requests SET membership_attempted=1
+       WHERE request_id=?1 AND workos_user_id=?2 AND membership_attempted=?3
+         AND organization_id IS NULL`,
     )
-    .bind(input.requestId, input.userId)
+    .bind(input.requestId, input.userId, Number(input.alreadyAttempted))
     .run();
   return result.meta.changes === 1;
 }
@@ -458,21 +588,17 @@ interface CompleteState {
   readonly fingerprint: string;
   readonly revoked: number;
 }
-const OWNER_AT_ONBOARDING = `EXISTS (SELECT 1 FROM organizations o JOIN organization_memberships m ON m.organization_id=o.organization_id
- JOIN local_authorization_grants g ON g.organization_id=o.organization_id AND g.principal_kind='user' AND g.principal_id='user:' || m.workos_user_id
- WHERE o.organization_id=?1 AND m.workos_user_id=?2 AND o.state='active' AND m.state='active' AND m.role IN ('admin','owner')
-   AND g.role='owner' AND g.project_id IS NULL AND g.environment_id IS NULL AND g.revoked_at IS NULL AND g.ownership_version IS NULL AND g.billing_epoch_id IS NULL)`;
 const REFERRER_OF = `SELECT organization_id, proof FROM (
- SELECT o.organization_id, json_array('ref',o.organization_id,o.state) AS proof FROM organizations o WHERE ?5='ref' AND o.organization_id=?6 AND o.state='active'
+ SELECT o.organization_id, json_array('ref',o.organization_id,o.state) AS proof FROM organizations o WHERE ?5='ref' AND o.organization_id=?6 AND o.state='active' AND o.organization_id<>'01000000000000000000000000'
  UNION ALL
  SELECT p.organization_id, json_array('flag',p.project_id,p.organization_id,p.owner_state,p.ownership_version,p.lifecycle_state,p.lifecycle_version,f.period_id,f.enabled_at,f.disabled_at)
    FROM projects p JOIN project_powered_by_flag_periods f ON f.project_id=p.project_id AND f.organization_id=p.organization_id
-   WHERE ?5='flag' AND p.project_id=?6 AND p.owner_state='active' AND p.lifecycle_state='active' AND f.disabled_at IS NULL
+   WHERE ?5='flag' AND p.project_id=?6 AND p.owner_state='active' AND p.lifecycle_state='active' AND p.organization_id<>'01000000000000000000000000' AND f.disabled_at IS NULL
 ) LIMIT 1`;
 const COMPLETE_FP = `json_array(
  (SELECT json_array(workos_organization_id,state,mapping_revision,lower(hex(snapshot_sha256)),snapshot_fetched_at,synchronized_at,beta_admitted_at,signup_source) FROM organizations WHERE organization_id=?1),
  (SELECT json_array(role,state,mapping_revision,lower(hex(snapshot_sha256)),effective_at,revoked_at,trigger_event_id) FROM organization_memberships WHERE organization_id=?1 AND workos_user_id=?2),
- (SELECT json_array(count(*),${OWNER_AT_ONBOARDING}) FROM local_authorization_grants WHERE organization_id=?1 AND principal_id='user:' || ?2 AND project_id IS NULL),
+ (SELECT json_array(count(*),${ACTIVE_WORKSPACE_OWNER}) FROM local_authorization_grants WHERE organization_id=?1 AND principal_id='user:' || ?2 AND project_id IS NULL),
  (SELECT json_array(origin_source,origin_present,recorded_at,attributed_source,first_request_id,bonus_micros,credit_grant_id,attributed_at) FROM user_signup WHERE workos_user_id=?2),
  (SELECT json_array(request_id,workos_user_id,lower(hex(request_sha256)),name,signup_source,organization_attempted,membership_attempted,workos_organization_id,organization_id,completed_at,created_at) FROM onboarding_requests WHERE request_id=?3),
  (SELECT json_array(organization_id,workos_organization_id,state,bucket) FROM org_directory WHERE workos_organization_id=?4),
@@ -576,7 +702,7 @@ export async function completeWorkosOnboarding(
             .bind(organizationId, input.request.userId),
           reader
             .prepare(
-              `SELECT count(*) AS total,${OWNER_AT_ONBOARDING} AS owner FROM local_authorization_grants WHERE organization_id=?1 AND principal_id='user:' || ?2 AND project_id IS NULL`,
+              `SELECT count(*) AS total,${ACTIVE_WORKSPACE_OWNER} AS owner FROM local_authorization_grants WHERE organization_id=?1 AND principal_id='user:' || ?2 AND project_id IS NULL`,
             )
             .bind(organizationId, input.request.userId),
           reader.prepare(REFERRER_OF).bind(...args.slice(0, 6)),

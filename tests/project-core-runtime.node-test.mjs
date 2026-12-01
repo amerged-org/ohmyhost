@@ -25,7 +25,7 @@ const module = (name, contents) => [
   { type: "ESModule", path: `${root}tests/${name}.mjs`, contents },
 ];
 const id = (n) => String(n).padStart(26, "0");
-test("actual Project publisher/Queue/provisioning handlers cross native Worker RPC to one guarded Core", async () => {
+test("the publisher dispatches through native Worker RPC and late Queue delivery observes the same project", async () => {
   const core = await bundle(
     `export {ProjectDispatchRuntime,ProjectWorkflowRuntime} from './apps/control-store/src/worker-main.ts'; export default {fetch(){return new Response(null,{status:404})}};`,
     "browser",
@@ -35,9 +35,14 @@ test("actual Project publisher/Queue/provisioning handlers cross native Worker R
  import consumer from './apps/project-provisioning-worker/dist/consumer-bundle/consumer-main.js';
  import {ProjectProvisioningWorkflow} from './apps/project-provisioning-worker/dist/workflow-bundle/workflow-main.js';
  export default {async fetch(request,env,ctx){try{const body=await request.json();const path=new URL(request.url).pathname;
- if(path==='/publish'){await env.OPERATION_PUBLISHER.wake();return Response.json(await env.PROJECT_PROVISIONING_QUEUE.read());}
+ if(path==='/publish'){await env.OPERATION_PUBLISHER.wake();return Response.json(await env.PROJECT_PROVISIONING_WORKFLOW.read());}
  if(path==='/consume'){let acked=0,retried=0;await consumer.queue({messages:[{body:JSON.stringify(body),ack(){acked++},retry(){retried++}}]},env);return Response.json({acked,retried});}
- if(path==='/workflow'){return Response.json(await new ProjectProvisioningWorkflow(ctx,env).run({payload:body,instanceId:'project-provisioning-v1-'+body.eventId+'-'+body.operationId},{do:async(name,config,run)=>run()}));}
+ if(path==='/workflow'){
+   const instanceId='project-provisioning-v1-'+body.eventId+'-'+body.operationId;
+   const result=await new ProjectProvisioningWorkflow(ctx,env).run({payload:body,instanceId},{do:async(name,config,run)=>run()});
+   if(result.status==='completed') await env.PROJECT_PROVISIONING_WORKFLOW.complete(instanceId);
+   return Response.json(result);
+ }
  if(path==='/malformed'){await runScheduledPublisher({...env,PROJECT_DISPATCH_RUNTIME:{}},1);}
  return Response.json({error:'unknown'}, {status:404});}catch(error){return Response.json({error:error.message},{status:500});}}};`);
   const publisher = await readFile(
@@ -47,7 +52,34 @@ test("actual Project publisher/Queue/provisioning handlers cross native Worker R
     ),
     "utf8",
   );
-  const boundary = `import {WorkerEntrypoint,RpcTarget} from 'cloudflare:workers';let messages=[];class Instance extends RpcTarget{async status(){return {status:'complete'}}};export class QueueBoundary extends WorkerEntrypoint{send(message){messages.push(message)}read(){return messages}}export class WorkflowBoundary extends WorkerEntrypoint{create(){throw new Error('lost create reply')}get(){return new Instance()}}export default {fetch(){return new Response(null,{status:404})}};`;
+  const boundary = `import {WorkerEntrypoint,RpcTarget} from 'cloudflare:workers';
+    const workflows = new Map();
+    class Instance extends RpcTarget {
+      constructor(record) { super(); this.record = record; }
+      async status() { return {status: this.record.status}; }
+    }
+    export class WorkflowBoundary extends WorkerEntrypoint {
+      create({id, params}) {
+        if (!workflows.has(id)) workflows.set(id, {params, status: 'running'});
+        throw new Error('lost create reply');
+      }
+      get(id) {
+        if (!workflows.has(id)) throw new Error('unknown workflow');
+        return new Instance(workflows.get(id));
+      }
+      complete(id) { workflows.get(id).status = 'complete'; }
+      read() { return Array.from(workflows, ([id, record]) => ({id, params: record.params})); }
+    }
+    export class SourceBoundary extends WorkerEntrypoint {
+      initialize() { throw new Error('unexpected source initialization'); }
+      process() { throw new Error('unexpected source publication'); }
+    }
+    export default {fetch(){return new Response(null,{status:404})}};`;
+  const directBindings = {
+    PROJECT_PROVISIONING_WORKFLOW: { name: "boundary", entrypoint: "WorkflowBoundary" },
+    DEPLOYMENT_WORKFLOW: { name: "boundary", entrypoint: "WorkflowBoundary" },
+    MANAGED_SOURCE_PROCESSOR: { name: "boundary", entrypoint: "SourceBoundary" },
+  };
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       cf: false,
@@ -62,9 +94,7 @@ test("actual Project publisher/Queue/provisioning handlers cross native Worker R
             OPERATION_PUBLISHER: { name: "publisher", entrypoint: "OperationPublisherService" },
             PROJECT_DISPATCH_RUNTIME: { name: "core", entrypoint: "ProjectDispatchRuntime" },
             PROJECT_WORKFLOW_RUNTIME: { name: "core", entrypoint: "ProjectWorkflowRuntime" },
-            PROJECT_PROVISIONING_QUEUE: { name: "boundary", entrypoint: "QueueBoundary" },
-            PROJECT_PROVISIONING_WORKFLOW: { name: "boundary", entrypoint: "WorkflowBoundary" },
-            DEPLOYMENT_WORKFLOW: { name: "boundary", entrypoint: "WorkflowBoundary" },
+            ...directBindings,
           },
         },
         {
@@ -75,7 +105,7 @@ test("actual Project publisher/Queue/provisioning handlers cross native Worker R
           bindings: { RUNTIME_CONFIGURATION_STATE: "configured" },
           serviceBindings: {
             PROJECT_DISPATCH_RUNTIME: { name: "core", entrypoint: "ProjectDispatchRuntime" },
-            PROJECT_PROVISIONING_QUEUE: { name: "boundary", entrypoint: "QueueBoundary" },
+            ...directBindings,
           },
         },
         {
@@ -169,9 +199,10 @@ test("actual Project publisher/Queue/provisioning handlers cross native Worker R
       assert.equal(response.status, 200, JSON.stringify(result));
       return result;
     };
-    const messages = await call("/publish");
-    assert.equal(messages.length, 1);
-    const message = JSON.parse(messages[0]);
+    const workflows = await call("/publish");
+    assert.equal(workflows.length, 1);
+    assert.equal(workflows[0].id, `project-provisioning-v1-${event}-${op}`);
+    const message = workflows[0].params;
     assert.equal(message.operationId, op);
     assert.deepEqual(await call("/workflow", message), {
       status: "completed",

@@ -1,5 +1,6 @@
 import { createHash, webcrypto } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { CloudflareAuthorizationClosedError } from "@ohmyhost/database";
 
 import {
   createCloudflareDomainManagementRuntime,
@@ -17,7 +18,8 @@ const NOW = new Date("2026-08-29T12:00:00.000Z");
 const IDEMPOTENCY = `sha256:${"a".repeat(64)}`;
 const REQUEST = `sha256:${"c".repeat(64)}`;
 const SIGNATURE = "b".repeat(43);
-const STATE = `${AUTHORIZATION_ID}.${SIGNATURE}`;
+const STATE = `f1.${AUTHORIZATION_ID}.${SIGNATURE}`;
+const CONFIRMATION = `${"c".repeat(43)}.${Buffer.from(sha256(STATE)).toString("hex")}`;
 
 describe("private Cloudflare domain management", () => {
   it("creates the production OAuth state with the real control-character-rejecting signer", async () => {
@@ -44,7 +46,7 @@ describe("private Cloudflare domain management", () => {
 
     await expect(runtime.beginAuthorization(beginInput())).resolves.toMatchObject({
       authorizationId: AUTHORIZATION_ID,
-      expiresAt: "2026-08-29T12:10:00.000Z",
+      expiresAt: "2026-08-30T12:00:00.000Z",
     });
   });
 
@@ -57,8 +59,8 @@ describe("private Cloudflare domain management", () => {
     expect(first).toEqual(replay);
     expect(first).toEqual({
       authorizationId: AUTHORIZATION_ID,
-      authorizationUrl: `https://dash.cloudflare.com/oauth2/auth?state=${STATE}`,
-      expiresAt: "2026-08-29T12:10:00.000Z",
+      authorizationUrl: `https://dev.app.ohmyho.st/v1/cloudflare/oauth/authorize?request=${STATE}`,
+      expiresAt: "2026-08-30T12:00:00.000Z",
     });
     expect(persistence.claimAuthorization).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -68,14 +70,17 @@ describe("private Cloudflare domain management", () => {
       }),
     );
     expect(JSON.stringify(persistence.claimAuthorization.mock.calls)).not.toContain(STATE);
-    expect(oauth.authorizationUrl).toHaveBeenCalledWith({ state: STATE });
+    expect(oauth.authorizationUrl).not.toHaveBeenCalled();
+    await expect(
+      runtime.startAuthorization({ request: STATE, confirmation: CONFIRMATION }),
+    ).resolves.toContain(`state=${STATE}`);
     const persisted = await persistence.claimAuthorization.mock.results[0]?.value;
     persistence.claimAuthorization.mockResolvedValueOnce({
       ...persisted,
       stateSha256: new Uint8Array(32),
     });
-    await expect(runtime.beginAuthorization(beginInput())).rejects.toThrow(
-      "state conflicts with the requested operation",
+    await expect(runtime.beginAuthorization(beginInput())).rejects.toBeInstanceOf(
+      CloudflareAuthorizationClosedError,
     );
   });
 
@@ -99,14 +104,13 @@ describe("private Cloudflare domain management", () => {
       runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
     ).resolves.toEqual({ status: "authorized" });
 
     expect(persistence.consumeAuthorization).toHaveBeenCalledWith({
       authorizationId: AUTHORIZATION_ID,
       stateSha256: sha256(STATE),
-      principalId: "user:user_1",
       consumedAt: NOW.toISOString(),
     });
     expect(oauth.observeZone).toHaveBeenCalledWith("access-token-secret", "tenant-fixture.com");
@@ -134,7 +138,7 @@ describe("private Cloudflare domain management", () => {
       replayed.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
     ).resolves.toEqual({ status: "invalid" });
     expect(replayed.oauth.exchangeAuthorizationCode).not.toHaveBeenCalled();
@@ -145,9 +149,9 @@ describe("private Cloudflare domain management", () => {
       absent.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
-    ).resolves.toEqual({ status: "zone_observe_failed" });
+    ).resolves.toEqual({ status: "wrong_zone" });
     expect(absent.persistence.putGrant).not.toHaveBeenCalled();
   });
 
@@ -159,7 +163,7 @@ describe("private Cloudflare domain management", () => {
       rejected.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
     ).resolves.toEqual({ status: "token_exchange_failed" });
     expect(JSON.stringify(rejected.persistence.putGrant.mock.calls)).not.toContain(
@@ -172,7 +176,7 @@ describe("private Cloudflare domain management", () => {
       encrypted.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
     ).resolves.toEqual({ status: "token_encrypt_failed" });
 
@@ -182,12 +186,12 @@ describe("private Cloudflare domain management", () => {
       persisted.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
     ).resolves.toEqual({ status: "grant_persist_failed" });
   });
 
-  it("revokes the exchanged refresh token when the callback stores no grant, and keeps the status when that revoke fails", async () => {
+  it("revokes the exchanged refresh token when the callback stores no grant, and distinguishes failed revocation", async () => {
     const zoneChanged = fixture();
     zoneChanged.oauth.observeZone.mockResolvedValueOnce({
       state: "found" as const,
@@ -199,9 +203,9 @@ describe("private Cloudflare domain management", () => {
       zoneChanged.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
-    ).resolves.toEqual({ status: "zone_observe_failed" });
+    ).resolves.toEqual({ status: "wrong_zone" });
     expect(zoneChanged.oauth.revokeRefreshToken).toHaveBeenCalledTimes(1);
     expect(zoneChanged.oauth.revokeRefreshToken).toHaveBeenCalledWith("refresh-token-secret");
 
@@ -211,7 +215,7 @@ describe("private Cloudflare domain management", () => {
       sealing.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
     ).resolves.toEqual({ status: "token_encrypt_failed" });
     expect(sealing.oauth.revokeRefreshToken).toHaveBeenCalledWith("refresh-token-secret");
@@ -223,9 +227,9 @@ describe("private Cloudflare domain management", () => {
       persisted.runtime.completeAuthorization({
         code: "provider-code",
         state: STATE,
-        principalId: "user:user_1",
+        confirmation: CONFIRMATION,
       }),
-    ).resolves.toEqual({ status: "grant_persist_failed" });
+    ).resolves.toEqual({ status: "revocation_failed" });
     expect(persisted.oauth.revokeRefreshToken).toHaveBeenCalledWith("refresh-token-secret");
   });
 
@@ -314,6 +318,14 @@ function fixture() {
   const configureDomains = vi.fn(async () => operation());
   const persistence = {
     claimAuthorization,
+    readAuthorization: vi.fn(async () => ({
+      organizationId: ORGANIZATION_ID,
+      projectId: PROJECT_ID,
+      workosOrganizationId: "org_fixture",
+      principalId: "user:user_1",
+      projectName: "Fixture",
+      zone: "installation.example.test",
+    })),
     consumeAuthorization,
     putGrant,
     readStatus,

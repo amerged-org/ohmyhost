@@ -5,7 +5,6 @@ import { consumeProjectProvisioningQueueBatch } from "../src/queue-consumer.js";
 import {
   createManagedSourcePublicationConsumer,
   parseManagedSourcePublicationMessage,
-  sendWithDeadline,
   type InitializationState,
   type PublicationState,
 } from "../src/managed-source-jobs.js";
@@ -121,36 +120,4 @@ it("routes only exact proven managed locators and retries a processor response w
   await expect(initConsumer.consume(JSON.stringify(initMessage))).resolves.toMatchObject({
     status: "pending",
   });
-});
-
-it("reports a Queue send as timed out after its deadline and as uncertain when it throws", async () => {
-  vi.useFakeTimers();
-  try {
-    const signals: (AbortSignal | undefined)[] = [];
-    const hanging = {
-      send: (_message: string, options: { readonly signal: AbortSignal }) => {
-        signals.push(options.signal);
-        return new Promise<"sent">(() => undefined);
-      },
-    };
-    const pending = sendWithDeadline(hanging, "{}");
-    await vi.advanceTimersByTimeAsync(5_000);
-    await expect(pending).resolves.toBe("timeout");
-    expect(signals[0]?.aborted).toBe(true);
-    await expect(
-      sendWithDeadline(
-        {
-          send: async () => {
-            throw new Error("reply lost");
-          },
-        },
-        "{}",
-      ),
-    ).resolves.toBe("uncertain");
-    await expect(sendWithDeadline({ send: async () => "sent" as const }, "{}")).resolves.toBe(
-      "sent",
-    );
-  } finally {
-    vi.useRealTimers();
-  }
 });

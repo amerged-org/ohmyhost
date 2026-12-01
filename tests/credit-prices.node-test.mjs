@@ -1097,7 +1097,7 @@ test("an AI card published before its activation says that AI calls are refused,
   );
 });
 
-test("the known meters and units are the ones the usage sources and the mail post", async () => {
+test("known credit meters and units match their usage and settlement sources", async () => {
   const sources = {
     "apps/credit-service/src/wfp.ts": ["wfp.requests", "wfp.cpu"],
     "apps/credit-service/src/r2.ts": ["r2.storage.standard", "r2.class_a", "r2.class_b"],
@@ -1106,6 +1106,10 @@ test("the known meters and units are the ones the usage sources and the mail pos
     "apps/control-store/src/catalog/mail/credit.ts": ["mail.sent", "mail.received"],
     "packages/platform/src/shared/ai-gateway.ts": ["ai.cost"],
     "packages/platform/src/shared/browser-gateway.ts": ["browser.duration"],
+    "packages/platform/src/shared/container-job-pricing.ts": [
+      "container-job.basic.duration",
+      "container-job.build.duration",
+    ],
   };
   const listed = Object.values(sources).flat().sort();
   assert.deepEqual(Object.keys(KNOWN_METERS).sort(), listed);

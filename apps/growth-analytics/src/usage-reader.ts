@@ -3,6 +3,7 @@ import { subjectSuppressionKey, type GrowthD1 } from "./event-store.js";
 
 /** The adapter checks the R2 object size and enforces this bound while streaming. */
 export interface UsageReadBucket {
+  /** Returns null for a permanently unreadable object and rejects on a transport error. */
   read(key: string, maxBytes: number): Promise<string | null>;
 }
 export interface UsageCallsPage {
@@ -83,25 +84,25 @@ export async function readUsageCalls(
   const entry = indexes.results[0];
   let retryArchive = false;
   if (entry) {
+    let body: string | null | undefined;
     try {
-      const body = bucket ? await bucket.read(entry.object_key, MAX_BYTES) : null;
+      body = await bucket?.read(entry.object_key, MAX_BYTES);
+    } catch {
+      // A failed read has no result. Keep this shard eligible for the next request.
+    }
+    if (body === undefined) {
+      partial = true;
+      retryArchive = true;
+    } else {
+      after = entry.object_key;
       if (body === null || new TextEncoder().encode(body).byteLength > MAX_BYTES) {
         partial = true;
-        retryArchive = true;
       } else {
         const lines = body.split("\n").filter(Boolean);
         // Exported immutable shards contain at most PAGE_RECORDS observations.
-        if (lines.length > PAGE_RECORDS) {
-          partial = true;
-          retryArchive = true;
-        } else {
-          for (const line of lines) add(line, entry.subject_key);
-          after = entry.object_key;
-        }
+        if (lines.length > PAGE_RECORDS) partial = true;
+        else for (const line of lines) add(line, entry.subject_key);
       }
-    } catch {
-      partial = true;
-      retryArchive = true;
     }
   }
   // Recheck at the end, so a deletion during object I/O also suppresses buffered rows.

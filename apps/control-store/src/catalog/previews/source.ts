@@ -71,7 +71,6 @@ export function acceptedPreviewSourceStatements(
       target_generation=(SELECT source_generation FROM project_preview_source_heads WHERE organization_id=?1 AND project_id=?2),
       target_sequence=(SELECT sequence FROM project_preview_source_heads WHERE organization_id=?1 AND project_id=?2),
       target_commit=(SELECT commit_sha FROM project_preview_source_heads WHERE organization_id=?1 AND project_id=?2),
-      backup_expires_at=CASE WHEN backup_handle IS NOT NULL AND backup_expires_at>?3 AND last_activity_at<?3 THEN strftime('%Y-%m-%dT%H:%M:%f',?3,'+30 days')||'000Z' ELSE backup_expires_at END,
       last_activity_at=MAX(last_activity_at,?3),row_version=row_version+1,updated_at=MAX(updated_at,?3)
       WHERE organization_id=?1 AND project_id=?2 AND retirement='none'
         AND COALESCE(target_sequence,0)<(SELECT sequence FROM project_preview_source_heads WHERE organization_id=?1 AND project_id=?2)`,

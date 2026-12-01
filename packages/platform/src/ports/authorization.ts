@@ -36,6 +36,7 @@ export const AUTHORIZATION_ACTIONS = [
   "mail-domains:read",
   "mail-domains:use",
   "mail-domains:admin",
+  "runtime:use",
 ] as const;
 
 export type AuthorizationAction = (typeof AUTHORIZATION_ACTIONS)[number];

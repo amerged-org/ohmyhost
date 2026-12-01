@@ -77,6 +77,7 @@ describe("GeneratedSdkLocalMcpClient", () => {
     const fixture = await authenticationHttpFixture();
     const token = `sk_${"c".repeat(46)}`;
     const unusedProfiles: ProfileRegistry = {
+      kind: "native",
       list: async () => {
         throw new Error("Unexpected saved-login read");
       },
@@ -91,6 +92,12 @@ describe("GeneratedSdkLocalMcpClient", () => {
       },
       remove: async () => {
         throw new Error("Unexpected native deletion");
+      },
+      prove: async () => {
+        throw new Error("Unexpected saved-login probe");
+      },
+      owning: async () => {
+        throw new Error("Unexpected saved-login ownership");
       },
     };
     try {
@@ -473,13 +480,22 @@ describe("GeneratedSdkLocalMcpClient", () => {
     await expect(client.listDatabaseWebhooks({ projectId, environment: "dev" })).resolves.toEqual({
       items: [databaseWebhook],
     });
+    const { mkdtemp, readFile, writeFile, chmod, symlink, stat, rm } = await import(
+      "node:fs/promises"
+    );
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const outputDirectory = await mkdtemp(join(tmpdir(), "omh-mcp-webhook-"));
+    // Header values come from an owner-private file, never from an argument.
+    const createHeaders = join(outputDirectory, "create-headers.json");
+    await writeFile(createHeaders, JSON.stringify({ "x-tenant": "acme" }), { mode: 0o600 });
     await expect(
       client.createDatabaseWebhook({
         projectId,
         environment: "dev",
         url: databaseWebhook.url,
         eventTypes: ["database.woke"],
-        headers: { "x-tenant": "acme" },
+        headersFile: createHeaders,
         idempotencyKey: "webhook-create-1",
       }),
     ).resolves.toEqual(databaseWebhookCreated);
@@ -502,12 +518,6 @@ describe("GeneratedSdkLocalMcpClient", () => {
       client.replayDatabaseWebhookDelivery({ projectId, environment: "dev", deliveryId }),
     ).resolves.toEqual({ delivery_id: deliveryId, state: "pending" });
     const subscription = { projectId, environment: "dev" as const, subscriptionId: operation.id };
-    const { mkdtemp, readFile, writeFile, chmod, symlink, stat, rm } = await import(
-      "node:fs/promises"
-    );
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const outputDirectory = await mkdtemp(join(tmpdir(), "omh-mcp-webhook-"));
     const outputPath = join(outputDirectory, "subscription.secret");
     const headersFile = join(outputDirectory, "receiver-headers.json");
     const privateHeader = "Bearer private-fixture-header";
@@ -570,6 +580,17 @@ describe("GeneratedSdkLocalMcpClient", () => {
       ).rejects.toMatchObject({ code: "headers_file_invalid" });
       expect(requests).toHaveLength(requestsBeforeExisting);
     }
+    await expect(
+      client.createDatabaseWebhook({
+        projectId,
+        environment: "dev",
+        url: databaseWebhook.url,
+        eventTypes: ["database.woke"],
+        headersFile: publicHeaders,
+        idempotencyKey: "webhook-create-public",
+      }),
+    ).rejects.toMatchObject({ code: "headers_file_invalid" });
+    expect(requests).toHaveLength(requestsBeforeExisting);
     await rm(outputDirectory, { recursive: true, force: true });
     await expect(client.getDatabaseWebhookSubscription(subscription)).resolves.toMatchObject({
       state: "active",
@@ -725,7 +746,6 @@ describe("GeneratedSdkLocalMcpClient", () => {
             environment: "dev",
             url: databaseWebhook.url,
             eventTypes: ["database.woke"],
-            headers: {},
             idempotencyKey: "webhook-create-2",
           }),
       ],
@@ -994,6 +1014,14 @@ describe("GeneratedSdkLocalMcpClient", () => {
       }),
     ).resolves.toEqual(operation);
     await expect(
+      client.migrateDatabase({
+        projectId: project.id,
+        environment: "prod",
+        commitSha: "a".repeat(40),
+        idempotencyKey: "migrate-1",
+      }),
+    ).resolves.toEqual(operation);
+    await expect(
       client.reconcileOperation({
         operationId: operation.id,
         idempotencyKey: "reconcile-1",
@@ -1039,6 +1067,21 @@ describe("GeneratedSdkLocalMcpClient", () => {
       }),
     ).resolves.toEqual(secretDelete);
     await expect(
+      client.createSecretInputRequest({
+        projectId: project.id,
+        environmentId,
+        names: ["GEMINI_API_KEY"],
+      }),
+    ).resolves.toEqual(secretForm);
+    expect(await requests.at(-1)?.json()).toEqual({ names: ["GEMINI_API_KEY"] });
+    await expect(
+      client.getSecretInputRequest({
+        projectId: project.id,
+        environmentId,
+        requestId: secretForm.request_id,
+      }),
+    ).resolves.toEqual(secretFormStatus);
+    await expect(
       client.planRollback({ projectId: project.id, deploymentId: deployment.id }),
     ).resolves.toEqual(rollbackPlan);
     await expect(
@@ -1077,7 +1120,7 @@ describe("GeneratedSdkLocalMcpClient", () => {
 
     const events = await client.listOperationEvents(operation.id, eventRequestController.signal, 1);
     expect(events).toEqual([operationEvent]);
-    expect(requests).toHaveLength(34);
+    expect(requests).toHaveLength(37);
     const accessRequests = requests.filter((request) =>
       new URL(request.url).pathname.includes("/database/access"),
     );
@@ -1216,6 +1259,8 @@ function responseFor(request: Request): unknown {
     return { items: [databaseAccess] };
   }
   if (path.endsWith("/secrets/GEMINI_API_KEY")) return secretDelete;
+  if (path.endsWith("/secret-input-requests") && request.method === "POST") return secretForm;
+  if (path.includes("/secret-input-requests/")) return secretFormStatus;
   if (path.endsWith(":rollback-plan")) return rollbackPlan;
   if (path.endsWith(":delete-plan")) return deletePlan;
   return operation;
@@ -1592,6 +1637,17 @@ const secretDelete: DeleteEnvironmentSecretResult = {
   runtime_provider: "wfp",
   applied_secret_count: 0,
   last_error: null,
+};
+const secretForm = {
+  request_id: "a".repeat(64),
+  url: "https://portal.example.test/mcp/secrets?form=fake",
+  expires_at: "2026-08-24T11:00:00.000Z",
+};
+const secretFormStatus = {
+  request_id: secretForm.request_id,
+  state: "saved" as const,
+  expires_at: secretForm.expires_at,
+  secrets: [{ name: "GEMINI_API_KEY", state: "saved" as const }],
 };
 const rollbackPlan: GuardedActionPlan = destructivePlan("rollback");
 const deletePlan: GuardedActionPlan = destructivePlan("delete");

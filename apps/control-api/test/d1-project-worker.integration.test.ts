@@ -20,6 +20,7 @@ import { applyWorkosSnapshot } from "../../control-store/src/catalog/identity/me
 import { newUlid } from "../../control-store/src/catalog/common.js";
 import { activateTestCore, migrate } from "../../control-store/test/support/control-d1.js";
 import { digest } from "../../control-store/test/support/seed.js";
+import { makePaid } from "../../control-store/test/support/credit-fixtures.js";
 
 const hostState = vi.hoisted(() => ({ env: undefined as unknown }));
 vi.mock("cloudflare:workers", () => ({
@@ -374,7 +375,61 @@ describe("the actual public project Worker uses the private D1 authority", () =>
     ).resolves.toBeNull();
     expect((await db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
   });
+  it("creates a Free starter with implicit workspace and request key, and refuses creating or adding Dev", async () => {
+    const endpoint = "https://dev.app.ohmyho.st/v1/projects";
+    const request = (includeDevelopmentEnvironment?: boolean) =>
+      api.fetch(endpoint, {
+        method: "POST",
+        headers: {
+          authorization: headers.authorization,
+          "content-type": headers["content-type"],
+          "x-request-id": "req_first_app",
+        },
+        body: JSON.stringify({
+          name: "First app",
+          source: { provider: "managed", template: "vite-react" },
+          include_development_environment: includeDevelopmentEnvironment,
+        }),
+      });
+    const denied = await request(true);
+    expect(denied.status, await denied.clone().text()).toBe(402);
+    expect(await denied.json()).toMatchObject({
+      code: "paid_plan_required",
+      detail: "Creating a Dev environment requires a Paid workspace.",
+    });
+
+    const projectIds = [];
+    for (let index = 0; index < 2; index += 1) {
+      const created = await request();
+      const body = (await created.json()) as { project_id: string };
+      expect(created.status, JSON.stringify(body)).toBe(202);
+      expect(body).toMatchObject({
+        next_step: expect.stringContaining("preview_open"),
+        say_to_user: expect.stringContaining("preview"),
+      });
+      projectIds.push(body.project_id);
+      const environments = await db
+        .prepare("SELECT name FROM environments WHERE organization_id=? AND project_id=?")
+        .bind(organizationId, body.project_id)
+        .all<{ name: string }>();
+      expect(environments.results).toEqual([{ name: "prod" }]);
+    }
+    expect(new Set(projectIds).size).toBe(2);
+
+    const addDev = await api.fetch(`${endpoint}/${required(projectIds[0])}/environments/dev`, {
+      method: "POST",
+      headers: { ...headers, "idempotency-key": "free-starter-add-dev" },
+      body: "{}",
+    });
+    expect(addDev.status, await addDev.clone().text()).toBe(402);
+    expect(await addDev.json()).toMatchObject({
+      code: "paid_plan_required",
+      detail: "Adding a Dev environment requires a Paid workspace.",
+    });
+  });
+
   it("creates, dispatches, captures and downloads an isolated export through the actual HTTP Worker, D1 RPC and scoped Node port", async () => {
+    await makePaid(db, organizationId);
     const recoveryHeaders = {
       ...headers,
       "x-fixture-recovery": "1",
@@ -727,6 +782,7 @@ describe("the actual public project Worker uses the private D1 authority", () =>
     const executor = new entry.RecoveryRuntime({}, { CONTROL_CORE: db });
     const { createControlApiWorkerEntrypoint } = await import("../src/worker-main.js");
     const { recoveryOperationView } = await import("../src/d1-recovery-operation.js");
+    await makePaid(db, organizationId);
     const authWorker = (await harness.getWorker("auth")) as {
       fetch(url: string, init?: RequestInit): Promise<Response>;
     };

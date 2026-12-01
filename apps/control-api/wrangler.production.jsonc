@@ -36,6 +36,21 @@
   },
   "services": [
     {
+      "binding": "CONTAINER_JOBS_RUNTIME",
+      "service": "ohmyho-control-store-production",
+      "entrypoint": "ContainerJobsRuntime",
+    },
+    {
+      "binding": "CONTAINER_JOB_DISPATCH",
+      "service": "ohmyho-job-publisher-production",
+      "entrypoint": "JobDispatchRuntime",
+    },
+    {
+      "binding": "CONTAINER_JOB_TRANSFERS",
+      "service": "ohmyho-job-publisher-production",
+      "entrypoint": "JobTransferRuntime",
+    },
+    {
       "binding": "CONNECTION_CONTROL",
       "service": "ohmyho-control-store-production",
       "entrypoint": "ConnectionControlRuntime",
@@ -213,6 +228,41 @@
       "binding": "CREDIT_SERVICE",
       "service": "ohmyho-credit-service-production",
       "entrypoint": "CreditServiceRuntime",
+    },
+    {
+      "binding": "LOCAL_DATABASE_US",
+      "service": "ohmyho-project-database-production-us",
+      "entrypoint": "ProjectDatabaseLocalBridge",
+    },
+    {
+      "binding": "LOCAL_DATABASE_EU",
+      "service": "ohmyho-project-database-production-eu",
+      "entrypoint": "ProjectDatabaseLocalBridge",
+    },
+    {
+      "binding": "LOCAL_STORAGE_BRIDGE",
+      "service": "ohmyho-storage-gateway-production",
+      "entrypoint": "StorageLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_MAIL_BRIDGE",
+      "service": "ohmyho-mail-gateway-production",
+      "entrypoint": "MailLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_AI_BRIDGE",
+      "service": "ohmyho-ai-gateway-production",
+      "entrypoint": "AiLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_BROWSER_BRIDGE",
+      "service": "ohmyho-browser-gateway-production",
+      "entrypoint": "BrowserLocalBridgeEntrypoint",
+    },
+    {
+      "binding": "LOCAL_JOBS_BRIDGE",
+      "service": "ohmyho-job-publisher-production",
+      "entrypoint": "JobsLocalBridgeEntrypoint",
     },
   ],
   "ratelimits": [

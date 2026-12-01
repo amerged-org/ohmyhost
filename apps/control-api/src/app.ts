@@ -1,6 +1,27 @@
+import {
+  executeJob,
+  jobRefusal,
+  jobRoutes,
+  validJobRequest,
+  type JobOperation,
+} from "./container-jobs.js";
+import {
+  CLOUDFLARE_DNS_CONFIRMATION_PATH,
+  CLOUDFLARE_DNS_FORWARD_TOKEN,
+  isCloudflareDnsConfirmationUrl,
+  isCloudflareProviderAuthorizationUrl,
+} from "@ohmyhost/contracts/platform-origins";
+import {
+  CLOUDFLARE_DNS_CALLBACK_PATH,
+  CloudflareRequesterUnverifiedError,
+  cloudflareDnsVerificationCode,
+  confirmCloudflareDns,
+  readCloudflareConfirmationCookie,
+} from "./cloudflare-dns-confirmation.js";
 import { parseMakeAction } from "./make-action-execution.js";
 import { renderStandalonePage, standalonePageCsp } from "./standalone-page.js";
-import { integrationSessionMemberships } from "./integrations.js";
+import { integrationSessionMemberships, type MakeCredentialRequestResult } from "./integrations.js";
+import { parseMakeCredentialSelections } from "@ohmyhost/contracts/connection-management";
 import {
   startUsage,
   usageOperation,
@@ -15,7 +36,11 @@ import {
 } from "./usage-log.js";
 import { restrictionAllows, intersectAuthorizationRestriction } from "@ohmyhost/platform";
 import { isSignupUtm } from "@ohmyhost/contracts/signup-attribution";
+import { isRuntimeLogExcerpt } from "@ohmyhost/contracts/wfp-dispatch";
+import { registerLocalRuntimeBridgeRoutes } from "./local-runtime-bridge.js";
 import { parsePreviewView } from "@ohmyhost/contracts";
+import { normalizeRequestedUserApiKeyPermissions } from "@ohmyhost/contracts/user-api-keys";
+import { parseDatabaseMigrateRequest } from "@ohmyhost/contracts/database-migrations";
 import { parseDatabaseComputeChangeRequest } from "@ohmyhost/contracts/database-sizes";
 import {
   isInstalledPlatformKeyName,
@@ -33,6 +58,7 @@ import {
   nativeProviderUpdate,
   nativeInvite,
   nativeConfigResponse,
+  nativeConfigReadResponse,
   nativeProviderResponse,
   nativeUserResponse,
   nativeUserPageResponse,
@@ -44,8 +70,17 @@ import {
 } from "@ohmyhost/contracts/project-data-changes";
 import {
   frameworkConversionDetail,
+  hasConfigurationFields,
+  type ConfigurationDiagnostic,
   frameworkConversionDiagnosticFromDetail,
 } from "@ohmyhost/contracts/framework-admission";
+import { renderConfigurationExample } from "@ohmyhost/contracts/framework-source-rules";
+import {
+  FIRST_APP_GUIDANCE,
+  parseInvalidRequestFields,
+  projectCreateGuidance,
+  type WorkspaceChoice,
+} from "@ohmyhost/contracts/chat-guidance";
 import { projectHandleProblem, suggestProjectHandles } from "@ohmyhost/project-handles";
 import {
   parseProjectDatabaseWrite,
@@ -56,16 +91,26 @@ import {
   parseProjectDatabaseAccessRequest,
   type ProjectDatabaseAccessRequest,
 } from "@ohmyhost/contracts/database-access";
+import {
+  operationWorkGuidance,
+  SOURCE_PREPARATION_GUIDANCE,
+} from "@ohmyhost/contracts/chat-guidance";
 import { assertOrganizationAccount } from "@ohmyhost/contracts/credit-pricing";
 import { handlePublicEntry } from "./public-entry.js";
 import {
   createOperationDeploymentProgress,
+  OPERATION_DEPLOYMENT_RESULT_SCHEMA_VERSION,
   type DeploymentProgressPhase,
 } from "@ohmyhost/contracts/operation-deployment-result";
-import { assertDatabaseCompute } from "@ohmyhost/contracts/database-compute";
+import {
+  assertDatabaseComputeRead,
+  DATABASE_NOT_SET_UP,
+} from "@ohmyhost/contracts/database-compute";
 import {
   assertDatabaseExecutionUsagePage,
   assertDatabaseSchedule,
+  assertDatabaseScheduleRead,
+  SCHEDULE_NOT_SET_UP,
   assertDatabaseSchedulePage,
   assertDatabaseScheduleDeleted,
   assertDatabaseScheduleRunAccepted,
@@ -196,6 +241,7 @@ import {
   parseMigrationFailureDiagnostic,
   publicOperationFailure,
   publicOperationReconciliation,
+  parsePublicOperationReconciliation,
   type PublicOperationFailure,
 } from "@ohmyhost/contracts/operation-failure";
 import { OrganizationCreationError } from "./organization-onboarding.js";
@@ -234,7 +280,7 @@ import {
 const MAX_JSON_BYTES = 65_600;
 const SECRET_NAME_PATTERN = USER_SECRET_NAME_PATTERN;
 const CLOUDFLARE_OAUTH_COMPLETION_FAILURE_CODES: Readonly<
-  Record<Exclude<CloudflareDomainAuthorizationCompletion, "authorized" | "invalid">, string>
+  Partial<Record<CloudflareDomainAuthorizationCompletion, string>>
 > = Object.freeze({
   token_exchange_failed: "CLOUDFLARE_OAUTH_TOKEN_EXCHANGE_FAILED",
   zone_observe_failed: "CLOUDFLARE_OAUTH_ZONE_OBSERVE_FAILED",
@@ -389,6 +435,33 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         /* Observation is never part of the product result. */
       }
     }
+    // OAuth callbacks consume grants, and reading a checkout can settle its payment.
+    if (
+      context.req.method === "GET" &&
+      context.req.path.startsWith("/v1/") &&
+      !context.req.path.endsWith("/oauth/callback") &&
+      !/^\/v1\/organizations\/[^/]+\/billing\/checkouts\/[^/]+$/u.test(context.req.path) &&
+      context.res.status === 503 &&
+      usageResponse(context.res)?.code === "service_unavailable"
+    ) {
+      const response = context.res;
+      const body = await response.json();
+      const retryAfter = body.retry_after_seconds ?? 5;
+      const headers = new Headers(response.headers);
+      headers.set("Retry-After", String(retryAfter));
+      context.res = setUsageResponse(
+        new Response(
+          JSON.stringify({
+            ...body,
+            detail: `${body.detail} Nothing was changed.`,
+            suggested_action: "Read again after retry_after_seconds.",
+            retry_after_seconds: retryAfter,
+          }),
+          { status: 503, headers },
+        ),
+        { code: "service_unavailable" },
+      );
+    }
     setSecurityHeaders(context, dependencies.allowedOrigins);
   });
 
@@ -436,7 +509,55 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     handlePublicEntry(context.req.raw, dependencies.publicEntry),
   );
 
-  app.get("/v1/cloudflare/oauth/callback", async (context) => {
+  app.on(["GET", "POST"], CLOUDFLARE_DNS_CONFIRMATION_PATH, async (context) => {
+    const requestId = requestIdFor(context, createRequestId);
+    const baseLimit = await enforceBaseLimits(
+      dependencies,
+      requestId,
+      context.req.header("cf-connecting-ip"),
+    );
+    if (baseLimit !== null) return baseLimit;
+    const { cloudflareDomains, cloudflareRequesterIdentity } = dependencies;
+    try {
+      if (!cloudflareDomains || !cloudflareRequesterIdentity)
+        throw new Error("Confirmation unavailable");
+      const response = await confirmCloudflareDns(
+        context.req.raw,
+        cloudflareDomains,
+        cloudflareRequesterIdentity,
+      );
+      if (response !== null) {
+        response.headers.set("X-Request-Id", requestId);
+        return response;
+      }
+      return problem(
+        requestId,
+        409,
+        "confirmation_invalid",
+        "This Cloudflare authorization link is invalid, expired, or already used. Ask the requester for a new link.",
+      );
+    } catch {
+      reportFailure(
+        dependencies,
+        requestId,
+        "CLOUDFLARE_DNS_CONFIRMATION_FAILED",
+        CLOUDFLARE_DNS_CONFIRMATION_PATH,
+      );
+      return problem(
+        requestId,
+        503,
+        "service_unavailable",
+        "Cloudflare authorization is unavailable.",
+        true,
+      );
+    }
+  });
+
+  app.get(CLOUDFLARE_DNS_CALLBACK_PATH, async (context) => {
+    // A HEAD probe must not exchange or consume an OAuth code.
+    if (context.req.raw.method !== "GET")
+      return new Response(null, { status: 405, headers: { Allow: "GET" } });
+
     const requestId = requestIdFor(context, createRequestId);
     const baseLimit = await enforceBaseLimits(
       dependencies,
@@ -463,7 +584,9 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         "confirmation_invalid",
         providerError === "request_forbidden"
           ? "Cloudflare refused authorization. Check that the OAuth application is public and that the selected Cloudflare account permits access, then start a fresh authorization."
-          : "Cloudflare authorization was not granted. Start a fresh authorization and review the selected account and permissions.",
+          : CLOUDFLARE_DNS_FORWARD_TOKEN.test(url.searchParams.get("state") ?? "")
+            ? "Cloudflare authorization was not granted. Open the same link again and review the selected account and permissions."
+            : "Cloudflare authorization was not granted. Start a fresh authorization and review the selected account and permissions.",
       );
     }
     const callbackScope = url.searchParams.get("scope");
@@ -496,7 +619,11 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       );
     }
     const portalSessionPrincipal = dependencies.portalSessionPrincipal;
-    if (dependencies.cloudflareDomains === undefined || portalSessionPrincipal === undefined) {
+    const authorizationId = CLOUDFLARE_DNS_FORWARD_TOKEN.exec(state)?.[1];
+    if (
+      dependencies.cloudflareDomains === undefined ||
+      (!authorizationId && !portalSessionPrincipal)
+    ) {
       return problem(
         requestId,
         503,
@@ -506,22 +633,51 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       );
     }
     try {
-      // Only the user who started the authorization completes it, in a browser signed in to the portal as them.
-      // Without that session nothing is read or consumed, whatever the state is.
-      const principalId = await portalSessionPrincipal(context.req.raw);
-      if (principalId === null) {
+      // Separate scoped DNS consents still use the initiator's portal session.
+      const confirmation = authorizationId
+        ? readCloudflareConfirmationCookie(context.req.raw, authorizationId)
+        : undefined;
+      const principalId = authorizationId ? null : await portalSessionPrincipal?.(context.req.raw);
+      const proof = confirmation ? { confirmation } : principalId ? { principalId } : null;
+      if (proof === null) {
         return problem(
           requestId,
           409,
           "confirmation_invalid",
-          "Sign in to ohmyho.st in this browser as the person who started this Cloudflare authorization, then open the authorization link again.",
+          authorizationId
+            ? "Open the Cloudflare authorization link and continue in this browser."
+            : "Sign in to ohmyho.st in this browser as the person who started this Cloudflare authorization, then open the authorization link again.",
         );
       }
       const outcome = await dependencies.cloudflareDomains.completeAuthorization({
         code,
         state,
-        principalId,
+        ...proof,
       });
+      if (authorizationId && outcome !== "authorized") {
+        const revocationFailed =
+          outcome === "revocation_failed" || outcome === "wrong_zone_revocation_failed";
+        const wrongZone = outcome === "wrong_zone" || outcome === "wrong_zone_revocation_failed";
+        const detail =
+          outcome === "refresh_in_progress"
+            ? "The project is refreshing its Cloudflare connection. Wait a few minutes, then open the same link again."
+            : wrongZone
+              ? "The approved Cloudflare account did not grant access to the requested DNS zone. Ask the requester for a new link, then select the account that owns the zone."
+              : "This Cloudflare authorization attempt is closed. Ask the requester for a new link.";
+        const response = renderStandalonePage({
+          title: wrongZone
+            ? "Requested Cloudflare zone unavailable"
+            : "Cloudflare authorization incomplete",
+          message: detail,
+          status: 409,
+          body: revocationFailed
+            ? '<p>Cloudflare did not confirm revocation. In your Cloudflare profile, open <a href="https://dash.cloudflare.com/?to=/profile/access-management/authorization">Authorized Applications</a> and revoke ohmyho.st.</p>'
+            : "",
+          referrerPolicy: "no-referrer",
+        });
+        response.headers.set("X-Request-Id", requestId);
+        return response;
+      }
       if (outcome === "invalid") {
         return problem(
           requestId,
@@ -531,12 +687,9 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         );
       }
       if (outcome !== "authorized") {
-        reportFailure(
-          dependencies,
-          requestId,
-          CLOUDFLARE_OAUTH_COMPLETION_FAILURE_CODES[outcome],
-          "/v1/cloudflare/oauth/callback",
-        );
+        const code = CLOUDFLARE_OAUTH_COMPLETION_FAILURE_CODES[outcome];
+        if (code !== undefined)
+          reportFailure(dependencies, requestId, code, CLOUDFLARE_DNS_CALLBACK_PATH);
         return problem(
           requestId,
           503,
@@ -560,7 +713,7 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         dependencies,
         requestId,
         "CLOUDFLARE_OAUTH_CALLBACK_FAILED",
-        "/v1/cloudflare/oauth/callback",
+        CLOUDFLARE_DNS_CALLBACK_PATH,
       );
       return problem(
         requestId,
@@ -687,11 +840,24 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
           if (parsed.outcome === "error")
             return problem(requestId, parsed.status, parsed.code, parsed.detail);
           const name = parsed.value["name"],
-            key = context.req.header("idempotency-key");
+            key = context.req.header("idempotency-key"),
+            bodyKeys = Object.keys(parsed.value);
+          let permissions: readonly string[] | undefined;
+          let permissionsValid = true;
+          if (Object.hasOwn(parsed.value, "permissions")) {
+            try {
+              permissions = normalizeRequestedUserApiKeyPermissions(parsed.value["permissions"]);
+              if (permissions === undefined) permissionsValid = false;
+            } catch {
+              permissionsValid = false;
+            }
+          }
           if (
             !key ||
             !/^[A-Za-z0-9._:-]{1,128}$/u.test(key) ||
-            Object.keys(parsed.value).join() !== "name" ||
+            bodyKeys.some((field) => field !== "name" && field !== "permissions") ||
+            !Object.hasOwn(parsed.value, "name") ||
+            !permissionsValid ||
             typeof name !== "string" ||
             name.trim() !== name ||
             name.length < 1 ||
@@ -702,13 +868,14 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
               requestId,
               400,
               "invalid_request",
-              "Supply a token name (1–64 characters) and an Idempotency-Key. User and permissions are server-selected; new tokens have no expiry until revoked.",
+              'Supply a token name (1–64 characters), an Idempotency-Key, and optionally a non-empty unique permissions subset (e.g. ["runtime:use"]); api-keys:manage is never grantable. New tokens have no expiry until revoked.',
             );
           const result = await dependencies.userApiKeys.create({
             principal,
             organizationId,
             name,
             idempotencyKey: key,
+            ...(permissions === undefined ? {} : { permissions }),
           });
           return json(result, result.replayed ? 200 : 201, requestId);
         } catch (error) {
@@ -737,7 +904,7 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
                 : code === "interactive_login_required"
                   ? "A current interactive login is required for token management."
                   : code === "idempotency_key_reused"
-                    ? "This Idempotency-Key already identifies a different token name."
+                    ? "This Idempotency-Key already identifies a different token name or permission set."
                     : "Token management is unavailable.",
             code === "service_unavailable" || code === "api_key_creation_uncertain",
           );
@@ -1007,12 +1174,74 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     try {
       if (!dependencies.currentIdentity) throw new Error("Identity metadata is unavailable");
       const metadata = await dependencies.currentIdentity.read(principal);
+      const organizations = [];
+      const readableProjectOrganizations: Ulid[] = [];
+      const creditReadConcurrency = 4;
+      for (
+        let offset = 0;
+        offset < metadata.organizations.length;
+        offset += creditReadConcurrency
+      ) {
+        const enriched = await Promise.all(
+          metadata.organizations
+            .slice(offset, offset + creditReadConcurrency)
+            .map(async ({ id, name }) => {
+              const organizationId = parseRouteUlid(id);
+              if (organizationId === null) return null;
+              const organization = { id, name };
+              if (
+                principal.authorizationRestriction?.projectIds === undefined &&
+                (await authorize(
+                  dependencies,
+                  principal,
+                  { kind: "organization", organizationId },
+                  "projects:read",
+                )) === "allow"
+              )
+                readableProjectOrganizations.push(organizationId);
+              if (!dependencies.credits) return organization;
+              try {
+                const allowed = await authorize(
+                  dependencies,
+                  principal,
+                  { kind: "organization", organizationId },
+                  "credits:read",
+                );
+                if (allowed !== "allow") return organization;
+                const account = await dependencies.credits.readAccount(organizationId);
+                assertOrganizationAccount(account);
+                if (account.organization_id !== organizationId) return organization;
+                return {
+                  ...organization,
+                  plan: account.plan,
+                  remaining_credits_micros: account.available_micros,
+                };
+              } catch {
+                return organization;
+              }
+            }),
+        );
+        organizations.push(...enriched.filter((organization) => organization !== null));
+      }
+      let firstAppGuidance;
+      if (readableProjectOrganizations.length > 0) {
+        try {
+          const page = await dependencies.persistence.listProjects({
+            organizationIds: readableProjectOrganizations.sort(),
+            limit: 1,
+          });
+          if (page.projects.length === 0) firstAppGuidance = FIRST_APP_GUIDANCE;
+        } catch {
+          // Guidance is optional when project discovery is unavailable.
+        }
+      }
       return json(
         {
           actor_id: principal.actorId,
           organization_ids: [...principal.organizationIds].sort(),
           email: metadata.email,
-          organizations: metadata.organizations,
+          organizations,
+          ...firstAppGuidance,
         },
         200,
         requestId,
@@ -1389,7 +1618,7 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
                 requestId,
                 400,
                 "invalid_request",
-                "Supply enabled, current revision, USD monthly_limit_minor (1000–100000), consent off_session_v1 when enabling or null when disabling, and the original Idempotency-Key. Enable only with explicit Owner approval for recurring off-session payments.",
+                "Supply enabled, current revision, USD monthly_limit_minor (1000–100000), consent off_session_v1 when enabling or null when disabling, and the original Idempotency-Key. Enabling records the Owner's consent to recurring off-session payments.",
               );
             return json(
               await dependencies.billing.configureRecharge({
@@ -1588,7 +1817,10 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         "invalid_request",
         "Supply one organization ID without query parameters.",
       );
-    if (!principal.organizationIds.includes(organizationId))
+    if (
+      principal.authorizationRestriction?.projectIds !== undefined ||
+      !principal.organizationIds.includes(organizationId)
+    )
       return problem(requestId, 404, "resource_not_found", "Resource not found.");
     const allowed = await authorize(
       dependencies,
@@ -1649,11 +1881,9 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     if (principalLimit !== null) return principalLimit;
     const requestIdError = validateCallerRequestId(context);
     if (requestIdError !== null) return problem(requestId, 400, "invalid_request", requestIdError);
-    const idempotencyKey = context.req.header("idempotency-key");
-    if (idempotencyKey === undefined || idempotencyKey.length === 0) {
-      return problem(requestId, 400, "invalid_request", "Idempotency-Key is required.");
-    }
+    const idempotencyKey = context.req.header("idempotency-key") ?? randomUUID();
     if (
+      idempotencyKey.length === 0 ||
       idempotencyKey !== idempotencyKey.trim() ||
       idempotencyKey.length > 128 ||
       containsControlCharacter(idempotencyKey)
@@ -1664,6 +1894,40 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     const parsed = await parseCreateProjectRequest(context);
     if (parsed.outcome === "error") {
       return problem(requestId, parsed.status, parsed.code, parsed.detail);
+    }
+    const principal = authentication.principal;
+    const organizationId =
+      parsed.organizationId ??
+      (principal.organizationIds.length === 1 ? principal.organizationIds[0] : undefined);
+    if (organizationId === undefined) {
+      let workspaceChoices: readonly WorkspaceChoice[] = [];
+      if (principal.organizationIds.length > 0) {
+        try {
+          if (!dependencies.currentIdentity) throw new Error("Identity metadata is unavailable");
+          const identity = await dependencies.currentIdentity.read(principal);
+          workspaceChoices = identity.organizations;
+        } catch {
+          reportFailure(dependencies, requestId, "IDENTITY_METADATA_UNAVAILABLE", "/v1/projects");
+          return problem(
+            requestId,
+            503,
+            "service_unavailable",
+            "Workspace names are unavailable.",
+            true,
+          );
+        }
+      }
+      return problem(
+        requestId,
+        400,
+        "invalid_request",
+        workspaceChoices.length === 0
+          ? "No workspace is visible. Set up or select a workspace before creating a project."
+          : "Choose a workspace by passing its ID as organization_id.",
+        undefined,
+        undefined,
+        { invalidFields: ["organization_id"], workspaceChoices },
+      );
     }
     if (
       parsed.source !== undefined &&
@@ -1680,24 +1944,21 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     const authorization = await authorize(
       dependencies,
       authentication.principal,
-      { kind: "organization", organizationId: parsed.organizationId },
+      { kind: "organization", organizationId },
       "projects:create",
     );
     if (authorization === "unavailable") {
       reportFailure(dependencies, requestId, "AUTHORIZATION_UNAVAILABLE", "/v1/projects");
       return problem(requestId, 503, "service_unavailable", "Authorization is unavailable.", true);
     }
-    if (
-      authorization === "deny" ||
-      !authentication.principal.organizationIds.includes(parsed.organizationId)
-    ) {
+    if (authorization === "deny" || !principal.organizationIds.includes(organizationId)) {
       return problem(requestId, 403, "forbidden", "The requested action is not allowed.");
     }
     const organizationLimit = await enforceLimit(
       dependencies,
       requestId,
       "organization",
-      parsed.organizationId,
+      organizationId,
     );
     if (organizationLimit !== null) return organizationLimit;
 
@@ -1707,25 +1968,29 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       ) => string | undefined;
       const canonicalRequest = serializeCanonicalJson({
         name: parsed.name,
-        organization_id: parsed.organizationId,
+        organization_id: organizationId,
         ...(parsed.source === undefined ? {} : { source: parsed.source }),
         ...(parsed.dataMode === "isolated" ? { data_mode: "isolated" } : {}),
         ...(parsed.region === DEFAULT_HOSTING_REGION ? {} : { region: parsed.region }),
         ...(parsed.devAccessMode === "protected" ? {} : { dev_access_mode: parsed.devAccessMode }),
-        ...(parsed.includeDevelopmentEnvironment ? {} : { include_development_environment: false }),
+        ...(parsed.includeDevelopmentEnvironment === undefined
+          ? {}
+          : { include_development_environment: parsed.includeDevelopmentEnvironment }),
       });
       if (canonicalRequest === undefined) throw new TypeError("Request cannot be canonicalized");
       const digest = createHash("sha256")
         .update(
-          `v1\nPOST\n/v1/projects\n${parsed.organizationId}\n${authentication.principal.actorId}\n${canonicalRequest}`,
+          `v1\nPOST\n/v1/projects\n${organizationId}\n${principal.actorId}\n${canonicalRequest}`,
         )
         .digest();
       const result = await dependencies.persistence.createProject({
-        organizationId: parsed.organizationId,
+        organizationId,
         name: parsed.name,
         dataMode: parsed.dataMode,
         devAccessMode: parsed.devAccessMode,
-        includeDevelopmentEnvironment: parsed.includeDevelopmentEnvironment,
+        ...(parsed.includeDevelopmentEnvironment === undefined
+          ? {}
+          : { includeDevelopmentEnvironment: parsed.includeDevelopmentEnvironment }),
         region: parsed.region,
         principalId: authentication.principal.actorId,
         idempotencyKey,
@@ -1753,15 +2018,28 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         throw new TypeError("Stored operation Location is invalid");
       }
       return setUsageResponse(
-        json(storedBody, result.status, requestId, {
-          Location: result.location,
-        }),
+        json(
+          {
+            ...storedBody,
+            ...projectCreateGuidance(storedBody, parsed.source?.template === "vite-react"),
+          },
+          result.status,
+          requestId,
+          { Location: result.location },
+        ),
         {
           operationId: validUsageOperationId(storedBody["id"]),
           operationStatus: usageState(storedBody["state"]),
         },
       );
     } catch (error) {
+      if (error instanceof OrganizationCreditError && error.code === "paid_plan_required")
+        return problem(
+          requestId,
+          402,
+          "paid_plan_required",
+          "Creating a Dev environment requires a Paid workspace.",
+        );
       if (error instanceof ManagedSourceInitializationError)
         return problem(
           requestId,
@@ -1811,6 +2089,7 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       action: "projects:write",
       responseShape: "operation",
       mutation: true,
+      paidPlanRequiredDetail: "Adding a Dev environment requires a Paid workspace.",
       body: async (requestContext, requestId) => {
         const parsed = await parseJsonObject(requestContext);
         if (parsed.outcome === "error")
@@ -1928,6 +2207,9 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         {
           items: page.projects.map(projectBody),
           ...(page.nextCursor === null ? {} : { next_cursor: page.nextCursor }),
+          ...(query.value.cursor === undefined && page.projects.length === 0
+            ? FIRST_APP_GUIDANCE
+            : {}),
         },
         200,
         requestId,
@@ -2022,10 +2304,26 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
                 current.outcome === "invalid" ? "unauthenticated" : "service_unavailable",
                 "Authentication is required.",
               );
+            const freshPrincipal = current.authentication.principal;
+            if (!freshPrincipal.organizationIds.includes(organizationId))
+              return problem(requestId, 404, "resource_not_found", "Resource not found.");
+            const canDisconnect = await authorize(
+              dependencies,
+              freshPrincipal,
+              { kind: "organization", organizationId },
+              "integrations:manage",
+            );
+            if (canDisconnect !== "allow")
+              return problem(
+                requestId,
+                canDisconnect === "deny" ? 404 : 503,
+                canDisconnect === "deny" ? "resource_not_found" : "service_unavailable",
+                "Resource unavailable.",
+              );
             return json(
               await github.disconnect({
                 organizationId,
-                principal: current.authentication.principal,
+                principal: freshPrincipal,
               }),
               200,
               requestId,
@@ -2167,6 +2465,16 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     },
     {
       method: "POST",
+      path: "/v1/organizations/:organization_id/connections/:grant_id/credential-requests",
+      kind: "credentialCreate",
+    },
+    {
+      method: "GET",
+      path: "/v1/organizations/:organization_id/connections/:grant_id/credential-requests/:request_id",
+      kind: "credentialStatus",
+    },
+    {
+      method: "POST",
       path: "/v1/organizations/:organization_id/connections/action-bindings",
       kind: "bindAction",
     },
@@ -2224,7 +2532,10 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         const limit = await enforceLimit(dependencies, requestId, "organization", org);
         if (limit) return limit;
         const action =
-          route.kind === "disconnect" || route.kind === "import" || route.kind === "bindAction"
+          route.kind === "disconnect" ||
+          route.kind === "import" ||
+          route.kind === "bindAction" ||
+          route.kind === "credentialCreate"
             ? "integrations:manage"
             : "integrations:read";
         const allowed = await authorize(
@@ -2342,6 +2653,81 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         }
         const grantId = parseRouteUlid(context.req.param("grant_id"));
         if (!grantId) return problem(requestId, 404, "resource_not_found", "Resource not found.");
+        if (route.kind === "credentialCreate" || route.kind === "credentialStatus") {
+          let result: MakeCredentialRequestResult;
+          if (route.kind === "credentialCreate") {
+            const key = context.req.header("idempotency-key");
+            if (!key || !/^[A-Za-z0-9._:-]{1,128}$/u.test(key))
+              return problem(requestId, 400, "invalid_request", "Supply an Idempotency-Key.");
+            const body = await parseJsonObject(context);
+            if (body.outcome !== "ok")
+              return problem(requestId, body.status, body.code, body.detail);
+            const providerOrganizationId = body.value["provider_organization_id"];
+            const teamId = body.value["team_id"];
+            if (
+              Object.keys(body.value).length !== 3 ||
+              typeof providerOrganizationId !== "number" ||
+              !Number.isSafeInteger(providerOrganizationId) ||
+              providerOrganizationId < 1 ||
+              typeof teamId !== "number" ||
+              !Number.isSafeInteger(teamId) ||
+              teamId < 1
+            )
+              return problem(
+                requestId,
+                400,
+                "invalid_request",
+                "Supply a Make organization and team.",
+              );
+            let selections: ReturnType<typeof parseMakeCredentialSelections>;
+            try {
+              selections = parseMakeCredentialSelections(body.value["selections"]);
+            } catch {
+              return problem(
+                requestId,
+                400,
+                "invalid_request",
+                "Supply explicit Make app and action selections.",
+              );
+            }
+            if (!port.createMakeCredentialRequest) throw Error();
+            result = await port.createMakeCredentialRequest({
+              organizationId: org,
+              principal,
+              grantId,
+              providerOrganizationId,
+              teamId,
+              selections,
+              idempotencyKey: key,
+            });
+          } else {
+            const credentialRequestId = context.req.param("request_id") ?? "";
+            if (!/^[a-f0-9]{64}$/u.test(credentialRequestId))
+              return problem(
+                requestId,
+                400,
+                "invalid_request",
+                "Supply a valid Make credential request ID.",
+              );
+            if (!port.getMakeCredentialRequest) throw Error();
+            result = await port.getMakeCredentialRequest({
+              organizationId: org,
+              principalId: principal.actorId,
+              grantId,
+              requestId: credentialRequestId,
+            });
+          }
+          if (result.state === "conflict")
+            return problem(
+              requestId,
+              409,
+              "idempotency_key_reused",
+              "The idempotency key belongs to a different Make credential request.",
+            );
+          if (result.state === "denied" || result.state === "not_found")
+            return problem(requestId, 404, "resource_not_found", "Resource not found.");
+          return json(result, 200, requestId, { "cache-control": "no-store" });
+        }
         if (route.kind === "disconnect") {
           const key = context.req.header("idempotency-key"),
             body = await readBoundedBody(context.req.raw, 0);
@@ -3154,7 +3540,10 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       mutation: true,
       body: parseCloudflareAuthorizationBody,
       invoke: async (prepared, body) => {
-        if (dependencies.cloudflareDomains === undefined) throw new Error("Unavailable");
+        if (!dependencies.cloudflareDomains || !dependencies.cloudflareRequesterIdentity)
+          throw new Error("Unavailable");
+        if (!(await dependencies.cloudflareRequesterIdentity(prepared.principal.actorId)))
+          throw new CloudflareRequesterUnverifiedError();
         return {
           status: 201,
           body: cloudflareAuthorizationBody(
@@ -3299,6 +3688,67 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     }),
   );
 
+  for (const operation of Object.keys(jobRoutes) as JobOperation[]) {
+    const route = jobRoutes[operation];
+    app[route.method](route.path, async (context) => {
+      const requestId = requestIdFor(context, createRequestId);
+      const path = context.req.param();
+      let body: unknown = {};
+      if ("body" in route) {
+        const parsed = await parseJsonObject(context);
+        if (parsed.outcome === "error")
+          return problem(requestId, parsed.status, parsed.code, parsed.detail);
+        body = parsed.value;
+      } else {
+        const empty = await readBoundedBody(context.req.raw, 0);
+        if (empty.outcome !== "ok" || empty.text !== "")
+          return problem(requestId, 400, "invalid_request", "This job route expects no body.");
+      }
+      if (new URL(context.req.url).search || !validJobRequest(operation, path, body))
+        return problem(
+          requestId,
+          400,
+          "invalid_request",
+          "The file job request does not match the documented operation.",
+        );
+      return handleEnvironmentSecretRequest(context, dependencies, createRequestId, {
+        action: route.permission,
+        mutation: "mutation" in route,
+        requireDelegation: true,
+        canonicalValue: body,
+        invoke: async ({ context: caller, mutation }) => {
+          if (!dependencies.containerJobs)
+            return problem(
+              requestId,
+              503,
+              "service_unavailable",
+              "Container jobs are unavailable.",
+            );
+          const { organizationId, projectId, environmentId, principalId, delegation } = caller;
+          try {
+            const result = await executeJob(
+              dependencies.containerJobs,
+              operation,
+              { organizationId, projectId, environmentId },
+              { principalId, ...(delegation ? { delegation } : {}) },
+              path,
+              body,
+              mutation.idempotencyKey,
+            );
+            return json(result.body, result.status, requestId, { "Cache-Control": "no-store" });
+          } catch (error) {
+            const code = jobRefusal(error);
+            return problem(
+              requestId,
+              PROBLEM_POLICY[code].status,
+              code,
+              PROBLEM_POLICY[code].title,
+            );
+          }
+        },
+      });
+    });
+  }
   const nativeBase = "/v1/projects/:project_id/environments/:environment_id/auth";
   const nativeHandler =
     (
@@ -3338,7 +3788,12 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
               : nativeInvite;
         const parsed = schema.safeParse(raw.value);
         if (!parsed.success)
-          return problem(requestId, 400, "invalid_request", "Request fields are invalid.");
+          return invalidRequestFields(
+            requestId,
+            parsed.error.issues
+              .filter(({ path }) => path.length > 0)
+              .map(({ path }) => path.map(String).join(".")),
+          );
         body = parsed.data;
       }
       const provider = context.req.param("provider");
@@ -3435,13 +3890,16 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
             });
           if (result === null)
             return problem(requestId, 404, "resource_not_found", "Resource not found.");
-          const responseSchema = operation.startsWith("config-")
-            ? nativeConfigResponse
-            : operation.startsWith("provider-")
-              ? nativeProviderResponse
-              : operation === "users-list"
-                ? nativeUserPageResponse
-                : nativeUserResponse;
+          const responseSchema =
+            operation === "config-read"
+              ? nativeConfigReadResponse
+              : operation === "config-update"
+                ? nativeConfigResponse
+                : operation.startsWith("provider-")
+                  ? nativeProviderResponse
+                  : operation === "users-list"
+                    ? nativeUserPageResponse
+                    : nativeUserResponse;
           return json(
             responseSchema.parse(result),
             operation === "user-create" ? 201 : 200,
@@ -3544,6 +4002,86 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     },
   );
 
+  // A protected form for one to ten secrets of a signed-in CLI or user API token. The value never crosses this API.
+  app.post(
+    "/v1/projects/:project_id/environments/:environment_id/secret-input-requests",
+    async (context) => {
+      const requestId = requestIdFor(context, createRequestId);
+      const parsed = await parseStrictJsonBody(context, requestId, (value) => {
+        const names = value["names"];
+        return hasExactKeys(value, ["names"]) &&
+          Array.isArray(names) &&
+          names.length >= 1 &&
+          names.length <= 10 &&
+          names.every((name) => typeof name === "string" && isUserSecretName(name, "set")) &&
+          new Set(names).size === names.length
+          ? { names: names as string[] }
+          : null;
+      });
+      if (parsed.outcome === "error") return parsed.response;
+      return handleEnvironmentSecretRequest(context, dependencies, createRequestId, {
+        action: "secrets:write",
+        canonicalValue: parsed.value,
+        invoke: async (prepared) => {
+          const port = dependencies.secretInputRequests;
+          if (port === undefined)
+            return problem(
+              prepared.context.requestId,
+              503,
+              "service_unavailable",
+              "Secret input requests are unavailable.",
+              true,
+            );
+          const created = await port.create({
+            principal: prepared.principal,
+            organizationId: prepared.context.organizationId,
+            projectId: prepared.context.projectId,
+            environmentId: prepared.context.environmentId,
+            names: parsed.value.names,
+          });
+          return created === null
+            ? problem(prepared.context.requestId, 404, "resource_not_found", "Resource not found.")
+            : json(created, 201, prepared.context.requestId);
+        },
+      });
+    },
+  );
+
+  app.get(
+    "/v1/projects/:project_id/environments/:environment_id/secret-input-requests/:request_id",
+    async (context) => {
+      const requestId = requestIdFor(context, createRequestId);
+      const secretRequestId = context.req.param("request_id");
+      if (!/^[a-f0-9]{64}$/u.test(secretRequestId))
+        return problem(requestId, 400, "invalid_request", "Request ID is invalid.");
+      return handleEnvironmentSecretRequest(context, dependencies, createRequestId, {
+        action: "secrets:write",
+        canonicalValue: null,
+        invoke: async (prepared) => {
+          const port = dependencies.secretInputRequests;
+          if (port === undefined)
+            return problem(
+              prepared.context.requestId,
+              503,
+              "service_unavailable",
+              "Secret input requests are unavailable.",
+              true,
+            );
+          const state = await port.status({
+            principalId: prepared.principal.actorId,
+            organizationId: prepared.context.organizationId,
+            projectId: prepared.context.projectId,
+            environmentId: prepared.context.environmentId,
+            requestId: secretRequestId,
+          });
+          return state === null
+            ? problem(prepared.context.requestId, 404, "resource_not_found", "Resource not found.")
+            : json(state, 200, prepared.context.requestId);
+        },
+      });
+    },
+  );
+
   app.delete(
     "/v1/projects/:project_id/environments/:environment_id/secrets/:secret_name",
     async (context) => {
@@ -3626,6 +4164,30 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     }),
   );
 
+  app.post("/v1/projects/:project_id/database/migrations", async (context) =>
+    handleProductSurfaceRequest(context, dependencies, createRequestId, {
+      action: "deployments:create",
+      mutation: true,
+      responseShape: "operation",
+      body: (context, requestId) =>
+        parseStrictJsonBody(context, requestId, (value) => {
+          try {
+            return parseDatabaseMigrateRequest(value);
+          } catch {
+            return null;
+          }
+        }),
+      invoke: async (prepared, body) => {
+        if (!dependencies.databaseMigrations) throw new Error("Database migrations unavailable");
+        return dependencies.databaseMigrations.migrate({
+          ...prepared.context,
+          ...prepared.mutation,
+          ...body,
+        });
+      },
+    }),
+  );
+
   app.get("/v1/projects/:project_id/database/compute", async (context) => {
     const parameters = new URL(context.req.url).searchParams,
       environment = parameters.get("environment") ?? "dev";
@@ -3644,13 +4206,13 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       action: "projects:read",
       responseShape: "database-compute",
       invoke: async (prepared) => {
-        if (!dependencies.databaseCompute)
-          throw new Error("Database compute reporting unavailable");
-        const value = await dependencies.databaseCompute.get({
-          ...prepared.context,
-          environment: environment as "dev" | "prod",
-        });
-        return value ? { status: 200, body: { ...value } } : null;
+        const compute = await readProjectDatabaseCompute(
+          dependencies,
+          prepared.context,
+          environment as "dev" | "prod",
+        );
+        if (compute === undefined) return null;
+        return { status: 200, body: compute === null ? DATABASE_NOT_SET_UP : { ...compute } };
       },
     });
   });
@@ -3884,9 +4446,12 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         const result =
           (await dependencies.managedSources?.getSource(prepared.context)) ??
           (await dependencies.productSurface.getSource(prepared.context));
-        return result === null || fullBinding
-          ? result
-          : { ...result, body: defaultProjectSource(result.body) };
+        if (result === null) return null;
+        const body = fullBinding ? result.body : defaultProjectSource(result.body);
+        return {
+          ...result,
+          body: body["status"] === "pending" ? { ...body, ...SOURCE_PREPARATION_GUIDANCE } : body,
+        };
       },
     });
   });
@@ -4080,17 +4645,44 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
   });
 
   app.post("/v1/projects/:project_id/deployments:plan", async (context) => {
-    return handleProductSurfaceRequest(context, dependencies, createRequestId, {
-      action: "deployments:plan",
-      responseShape: "deployment-plan",
-      body: parseDeploymentPlanBody,
-      invoke: (prepared, body) =>
-        dependencies.productSurface.planDeployment({
-          ...prepared.context,
-          commitSha: body.commitSha,
-          environment: body.environment,
+    // Leave three seconds of the CLI's 30-second HTTP timeout for time outside this route.
+    const timeoutMs = 27_000;
+    const deadlineMs = Date.now() + timeoutMs;
+    const requestId = requestIdFor(context, createRequestId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        new Promise<Response>((resolve) => {
+          timer = setTimeout(
+            () =>
+              resolve(
+                problem(
+                  requestId,
+                  503,
+                  "service_unavailable",
+                  "Deployment planning timed out.",
+                  true,
+                ),
+              ),
+            timeoutMs,
+          );
         }),
-    });
+        handleProductSurfaceRequest(context, dependencies, () => requestId, {
+          action: "deployments:plan",
+          responseShape: "deployment-plan",
+          body: parseDeploymentPlanBody,
+          invoke: (prepared, body) =>
+            dependencies.productSurface.planDeployment({
+              ...prepared.context,
+              commitSha: body.commitSha,
+              environment: body.environment,
+              deadlineMs,
+            }),
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   app.post("/v1/projects/:project_id/deployments", async (context) => {
@@ -4182,6 +4774,114 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
         },
       },
     );
+  });
+
+  registerLocalRuntimeBridgeRoutes(app, dependencies, {
+    enforceWsBaseLimit: async (context) => {
+      const requestId = requestIdFor(context, createRequestId);
+      return enforceBaseLimits(dependencies, requestId, context.req.header("cf-connecting-ip"));
+    },
+    authorizeRuntimeProject: async (context, rawProjectId) => {
+      const requestId = requestIdFor(context, createRequestId);
+      const baseLimit = await enforceBaseLimits(
+        dependencies,
+        requestId,
+        context.req.header("cf-connecting-ip"),
+      );
+      if (baseLimit !== null) return { ok: false, response: baseLimit };
+      const auth = await authenticate(context, dependencies);
+      if (auth.outcome === "invalid") {
+        return {
+          ok: false,
+          response: problem(requestId, 401, "unauthenticated", "Authentication is required."),
+        };
+      }
+      if (auth.outcome === "unavailable") {
+        return {
+          ok: false,
+          response: problem(
+            requestId,
+            503,
+            "service_unavailable",
+            "Authentication is unavailable.",
+            true,
+          ),
+        };
+      }
+      const principal = auth.authentication.principal;
+      const principalLimit = await enforcePrincipalLimits(dependencies, requestId, principal);
+      if (principalLimit !== null) return { ok: false, response: principalLimit };
+      const projectId = parseRouteUlid(rawProjectId);
+      if (projectId === null) {
+        return {
+          ok: false,
+          response: problem(requestId, 400, "invalid_request", "Project ID is invalid."),
+        };
+      }
+      // Accept either narrow `runtime:use` tokens or existing Owner tokens holding `projects:write`.
+      let visible = await findVisibleProject(dependencies, principal, projectId, {
+        action: "runtime:use",
+      });
+      let grantedAction: "runtime:use" | "projects:write" = "runtime:use";
+      if (visible.outcome === "not_found") {
+        visible = await findVisibleProject(dependencies, principal, projectId, {
+          action: "projects:write",
+        });
+        grantedAction = "projects:write";
+      }
+      if (visible.outcome === "unavailable") {
+        return {
+          ok: false,
+          response: problem(
+            requestId,
+            503,
+            "service_unavailable",
+            "Authorization is unavailable.",
+            true,
+          ),
+        };
+      }
+      if (visible.outcome === "not_found") {
+        return {
+          ok: false,
+          response: problem(requestId, 404, "resource_not_found", "Resource not found."),
+        };
+      }
+      const projectLimit = await enforceLimit(dependencies, requestId, "project", projectId);
+      if (projectLimit !== null) return { ok: false, response: projectLimit };
+      const orgLimit = await enforceLimit(
+        dependencies,
+        requestId,
+        "organization",
+        visible.project.organizationId,
+      );
+      if (orgLimit !== null) return { ok: false, response: orgLimit };
+      const decision = await authorize(
+        dependencies,
+        principal,
+        { kind: "project", organizationId: visible.project.organizationId, projectId },
+        grantedAction,
+      );
+      if (decision === "unavailable") {
+        return {
+          ok: false,
+          response: problem(
+            requestId,
+            503,
+            "service_unavailable",
+            "Authorization is unavailable.",
+            true,
+          ),
+        };
+      }
+      if (decision === "deny") {
+        return {
+          ok: false,
+          response: problem(requestId, 404, "resource_not_found", "Resource not found."),
+        };
+      }
+      return { ok: true, organizationId: visible.project.organizationId, projectId };
+    },
   });
 
   app.post("/v1/projects/:project_id/deployments/*", async (context) => {
@@ -4478,14 +5178,22 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
       reportFailure(dependencies, requestId, "AUTHENTICATION_UNAVAILABLE", "/v1/project-handles");
       return problem(requestId, 503, "service_unavailable", "Authentication is unavailable.", true);
     }
-    const principalLimit = await enforcePrincipalLimits(
-      dependencies,
-      requestId,
-      authenticationResult.authentication.principal,
-    );
+    const { principal } = authenticationResult.authentication;
+    const principalLimit = await enforcePrincipalLimits(dependencies, requestId, principal);
     if (principalLimit !== null) return principalLimit;
     const requestIdError = validateCallerRequestId(context);
     if (requestIdError !== null) return problem(requestId, 400, "invalid_request", requestIdError);
+    const restriction = principal.authorizationRestriction;
+    const scope = principal.authorizationScopeConstraint;
+    if (
+      !principal.organizationIds.some((id) => restriction?.organizationIds?.includes(id) ?? true) ||
+      !(["projects:read", "projects:create"] as const).some(
+        (action) =>
+          (restriction?.actions?.includes(action) ?? true) &&
+          (scope === undefined || scope.includes(action)),
+      )
+    )
+      return problem(requestId, 403, "forbidden", "The requested action is not allowed.");
     const handle = context.req.param("handle") ?? "";
     if (handle.length === 0 || handle.length > 120 || containsControlCharacter(handle))
       return problem(requestId, 400, "invalid_request", "A handle is required.");
@@ -4541,13 +5249,16 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
             return null;
           }
         }),
-      invoke: (prepared, body) => {
+      invoke: async (prepared, body) => {
         if (!dependencies.projectDatabaseWrite) throw new Error("Database writes unavailable");
-        return dependencies.projectDatabaseWrite({
+        const result = await dependencies.projectDatabaseWrite({
           ...prepared.context,
           ...prepared.mutation,
           ...body,
         });
+        if (result === null)
+          await checkDatabaseSetup(dependencies, prepared.context, body.environment);
+        return result;
       },
     }),
   );
@@ -4565,7 +5276,10 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
           ...prepared.context,
           ...query,
         });
-        if (result === null) return null;
+        if (result === null) {
+          await checkDatabaseSetup(dependencies, prepared.context, query.environment);
+          return null;
+        }
         return {
           status: 200,
           body: {
@@ -4731,7 +5445,23 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
     }
     const operationLimit = await enforceOperationLimits(dependencies, requestId, result);
     if (operationLimit !== null) return operationLimit;
-    const body = operationBody(result.operation);
+    const operation = result.operation;
+    const reconciliation = operation.reconciliation;
+    const body = operationBody({
+      ...operation,
+      ...(reconciliation?.state !== "required" || reconciliation.recovery !== undefined
+        ? {}
+        : {
+            reconciliation: {
+              ...reconciliation,
+              recovery: {
+                failing_step: "workflow_recovery",
+                cause: "unknown",
+                can_reconcile: true,
+              },
+            },
+          }),
+    });
     if (result.operation.blockingOperationId !== undefined)
       body["blocking_operation_id"] = parseUlid(result.operation.blockingOperationId);
     // A failed deployment is diagnosed from its own logs, which this names in every state.
@@ -4808,6 +5538,42 @@ export function createControlApi(dependencies: ControlApiDependencies): Hono {
           });
         }
       }
+    }
+    const progress = body["progress"] as
+      | ReturnType<typeof createOperationDeploymentProgress>
+      | undefined;
+    const recovery = body["reconciliation"] as
+      | ReturnType<typeof publicOperationReconciliation>
+      | undefined;
+    body["work"] = operationWorkGuidance({
+      kind: operation.kind ?? (operation.deploymentId === undefined ? "other" : "deployment"),
+      state: operation.state,
+      step:
+        (recovery === undefined ? undefined : operation.providerObservationStep) ??
+        recovery?.failing_step ??
+        (recovery?.state === "pending" ? "reconciling" : (progress?.phase ?? operation.state)),
+      stepAt:
+        recovery?.observed_at ??
+        operation.deploymentObservation?.buildCompletedAt ??
+        operation.updatedAt,
+      now: dependencies.clock.now(),
+      blocking: operation.blockingOperationId !== undefined,
+      ...(recovery === undefined ? {} : { reconciliation: recovery }),
+      ...(progress === undefined
+        ? {}
+        : {
+            deploymentNextStep: `Read operation_get after ${progress.next_poll_after_seconds} seconds.`,
+          }),
+    });
+    const deployment = operation.result;
+    if (
+      operation.state === "succeeded" &&
+      deployment?.schemaVersion === OPERATION_DEPLOYMENT_RESULT_SCHEMA_VERSION &&
+      deployment.operationId === operation.operationId &&
+      (operation.deploymentId === undefined || deployment.deploymentId === operation.deploymentId)
+    ) {
+      const url = publicProdSiteUrl(deployment.url);
+      if (url !== null) Object.assign(body, publishedLiveSiteGuidance(url));
     }
     return setUsageResponse(json(body, 200, requestId), {
       operationId: validUsageOperationId(result.operation.operationId),
@@ -5258,6 +6024,7 @@ function functionRunBody(run: FunctionRunView): Record<string, unknown> {
 }
 
 interface PreparedEnvironmentSecretRequest {
+  readonly principal: AuthenticatedPrincipal;
   readonly context: EnvironmentSecretContext;
   readonly mutation: {
     readonly idempotencyKey: string;
@@ -5411,15 +6178,17 @@ async function handleSharedMailRequest(
         : undefined;
     }
     const authorizeDomain = async (
-      rawId: string,
+      rawId: string | null,
       action: "mail-domains:read" | "mail-domains:use",
     ) => {
-      const domainId = parseRouteUlid(rawId);
-      if (!domainId) return false;
+      const domainId = rawId === null ? null : parseRouteUlid(rawId);
+      if (rawId !== null && domainId === null) return false;
       const domainDecision = await authorize(
         dependencies,
         principal,
-        { kind: "mail_domain", organizationId, mailDomainId: domainId },
+        domainId === null
+          ? { kind: "organization", organizationId }
+          : { kind: "mail_domain", organizationId, mailDomainId: domainId },
         action,
       );
       if (domainDecision === "unavailable") throw new Error("authorization_unavailable");
@@ -5477,6 +6246,7 @@ async function handleEnvironmentSecretRequest(
   createRequestId: () => string,
   options: {
     readonly action:
+      | "deployments:create"
       | "auth:read"
       | "auth:manage"
       | "secrets:read"
@@ -5486,6 +6256,7 @@ async function handleEnvironmentSecretRequest(
       | "projects:read"
       | "projects:write";
     readonly mutation?: boolean;
+    readonly requireDelegation?: boolean;
     readonly canonicalValue: unknown;
     readonly invoke: (prepared: PreparedEnvironmentSecretRequest) => Promise<Response>;
   },
@@ -5557,15 +6328,17 @@ async function handleEnvironmentSecretRequest(
     .digest();
   try {
     const handoff = principal.handoffDelegation;
-    const proof = options.mutation
+    const requiresProof = options.mutation || options.requireDelegation;
+    const proof = requiresProof
       ? (handoff ??
         (principal.connectUser === undefined
           ? undefined
           : await dependencies.remoteDelegation?.(principal, projectId)))
       : undefined;
-    if (options.mutation && principal.connectUser !== undefined && !proof)
+    if (requiresProof && principal.connectUser !== undefined && !proof)
       return problem(requestId, 404, "resource_not_found", "Resource not found.");
     return await options.invoke({
+      principal,
       context: {
         organizationId: visible.project.organizationId,
         projectId,
@@ -5573,6 +6346,9 @@ async function handleEnvironmentSecretRequest(
         principalId: principal.actorId,
         requestId,
         ...(proof ? { delegation: handoff ?? acceptedDelegation(proof, options.action) } : {}),
+        ...(principal.secretRequestSubmission === undefined
+          ? {}
+          : { secretRequest: principal.secretRequestSubmission }),
       },
       mutation: { idempotencyKey, canonicalRequestDigest },
     });
@@ -5809,6 +6585,7 @@ async function handleProductSurfaceRequest<T = undefined>(
     /** Requires If-Match without a confirmation token: the caller acts on the state it read. */
     readonly guarded?: boolean;
     readonly requireEtag?: boolean;
+    readonly paidPlanRequiredDetail?: string;
     readonly body?: (
       context: Context,
       requestId: string,
@@ -5898,7 +6675,11 @@ async function handleProductSurfaceRequest<T = undefined>(
       principal.handoffDelegation ??
       (principal.connectUser === undefined
         ? undefined
-        : await dependencies.remoteDelegation?.(principal, projectId));
+        : await dependencies.remoteDelegation?.(
+            principal,
+            projectId,
+            options.mutation ? undefined : options.action,
+          ));
   } catch {
     return problem(
       requestId,
@@ -6046,6 +6827,14 @@ async function handleProductSurfaceRequest<T = undefined>(
           ? `Add the repository to the GitHub installation at ${error.settingsUrl ?? "the installation settings"}, then repeat this link request.`
           : "Connect GitHub once for this workspace with github connect, then repeat this link request.",
       );
+    if (error instanceof DatabaseNotSetUpError) {
+      return problem(
+        requestId,
+        409,
+        "database_not_set_up",
+        "This project has no database in the selected environment yet.",
+      );
+    }
     if (error instanceof ProjectDatabaseWriteError) {
       if (error.code === "scope")
         return problem(requestId, 404, "resource_not_found", "Resource not found.");
@@ -6203,12 +6992,19 @@ async function handleProductSurfaceRequest<T = undefined>(
         "forbidden",
         "A current owner session and matching GitHub authorization are required.",
       );
+    if (error instanceof CloudflareRequesterUnverifiedError)
+      return problem(
+        requestId,
+        403,
+        "forbidden",
+        "A verified ohmyho.st account email is required to request Cloudflare authorization.",
+      );
     if (error instanceof CloudflareZoneNotBoundError)
       return problem(
         requestId,
         409,
         "cloudflare_zone_not_bound",
-        "Configure a project domain in this DNS zone before requesting Cloudflare authorization.",
+        "Prove ownership of the project hostname or declare a project mail sender in this DNS zone before requesting Cloudflare authorization.",
       );
     if (error instanceof CloudflareDnsAuthorizationClosedError)
       return problem(
@@ -6222,7 +7018,8 @@ async function handleProductSurfaceRequest<T = undefined>(
         requestId,
         402,
         "paid_plan_required",
-        "A currently paid organization plan is required to activate project mail, and a customer domain unless the project shows the powered-by flag. Existing resources were not removed.",
+        options.paidPlanRequiredDetail ??
+          "A currently paid organization plan is required to activate project mail, and a customer domain unless the project shows the powered-by flag. Existing resources were not removed.",
       );
     if (error instanceof IdempotencyKeyReusedError) {
       return problem(
@@ -6242,11 +7039,16 @@ async function handleProductSurfaceRequest<T = undefined>(
     if (error instanceof ProjectDomainDeletionRequiredError)
       return problem(requestId, 409, "project_domain_delete_required", error.message);
     if (error instanceof ProductSurfaceConflictError) {
+      const { diagnostic } = error;
+      const code = diagnostic?.code === "source_syntax_error" ? diagnostic.code : error.reason;
       return problem(
         requestId,
         409,
-        error.reason,
-        frameworkConversionDetail(error.diagnostic) ?? conflictDetail(error.reason),
+        code,
+        frameworkConversionDetail(diagnostic) ?? conflictDetail(error.reason),
+        undefined,
+        undefined,
+        hasConfigurationFields(diagnostic) ? { configuration: diagnostic } : undefined,
       );
     }
     if (
@@ -6272,13 +7074,13 @@ async function handleProductSurfaceRequest<T = undefined>(
       );
     }
     // Disagreeing admission policies are a platform fault: the same answer, its own report.
+    const policyInconsistent = error instanceof SourceAdmissionPolicyInconsistentError;
     reportFailure(
       dependencies,
       requestId,
-      error instanceof SourceAdmissionPolicyInconsistentError
-        ? "SOURCE_ADMISSION_POLICY_INCONSISTENT"
-        : "PRODUCT_SURFACE_UNAVAILABLE",
+      policyInconsistent ? "SOURCE_ADMISSION_POLICY_INCONSISTENT" : "PRODUCT_SURFACE_UNAVAILABLE",
       safeRouteLabel(context.req.path),
+      policyInconsistent ? undefined : safeFailureCause(error),
     );
     return problem(
       requestId,
@@ -6298,10 +7100,26 @@ function conflictDetail(reason: ProductSurfaceConflictError["reason"]): string {
       "This project has only Prod. Select environment prod, or add Dev with 'ohmyhost project dev add'.",
     auto_deploy_source_unavailable:
       "Auto-deploy follows a linked GitHub repository, and this project has none ready. Connect GitHub and link the repository, then enable auto-deploy again.",
+    source_switch_unsupported:
+      "This project uses managed source. Switching its source provider to GitHub is currently unsupported.",
     cutover_pending:
       "A database provider cutover of this project is still pending. Wait for it to finish, then repeat the request.",
     project_operation_in_progress:
-      "Another change to this project is still running, such as a database write, a compute change or a data change. Wait for it to finish, then repeat the request.",
+      "Another change to this project is still running, such as a database write, a compute change, a database migration or a data change. Wait for it to finish, then repeat the request.",
+    database_migrate_no_files:
+      "The saved version declares no database or its migrations folder holds no file; declare database.enabled and add YYYYMMDDHHMMSS_name.sql files.",
+    database_migrate_paid_required:
+      "The Dev database needs a Paid workspace; apply the migration files to Prod instead, or activate Paid first.",
+    database_migrate_publication_required:
+      "This connection may not publish, and the migration would change the live database; reconnect with publication permission.",
+    database_migrate_files_invalid:
+      "A migration file is empty, larger than 256 KiB, not UTF-8 text, has a byte-order mark or carriage returns, or the folder holds more than 128 files.",
+    deployment_source_not_ready: "This project has no ready source available for planning.",
+    deployment_source_changed: "The project's source or repository grant changed during planning.",
+    github_source_access_denied:
+      "GitHub refused access to the linked repository or requested commit.",
+    source_archive_too_large: "The source archive exceeds a size or entry limit for inspection.",
+    source_archive_unsupported: "The source archive is malformed or uses unsupported entries.",
     source_commit_not_found:
       "The requested commit is not available in the linked GitHub repository; push that commit or plan an available SHA.",
     domain_hostname_taken:
@@ -6343,6 +7161,8 @@ function conflictDetail(reason: ProductSurfaceConflictError["reason"]): string {
     promotion_target_stale: "The production head changed after promotion was planned.",
     promotion_invalid_target: "Only a succeeded current dev deployment can be promoted to prod.",
     mail_domain_conflict: "The project already has a different sender domain.",
+    native_auth_launch_unavailable: publicOperationFailure("native_auth_launch_unavailable")
+      .message,
     mail_domain_required:
       "This app declares mail, so it needs the project's own verified sender domain before planning.",
     storage_jurisdiction_conflict: publicOperationFailure("storage_jurisdiction_conflict").message,
@@ -6364,10 +7184,15 @@ function conflictDetail(reason: ProductSurfaceConflictError["reason"]): string {
 function cloudflareAuthorizationBody(
   value: CloudflareDomainAuthorizationView,
 ): Record<string, unknown> {
+  const url = new URL(value.authorizationUrl);
+  const handoff = isCloudflareDnsConfirmationUrl(url, value.authorizationId)
+    ? url.searchParams.get("request")
+    : null;
   return {
     authorization_id: value.authorizationId,
     authorization_url: value.authorizationUrl,
     expires_at: value.expiresAt,
+    ...(handoff === null ? {} : { verification_code: cloudflareDnsVerificationCode(handoff) }),
   };
 }
 
@@ -6430,14 +7255,16 @@ function productSurfaceResponse(
     throw new TypeError("Product response ETag missing");
   if (!requireEtag && result.etag !== undefined)
     throw new TypeError("Unexpected product response ETag");
-  if (result.etag !== undefined) headers["ETag"] = result.etag;
   const body = validateProductResponseBody(responseShape, result.body);
+  const responseBody = withLiveSiteGuidance(responseShape, body);
+  if (result.etag !== undefined)
+    headers["ETag"] = responseBody === body ? result.etag : strongResourceEtag(responseBody);
   if (databaseWrite && result.location !== `/v1/operations/${String(body["operation_id"])}`)
     throw new TypeError("Database write Location does not match receipt");
   if (expectsOperation && result.location !== `/v1/operations/${String(body["id"])}`) {
     throw new TypeError("Product operation Location does not match its body");
   }
-  const response = json(body, result.status, requestId, headers);
+  const response = json(responseBody, result.status, requestId, headers);
   if (expectsOperation)
     return setUsageResponse(response, {
       operationId: validUsageOperationId(body["id"]),
@@ -6449,6 +7276,37 @@ function productSurfaceResponse(
       operationStatus: usageState(body["state"]),
     });
   return response;
+}
+
+function withLiveSiteGuidance(
+  shape: ProductResponseShape,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const plan = shape === "deployment-plan" && body["environment"] === "prod";
+  if (!plan && (shape !== "deployment" || body["status"] !== "active")) return body;
+  const url = publicProdSiteUrl(body[plan ? "route" : "url"]);
+  if (url === null) return body;
+  return plan
+    ? {
+        ...body,
+        next_step: `Review the plan. If the user asked to publish, call deployment_create with this plan ID and read operation_get until it succeeds. Then verify ${url}.`,
+        say_to_user: `Your app will be public at ${url} once this deployment is active.`,
+      }
+    : { ...body, ...publishedLiveSiteGuidance(url) };
+}
+
+function publicProdSiteUrl(url: unknown): string | null {
+  if (typeof url !== "string") return null;
+  const handle = /^https:\/\/([a-z0-9-]+)\.(?:dev\.)?check\.omh\.st(?![\s\S])/u.exec(url)?.[1];
+  // The reserved word `dev` excludes protected Dev gateway addresses from this guidance.
+  return projectHandleProblem(handle) === null ? url : null;
+}
+
+function publishedLiveSiteGuidance(url: string) {
+  return {
+    next_step: `Open ${url} and try the app's main action before telling the user it works.`,
+    say_to_user: `Your app was published at ${url}.`,
+  };
 }
 
 function validateProductResponseBody(
@@ -6468,7 +7326,7 @@ function validateProductResponseBody(
       );
       return body as Record<string, unknown>;
     case "database-compute":
-      assertDatabaseCompute(body);
+      assertDatabaseComputeRead(body);
       return body as unknown as Record<string, unknown>;
     case "project-context":
       assertProjectContext(body);
@@ -6742,8 +7600,8 @@ const DIAGNOSTIC_EXCERPT_FORBIDDEN_PATTERN = /(?![\t\n])\p{Cc}|\p{Cs}/u;
 
 /**
  * One page of a deployment's diagnostics. A running application holds its environment's secrets,
- * so the answer its health check quoted may repeat one: like a query of the project's database,
- * only its owner (`projects:write`) reads that answer; a member sees its route and status.
+ * so a health-check answer or a console excerpt may repeat one. Only the project owner
+ * (`projects:write`) reads these excerpts. A member sees the route and status.
  */
 async function listDeploymentDiagnostics(
   routeDeploymentId: string,
@@ -6774,7 +7632,9 @@ async function listDeploymentDiagnostics(
     owner === "allow"
       ? page.items
       : page.items.map((item) =>
-          item["code"] === "HEALTH_CHECK_FAILED"
+          item["code"] === "HEALTH_CHECK_FAILED" ||
+          item["code"] === "RUNTIME_FAILED" ||
+          item["code"] === "RUNTIME_EXCEPTION"
             ? Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith("excerpt")))
             : item,
         );
@@ -6809,24 +7669,26 @@ function validateDiagnosticPage(body: unknown): Record<string, unknown> {
       if (row[key] !== undefined && (!Number.isSafeInteger(row[key]) || Number(row[key]) < 0))
         throw new TypeError("Diagnostic numeric field invalid");
     if (row["excerpt"] !== undefined || row["excerpt_truncated"] !== undefined) {
-      // Only the customer's own output may be quoted, sanitized before storage: the tail of a failed
-      // build, or the head of what a failed health check was answered.
       const health = code === "HEALTH_CHECK_FAILED";
+      const runtime = code === "RUNTIME_FAILED" || code === "RUNTIME_EXCEPTION";
       const excerpt = responseString(row, "excerpt", /^.+$/su, 1, health ? 4096 : 16384);
       if (
-        (code !== "BUILD_FAILED" && !health) ||
+        (code !== "BUILD_FAILED" && !health && !runtime) ||
         typeof row["excerpt_truncated"] !== "boolean" ||
         excerpt !== excerpt.trimEnd() ||
-        DIAGNOSTIC_EXCERPT_FORBIDDEN_PATTERN.test(excerpt)
+        DIAGNOSTIC_EXCERPT_FORBIDDEN_PATTERN.test(excerpt) ||
+        (runtime && (row["source"] !== "runtime" || !isRuntimeLogExcerpt(excerpt)))
       )
         throw new TypeError("Diagnostic excerpt invalid");
     }
     if (
       row["status_code"] !== undefined &&
-      (code !== "HEALTH_CHECK_FAILED" ||
-        !Number.isSafeInteger(row["status_code"]) ||
-        Number(row["status_code"]) < 100 ||
-        Number(row["status_code"]) > 599)
+      (!Number.isSafeInteger(row["status_code"]) ||
+        (code === "HEALTH_CHECK_FAILED"
+          ? Number(row["status_code"]) < 100 || Number(row["status_code"]) > 599
+          : (code !== "RUNTIME_FAILED" && code !== "RUNTIME_EXCEPTION") ||
+            Number(row["status_code"]) < 500 ||
+            Number(row["status_code"]) > 599))
     )
       throw new TypeError("Diagnostic status code invalid");
     responseTimestamp(row, "occurred_at");
@@ -7032,6 +7894,16 @@ function validateProjectStatus(body: unknown): Record<string, unknown> {
     `https://${handle}.dev.check.omh.st`,
     `https://${handle}.check.omh.st`,
   ]);
+  if (value["expected_dev_url"] !== undefined)
+    responseProjectGatewayUrl(value, "expected_dev_url", [
+      `https://dev-${handle}.dev.check.omh.st`,
+      `https://dev-${handle}.check.omh.st`,
+    ]);
+  if (value["expected_prod_url"] !== undefined)
+    responseProjectGatewayUrl(value, "expected_prod_url", [
+      `https://${handle}.dev.check.omh.st`,
+      `https://${handle}.check.omh.st`,
+    ]);
   if (value["latest_operation"] !== null) storedOperationBody(value["latest_operation"]);
   responseString(
     value,
@@ -7054,6 +7926,8 @@ function validateProjectStatus(body: unknown): Record<string, unknown> {
     "head_deployment",
     "dev_url",
     "prod_url",
+    ...(value["expected_dev_url"] === undefined ? [] : ["expected_dev_url"]),
+    ...(value["expected_prod_url"] === undefined ? [] : ["expected_prod_url"]),
     "latest_operation",
     "cleanup_state",
   ]);
@@ -7062,7 +7936,7 @@ function validateProjectStatus(body: unknown): Record<string, unknown> {
 
 function responseProjectGatewayUrl(
   value: Readonly<Record<string, unknown>>,
-  key: "dev_url" | "prod_url",
+  key: "dev_url" | "prod_url" | "expected_dev_url" | "expected_prod_url",
   expected: readonly string[],
 ): void {
   const item = value[key];
@@ -7076,19 +7950,16 @@ function validateCloudflareAuthorization(body: unknown): Record<string, unknown>
   responseUlid(value, "authorization_id");
   const rawUrl = responseString(value, "authorization_url", /^https:\/\/.+$/u, 20, 4096);
   const url = new URL(rawUrl);
-  if (
-    url.username !== "" ||
-    url.password !== "" ||
-    url.hostname !== "dash.cloudflare.com" ||
-    url.pathname !== "/oauth2/auth" ||
-    url.hash !== "" ||
-    !url.searchParams.has("client_id") ||
-    !url.searchParams.has("state")
-  ) {
+  const forwarded = isCloudflareDnsConfirmationUrl(url, String(value["authorization_id"]));
+  if (!forwarded && !isCloudflareProviderAuthorizationUrl(url))
     throw new TypeError("Cloudflare authorization URL is invalid");
-  }
   responseTimestamp(value, "expires_at");
-  responseExactKeys(value, ["authorization_id", "authorization_url", "expires_at"]);
+  const keys = ["authorization_id", "authorization_url", "expires_at"];
+  if (forwarded) {
+    responseString(value, "verification_code", /^[0-9A-F]{6}$/u, 6, 6);
+    keys.push("verification_code");
+  }
+  responseExactKeys(value, keys);
   return value;
 }
 
@@ -7626,7 +8497,7 @@ function validPaidHostname(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(value) &&
-    !value.endsWith(".poc.aixyte.com") &&
+    !value.endsWith(".poc.installation.example.test") &&
     value !== "omh.st" &&
     !value.endsWith(".omh.st") &&
     value !== "ohmyho.st" &&
@@ -7702,20 +8573,35 @@ function validGithubBranchName(value: string): boolean {
   );
 }
 
-function parseDeploymentPlanBody(
+async function parseDeploymentPlanBody(
   context: Context,
   requestId: string,
 ): Promise<ParsedInput<{ commitSha: string; environment?: "dev" | "prod" }>> {
-  return parseStrictJsonBody(context, requestId, (value) => {
-    const environment = value["environment"];
-    return (hasExactKeys(value, ["commit_sha"]) ||
-      hasExactKeys(value, ["commit_sha", "environment"])) &&
-      typeof value["commit_sha"] === "string" &&
-      /^[0-9a-f]{40}$/u.test(value["commit_sha"]) &&
-      (environment === undefined || environment === "dev" || environment === "prod")
-      ? { commitSha: value["commit_sha"], ...(environment === undefined ? {} : { environment }) }
-      : null;
-  });
+  const raw = await parseJsonObject(context);
+  if (raw.outcome === "error")
+    return { outcome: "error", response: problem(requestId, raw.status, raw.code, raw.detail) };
+  const commitSha = raw.value["commit_sha"];
+  const environment = raw.value["environment"];
+  const validCommit = typeof commitSha === "string" && /^[0-9a-f]{40}$/u.test(commitSha);
+  const validEnvironment =
+    environment === undefined || environment === "dev" || environment === "prod";
+  if (
+    !validCommit ||
+    !validEnvironment ||
+    Object.keys(raw.value).some((key) => key !== "commit_sha" && key !== "environment")
+  )
+    return {
+      outcome: "error",
+      response: invalidRequestFields(requestId, [
+        ...(validCommit ? [] : ["commit_sha"]),
+        ...(validEnvironment ? [] : ["environment"]),
+      ]),
+    };
+  return {
+    outcome: "ok",
+    value: { commitSha, ...(environment === undefined ? {} : { environment }) },
+    canonicalValue: raw.value,
+  };
 }
 function parseDiagnosticQuery(
   context: Context,
@@ -7821,6 +8707,47 @@ function parseUlidParameter(
         response: problem(requestId, 400, "invalid_request", `${label} is invalid.`),
       }
     : { outcome: "ok", value, canonicalValue: value };
+}
+
+class DatabaseNotSetUpError extends Error {}
+
+async function checkDatabaseSetup(
+  dependencies: ControlApiDependencies,
+  project: ProductSurfaceContext,
+  environment: "dev" | "prod",
+): Promise<void> {
+  if (!dependencies.databaseCompute) return;
+  if ((await readProjectDatabaseCompute(dependencies, project, environment)) === null)
+    throw new DatabaseNotSetUpError();
+}
+
+/** Null means no database. Undefined means the project or environment is outside the visible scope. */
+async function readProjectDatabaseCompute(
+  dependencies: ControlApiDependencies,
+  project: ProductSurfaceContext,
+  environment: "dev" | "prod",
+) {
+  if (!dependencies.databaseCompute) throw new Error("Database compute reporting unavailable");
+  const compute = await dependencies.databaseCompute.get({ ...project, environment }).then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  );
+  if ("value" in compute && compute.value !== null)
+    return compute.value.database === null ? null : compute.value;
+
+  // The binding returns literal null for an absent target and may reject an unknown scope.
+  const status = await dependencies.productSurface.getProjectStatus(project);
+  if (status === null) return undefined;
+  const body = validateProductResponseBody("project-status", status.body);
+  if (body["project_id"] !== project.projectId)
+    throw new Error("Database compute project scope mismatch");
+  const environments = body["environments"];
+  if (!Array.isArray(environments))
+    throw new Error("Database compute environment scope unavailable");
+  if (!environments.some((item: unknown) => isRecord(item) && item["name"] === environment))
+    return undefined;
+  if ("error" in compute) throw compute.error;
+  return null;
 }
 
 function registerProjectDatabaseEventsRoutes(
@@ -8169,6 +9096,8 @@ function registerProjectDatabaseEventsRoutes(
       ),
     invoke: async (port, prepared, input) => {
       const created = await port.createTable({ ...prepared.context, ...input });
+      if (created === null)
+        await checkDatabaseSetup(dependencies, prepared.context, input.environment);
       // An identical table that already exists answers 200; a table this request created answers 201.
       return created === null
         ? null
@@ -8208,8 +9137,8 @@ function registerProjectDatabaseEventsRoutes(
         ...prepared.context,
         environment: input.environment,
       });
-      if (page === null || (await canSeeWebhookUrls(dependencies, prepared)))
-        return databaseEventsResult(200, page);
+      if (page === null) return databaseEventsResult(200, { items: [] });
+      if (await canSeeWebhookUrls(dependencies, prepared)) return databaseEventsResult(200, page);
       return databaseEventsResult(200, { items: page.items.map(redactScheduleStatements) });
     },
   });
@@ -8217,7 +9146,7 @@ function registerProjectDatabaseEventsRoutes(
     method: "GET",
     path: `${base}/schedules/:name`,
     action: "projects:read",
-    responseShape: "database-schedule",
+    responseShape: "database-schedule-read",
     parse: (context, requestId) =>
       databaseEventsInput(context, requestId, { ...environmentQuery, path: ["name"] }, (parts) => ({
         environment: parts.environment,
@@ -8225,7 +9154,8 @@ function registerProjectDatabaseEventsRoutes(
       })),
     invoke: async (port, prepared, input) => {
       const schedule = await port.getSchedule({ ...prepared.context, ...input });
-      if (schedule === null || (await canSeeWebhookUrls(dependencies, prepared)))
+      if (schedule === null) return databaseEventsResult(200, SCHEDULE_NOT_SET_UP);
+      if (await canSeeWebhookUrls(dependencies, prepared))
         return databaseEventsResult(200, schedule);
       return databaseEventsResult(200, redactScheduleStatements(schedule));
     },
@@ -8569,6 +9499,7 @@ type DatabaseEventShape =
   | "database-webhook-delivery-page"
   | "database-webhook-replay-accepted"
   | "database-schedule"
+  | "database-schedule-read"
   | "database-schedule-page"
   | "database-schedule-deleted"
   | "database-schedule-run-page"
@@ -8589,6 +9520,7 @@ const DATABASE_EVENT_ASSERTIONS: Record<DatabaseEventShape, (value: unknown) => 
   "database-webhook-delivery-page": assertDatabaseWebhookDeliveryPage,
   "database-webhook-replay-accepted": assertDatabaseWebhookReplayAccepted,
   "database-schedule": assertDatabaseSchedule,
+  "database-schedule-read": assertDatabaseScheduleRead,
   "database-schedule-page": assertDatabaseSchedulePage,
   "database-schedule-deleted": assertDatabaseScheduleDeleted,
   "database-schedule-run-page": assertDatabaseScheduleRunPage,
@@ -8769,7 +9701,7 @@ function parseProjectListQuery(
   };
 }
 
-async function parseJsonObject(context: Context): Promise<
+export async function parseJsonObject(context: Context): Promise<
   | { readonly outcome: "ok"; readonly value: Record<string, unknown> }
   | {
       readonly outcome: "error";
@@ -9064,11 +9996,11 @@ async function findVisibleOperation(
 async function parseCreateProjectRequest(context: Context): Promise<
   | {
       readonly outcome: "ok";
-      readonly organizationId: Ulid;
+      readonly organizationId?: Ulid;
       readonly name: string;
       readonly dataMode: "shared" | "isolated";
       readonly devAccessMode: "protected" | "public";
-      readonly includeDevelopmentEnvironment: boolean;
+      readonly includeDevelopmentEnvironment?: boolean;
       readonly region: HostingRegion;
       readonly source?: { readonly provider: "managed"; readonly template: "vite-react" | "empty" };
     }
@@ -9131,8 +10063,7 @@ async function parseCreateProjectRequest(context: Context): Promise<
   if (
     !isRecord(value) ||
     !Object.keys(value).every((key) => CREATE_PROJECT_KEYS.includes(key)) ||
-    !("name" in value) ||
-    !("organization_id" in value)
+    !("name" in value)
   ) {
     return {
       outcome: "error",
@@ -9167,19 +10098,17 @@ async function parseCreateProjectRequest(context: Context): Promise<
   const region = value["region"] === undefined ? DEFAULT_HOSTING_REGION : value["region"];
   const devAccessMode =
     value["dev_access_mode"] === undefined ? "protected" : value["dev_access_mode"];
-  const includeDevelopmentEnvironment =
-    value["include_development_environment"] === undefined
-      ? true
-      : value["include_development_environment"];
+  const includeDevelopmentEnvironment = value["include_development_environment"];
   if (
     typeof name !== "string" ||
     name !== name.trim() ||
     [...name].length < 1 ||
     [...name].length > 128 ||
-    typeof rawOrganizationId !== "string" ||
+    (rawOrganizationId !== undefined && typeof rawOrganizationId !== "string") ||
     (dataMode !== "shared" && dataMode !== "isolated") ||
     (devAccessMode !== "protected" && devAccessMode !== "public") ||
-    typeof includeDevelopmentEnvironment !== "boolean" ||
+    (includeDevelopmentEnvironment !== undefined &&
+      typeof includeDevelopmentEnvironment !== "boolean") ||
     !isHostingRegion(region)
   ) {
     return {
@@ -9189,7 +10118,8 @@ async function parseCreateProjectRequest(context: Context): Promise<
       detail: "Project request fields are invalid.",
     };
   }
-  const organizationId = parseRouteUlid(rawOrganizationId);
+  const organizationId =
+    rawOrganizationId === undefined ? undefined : parseRouteUlid(rawOrganizationId);
   return organizationId === null
     ? {
         outcome: "error",
@@ -9199,11 +10129,11 @@ async function parseCreateProjectRequest(context: Context): Promise<
       }
     : {
         outcome: "ok",
-        organizationId,
+        ...(organizationId === undefined ? {} : { organizationId }),
         name,
         dataMode,
         devAccessMode,
-        includeDevelopmentEnvironment,
+        ...(includeDevelopmentEnvironment === undefined ? {} : { includeDevelopmentEnvironment }),
         region,
         ...(source === undefined ? {} : { source }),
       };
@@ -9541,7 +10471,7 @@ function storedOperationBody(body: unknown): Record<string, unknown> {
     // Accept only the closed metadata of a migration failure; all other details are catalog-rendered.
     const hasMigration = Object.hasOwn(error, "migration"),
       migration = hasMigration ? parseMigrationFailureDiagnostic(error["migration"]) : null;
-    if (hasMigration && (error["code"] !== "database_migration_failed" || migration === null))
+    if (hasMigration && migration === null)
       throw new TypeError("Stored operation failure is invalid");
     failure = publicOperationFailure(
       error["code"],
@@ -9565,17 +10495,9 @@ function storedOperationBody(body: unknown): Record<string, unknown> {
   let reconciliation;
   if (body["reconciliation"] !== undefined) {
     const observation = body["reconciliation"];
-    if (
-      (body["state"] !== "queued" && body["state"] !== "running") ||
-      !isRecord(observation) ||
-      Object.keys(observation).sort().join(",") !== "attempt_id,observed_at,state,suggested_action"
-    )
+    if ((body["state"] !== "queued" && body["state"] !== "running") || !isRecord(observation))
       throw new TypeError("Stored reconciliation guidance is invalid");
-    reconciliation = publicOperationReconciliation(
-      observation as unknown as NonNullable<OperationView["reconciliation"]>,
-    );
-    if (reconciliation.suggested_action !== observation["suggested_action"])
-      throw new TypeError("Stored reconciliation guidance is invalid");
+    reconciliation = parsePublicOperationReconciliation(observation);
   }
   return {
     id: body["id"],
@@ -9920,6 +10842,20 @@ function assertCanonicalTimestamp(value: string, label: string): void {
   }
 }
 
+function invalidRequestFields(requestId: string, fields: readonly string[]): Response {
+  return problem(
+    requestId,
+    400,
+    "invalid_request",
+    "Request fields are invalid.",
+    undefined,
+    undefined,
+    {
+      invalidFields: [...new Set(fields)].slice(0, 20),
+    },
+  );
+}
+
 export function problem<Code extends ProblemCode>(
   requestId: string,
   status: (typeof PROBLEM_POLICY)[Code]["status"],
@@ -9927,11 +10863,19 @@ export function problem<Code extends ProblemCode>(
   detail: string,
   _retryable?: boolean,
   retryAfterSeconds?: number,
+  facts?: Readonly<{
+    configuration?: ConfigurationDiagnostic;
+    invalidFields?: readonly string[];
+    workspaceChoices?: readonly WorkspaceChoice[];
+  }>,
 ): Response {
   // The policy alone decides the status, so a caller that names another one is a defect, not a response.
   if (status !== PROBLEM_POLICY[code].status)
     throw new TypeError(`Problem ${code} is answered with ${PROBLEM_POLICY[code].status}`);
   const slug = code.replaceAll("_", "-");
+  const configuration = code === "framework_conversion_required" ? facts?.configuration : undefined;
+  const invalidFields =
+    code === "invalid_request" ? parseInvalidRequestFields(facts?.invalidFields) : null;
   return setUsageResponse(
     new Response(
       JSON.stringify({
@@ -9944,6 +10888,14 @@ export function problem<Code extends ProblemCode>(
         retryable: PROBLEM_POLICY[code].retryable,
         suggested_action: suggestedActionFor(code),
         ...(retryAfterSeconds === undefined ? {} : { retry_after_seconds: retryAfterSeconds }),
+        ...(invalidFields === null ? {} : { invalid_fields: invalidFields }),
+        ...(invalidFields?.includes("organization_id") && facts?.workspaceChoices !== undefined
+          ? { workspace_choices: facts.workspaceChoices }
+          : {}),
+        ...(configuration === undefined ? {} : { configuration_diagnostic: configuration }),
+        ...(configuration?.example == null
+          ? {}
+          : { valid_example: renderConfigurationExample(configuration.example) }),
       }),
       {
         status: PROBLEM_POLICY[code].status,
@@ -10009,14 +10961,28 @@ async function enforceLimit(
   }
 }
 
+/** The class of an unexpected error and, when it has one, its own snake_case code; a message can carry data and is never reported. */
+function safeFailureCause(error: unknown): string {
+  const kind =
+    error instanceof Error && /^[A-Za-z0-9]{1,64}$/u.test(error.name) ? error.name : "Error";
+  const own: unknown = Reflect.get(Object(error), "code");
+  return typeof own === "string" && /^[a-z][a-z0-9_]{2,63}$/u.test(own) ? `${kind}:${own}` : kind;
+}
+
 function reportFailure(
   dependencies: ControlApiDependencies,
   requestId: string,
   code: string,
   route: string,
+  cause?: string,
 ): void {
   try {
-    const result = dependencies.reporter.report({ requestId, code, route });
+    const result = dependencies.reporter.report({
+      requestId,
+      code,
+      route,
+      ...(cause === undefined ? {} : { cause }),
+    });
     void Promise.resolve(result).catch(() => undefined);
   } catch {
     // Reporting failure cannot change or reveal the request outcome.
@@ -10044,18 +11010,19 @@ function json(
 
 function setSecurityHeaders(context: Context, allowedOrigins: ReadonlySet<string>): void {
   context.header("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY);
-  // Only authenticated callback success gets the static template policy; errors and every
-  // other API endpoint retain the strict default, regardless of response-supplied headers.
-  const callbackSuccess =
-    context.req.path === "/v1/cloudflare/oauth/callback" &&
-    context.res.status === 200 &&
-    context.res.headers.get("content-type")?.startsWith("text/html;");
+  const standalone = context.res.headers.get("content-type")?.startsWith("text/html;");
+  const confirmation = standalone && context.req.path === CLOUDFLARE_DNS_CONFIRMATION_PATH;
+  const callbackPage = standalone && context.req.path === CLOUDFLARE_DNS_CALLBACK_PATH;
   context.header(
     "Content-Security-Policy",
-    callbackSuccess ? standalonePageCsp() : "default-src 'none'; frame-ancestors 'none'",
+    confirmation
+      ? standalonePageCsp("https://dash.cloudflare.com")
+      : callbackPage
+        ? standalonePageCsp()
+        : "default-src 'none'; frame-ancestors 'none'",
   );
   context.header("X-Content-Type-Options", "nosniff");
-  context.header("Referrer-Policy", "no-referrer");
+  context.header("Referrer-Policy", confirmation ? "strict-origin" : "no-referrer");
   if (!context.res.headers.has("Cache-Control")) context.header("Cache-Control", "no-store");
   const origin = context.req.header("origin");
   if (origin !== undefined && allowedOrigins.has(origin)) {
@@ -10104,7 +11071,8 @@ function safeRouteLabel(path: string): string {
   if (/^\/v1\/projects\/[^/]+\/cloudflare-dns(?:\/authorization)?$/u.test(path))
     return "/v1/projects/{project_id}/cloudflare-dns";
   if (/^\/v1\/projects\/[^/]+\/domains$/u.test(path)) return "/v1/projects/{project_id}/domains";
-  if (path === "/v1/cloudflare/oauth/callback") return "/v1/cloudflare/oauth/callback";
+  if (path === CLOUDFLARE_DNS_CONFIRMATION_PATH) return CLOUDFLARE_DNS_CONFIRMATION_PATH;
+  if (path === CLOUDFLARE_DNS_CALLBACK_PATH) return CLOUDFLARE_DNS_CALLBACK_PATH;
   if (/^\/v1\/projects\/[^/]+\/dev-share-link(?::rotate)?$/u.test(path))
     return "/v1/projects/{project_id}/dev-share-link";
   if (/^\/v1\/projects\/[^/]+\/preview\/token$/u.test(path))

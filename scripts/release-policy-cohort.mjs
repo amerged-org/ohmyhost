@@ -205,7 +205,7 @@ export async function requirePolicyTrain({ workerName, repositoryRoot = TOOL_ROO
 }
 
 /**
- * GET-only Cloudflare readback with Wrangler's own login. The token stays in this closure and every
+ * Cloudflare readback with Wrangler's own login. The token stays in this closure and every
  * failure is a fixed sentence, because provider bodies and command output can hold credentials.
  */
 export async function providerReader({ run, wrangler, fetch = globalThis.fetch, label }) {
@@ -221,15 +221,27 @@ export async function providerReader({ run, wrangler, fetch = globalThis.fetch, 
     credential.token.length === 0
   )
     throw new Error(`Release ${label} readback credential is invalid`);
-  return async (path, { paginated = false, completeList = false } = {}) => {
+  return async (path, { paginated = false, completeList = false, d1Read } = {}) => {
     if (paginated && completeList) throw new Error(`Release ${label} list contract is invalid`);
+    if (
+      d1Read !== undefined &&
+      (paginated ||
+        completeList ||
+        !/^\/accounts\/[a-f0-9]{32}\/d1\/database\/[a-f0-9-]{36}\/query$/u.test(path) ||
+        !/^SELECT [^;]+$/u.test(d1Read.sql))
+    )
+      throw new Error(`Release ${label} D1 read contract is invalid`);
     const result = [];
     for (let page = 1; page <= 100; page += 1) {
       const query = paginated ? `${path.includes("?") ? "&" : "?"}page=${page}&per_page=100` : "";
       let response;
       try {
         response = await fetch(`https://api.cloudflare.com/client/v4${path}${query}`, {
-          headers: { authorization: `Bearer ${credential.token}` },
+          headers: {
+            authorization: `Bearer ${credential.token}`,
+            ...(d1Read === undefined ? {} : { "content-type": "application/json" }),
+          },
+          ...(d1Read === undefined ? {} : { method: "POST", body: JSON.stringify(d1Read) }),
           redirect: "error",
           signal: AbortSignal.timeout(15_000),
         });

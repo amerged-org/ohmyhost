@@ -1,15 +1,24 @@
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGunzip } from "node:zlib";
 import { createAstroFrameworkAdapter } from "@ohmyhost/adapter-astro";
 import {
   createNextFrameworkAdapter,
   NextWorkersIncompatibleError,
   NextRuntimeSourceSyntaxError,
+  inspectWorkerRuntimeImports,
+  isNextTestSourcePath,
 } from "@ohmyhost/adapter-next";
 import { createFunctionsFrameworkAdapter } from "@ohmyhost/adapter-functions";
 import { createTanStackFrameworkAdapter } from "@ohmyhost/adapter-tanstack";
 import { createViteFrameworkAdapter } from "@ohmyhost/adapter-vite";
 import {
   FrameworkAdmissionError,
+  CONFIGURATION_EXPECTATIONS,
   FrameworkConversionDiagnosticError,
+  MAXIMUM_RUNTIME_SOURCE_BYTES,
+  normalizeApplicationRoot,
+  OhmyhostConfigError,
   parseFrameworkConversionDiagnostic,
   type FrameworkConversionDiagnostic,
   parseOhmyhostConfigYaml,
@@ -20,13 +29,21 @@ import {
   type OhmyhostConfig,
   type PackageManagerDescriptor,
 } from "@ohmyhost/contracts";
+import {
+  describeMigrationReplacements,
+  MAX_MIGRATION_BYTES,
+  MAX_MIGRATION_COUNT,
+  MAX_MIGRATION_TOTAL_BYTES,
+} from "@ohmyhost/contracts/database-migration-admission";
 import { classifyFrameworkFamily } from "@ohmyhost/contracts/framework-family";
 import {
   databaseContractCodes,
   declaredDependencyNames,
+  detectConfigurationExample,
   frameworkSourceFindings,
   isDatabaseContractModule,
   packageManagerDeclaration,
+  MAXIMUM_FRAMEWORK_CONFIG_BYTES,
   parsePackageManifest,
   workerModuleFindings,
   type PackageManifest,
@@ -43,11 +60,11 @@ import {
 } from "@ohmyhost/platform";
 
 const BLOCK_BYTES = 512;
+export const ARCHIVE_INFLATE_CHUNK_BYTES = 16 * 1024;
 const MAXIMUM_ENTRIES = 20_000;
 const MAXIMUM_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
 const MAXIMUM_FILE_BYTES = 5 * 1024 * 1024;
 const MAXIMUM_RUNTIME_SOURCE_FILES = 2_000;
-const MAXIMUM_RUNTIME_SOURCE_BYTES = 256 * 1024;
 const MAXIMUM_RUNTIME_SOURCE_TOTAL_BYTES = 8 * 1024 * 1024;
 /** Bodies retained for the inspection, companion, worker, lockfile and tsconfig files. */
 const RETAINED_ALWAYS_BYTES = 16 * 1024 * 1024;
@@ -92,6 +109,22 @@ export class ViteArchiveInspectionError extends Error {
   public constructor() {
     super("Vite archive inspection failed");
     this.name = "ViteArchiveInspectionError";
+  }
+}
+
+export class ArchiveIntegrityError extends Error {
+  public constructor() {
+    super("Source archive gzip integrity could not be verified");
+    this.name = "ArchiveIntegrityError";
+  }
+}
+
+export type ArchiveRefusalCode = "source_archive_too_large" | "source_archive_unsupported";
+
+export class ArchiveRefusalError extends ViteArchiveInspectionError {
+  public constructor(public readonly code: ArchiveRefusalCode) {
+    super();
+    this.name = "ArchiveRefusalError";
   }
 }
 
@@ -246,21 +279,28 @@ interface InflatedTar {
   skip(length: number): Promise<boolean>;
   /** Whether the rest of the stream is zero bytes. */
   restIsZero(): Promise<boolean>;
+  /** Validate the remaining gzip stream before reporting a tar structure refusal. */
+  drain(): Promise<void>;
 }
 
-async function inflate(archive: Uint8Array): Promise<ReadableStreamDefaultReader<Uint8Array>> {
-  try {
-    const owned = new Uint8Array(new ArrayBuffer(archive.byteLength));
-    owned.set(archive);
-    const body = new Response(owned.buffer).body;
-    if (body === null) fail();
-    return body.pipeThrough(new DecompressionStream("gzip")).getReader();
-  } catch {
-    fail();
+type CompressedArchive = Uint8Array | ReadableStream<Uint8Array<ArrayBuffer>>;
+
+async function* compressedChunks(
+  archive: Uint8Array | ReadableStreamDefaultReader<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  if (archive instanceof Uint8Array) {
+    for (let offset = 0; offset < archive.byteLength; offset += ARCHIVE_INFLATE_CHUNK_BYTES)
+      yield archive.subarray(offset, offset + ARCHIVE_INFLATE_CHUNK_BYTES);
+    return;
+  }
+  for (;;) {
+    const chunk = await archive.read();
+    if (chunk.done) return;
+    yield chunk.value;
   }
 }
 
-function inflatedTar(reader: ReadableStreamDefaultReader<Uint8Array>): InflatedTar {
+function inflatedTar(reader: AsyncIterator<Uint8Array>): InflatedTar {
   let chunk: Uint8Array = new Uint8Array(0);
   let offset = 0;
   let done = false;
@@ -268,18 +308,19 @@ function inflatedTar(reader: ReadableStreamDefaultReader<Uint8Array>): InflatedT
   async function next(): Promise<boolean> {
     while (offset >= chunk.byteLength) {
       if (done) return false;
-      let result: ReadableStreamReadResult<Uint8Array>;
+      let result: IteratorResult<Uint8Array>;
       try {
-        result = await reader.read();
+        result = await reader.next();
       } catch {
-        fail();
+        throw new ArchiveIntegrityError();
       }
       if (result.done) {
         done = true;
         return false;
       }
       total += result.value.byteLength;
-      if (total > MAXIMUM_UNCOMPRESSED_BYTES) fail();
+      if (total > MAXIMUM_UNCOMPRESSED_BYTES)
+        throw new ArchiveRefusalError("source_archive_too_large");
       chunk = result.value;
       offset = 0;
     }
@@ -315,6 +356,9 @@ function inflatedTar(reader: ReadableStreamDefaultReader<Uint8Array>): InflatedT
       }
       return true;
     },
+    async drain() {
+      while (await next()) offset = chunk.byteLength;
+    },
   };
 }
 
@@ -326,9 +370,36 @@ async function fileBody(tar: InflatedTar, size: number): Promise<Uint8Array> {
   return content;
 }
 
-async function readTar(
-  archive: Uint8Array,
-  retainAll = false,
+async function readTar(archive: CompressedArchive, retainAll = false, migrationPrefix?: string) {
+  const compressed = archive instanceof Uint8Array ? archive : archive.getReader();
+  const input = Readable.from(compressedChunks(compressed), {
+    objectMode: false,
+    highWaterMark: ARCHIVE_INFLATE_CHUNK_BYTES,
+  });
+  // Node's Gunzip honors readable backpressure, including on Workers, and validates the gzip trailer.
+  const output = createGunzip({ chunkSize: ARCHIVE_INFLATE_CHUNK_BYTES });
+  const transfer = pipeline(input, output).catch(() => undefined);
+  const tar = inflatedTar(output[Symbol.asyncIterator]() as AsyncIterator<Uint8Array>);
+  try {
+    return await readTarEntries(tar, retainAll, migrationPrefix);
+  } catch (error) {
+    if (error instanceof ViteArchiveInspectionError && !(error instanceof ArchiveRefusalError)) {
+      await tar.drain();
+      throw new ArchiveRefusalError("source_archive_unsupported");
+    }
+    if (!(compressed instanceof Uint8Array)) await compressed.cancel(error).catch(() => undefined);
+    throw error;
+  } finally {
+    if (!(compressed instanceof Uint8Array)) await compressed.cancel().catch(() => undefined);
+    output.destroy();
+    await transfer;
+  }
+}
+
+async function readTarEntries(
+  tar: InflatedTar,
+  retainAll: boolean,
+  migrationPrefix?: string,
 ): Promise<
   Readonly<{
     files: readonly string[];
@@ -338,12 +409,14 @@ async function readTar(
     /** Null for every file whose body no rule reads. */
     bodies: ReadonlyMap<string, Uint8Array | null>;
     executables: ReadonlySet<string>;
+    oversizedSourcePaths: ReadonlySet<string>;
+    oversizedNextSourcePath: string | null;
     /** Whether a Next.js runtime-source file exceeds the Next.js limits. */
     runtimeSourceOverflow: boolean;
     configuration: string | null;
+    migrationInventoryOverflow: boolean;
   }>
 > {
-  const tar = inflatedTar(await inflate(archive));
   const paths = new Set<string>();
   const files: string[] = [];
   const directories = new Set<string>();
@@ -357,9 +430,13 @@ async function readTar(
   let runtimeSourceFiles = 0;
   let runtimeSourceBytes = 0;
   // The Next.js limits are decided once the adapter is known; until then they only mark the archive.
+  const oversizedSourcePaths = new Set<string>();
   let runtimeSourceOverflow = false;
+  let oversizedNextSourcePath: string | null = null;
   let sourceBytes = 0;
   let alwaysBytes = 0;
+  let migrationBytes = 0;
+  let migrationInventoryOverflow = false;
   for (;;) {
     const header = await tar.read(BLOCK_BYTES);
     if (header === null) break;
@@ -371,7 +448,7 @@ async function readTar(
       break;
     }
     entries += 1;
-    if (entries > MAXIMUM_ENTRIES) fail();
+    if (entries > MAXIMUM_ENTRIES) throw new ArchiveRefusalError("source_archive_too_large");
     if (ascii(header.subarray(257, 263)) !== "ustar" || ascii(header.subarray(263, 265)) !== "00") {
       fail();
     }
@@ -405,7 +482,8 @@ async function readTar(
     paths.add(normalizedPath);
     if (parts.length === 1 && type !== 53) fail();
     if (type === 53 && size !== 0) fail();
-    if (type !== 53 && size > MAXIMUM_FILE_BYTES) fail();
+    if (type !== 53 && size > MAXIMUM_FILE_BYTES)
+      throw new ArchiveRefusalError("source_archive_too_large");
     const relative = parts.slice(1).join("/");
     if (retainAll && parts.slice(1).some((part) => part.toLowerCase() === ".git")) fail();
     if (type === 53) {
@@ -415,11 +493,17 @@ async function readTar(
     files.push(relative);
     if (retainAll && (octal(header.subarray(100, 108)) & 0o111) !== 0) executables.add(relative);
     const leaf = parts.at(-1) ?? fail();
-    const inspectRuntimeSource = NEXT_RUNTIME_SOURCE_PATH.test(relative);
+    const inspectRuntimeSource =
+      NEXT_RUNTIME_SOURCE_PATH.test(relative) && !isNextTestSourcePath(relative);
     let withinRuntimeSourceLimits = false;
+    if (SOURCE_PATH.test(relative) && size > MAXIMUM_RUNTIME_SOURCE_BYTES) {
+      oversizedSourcePaths.add(relative);
+    }
     if (inspectRuntimeSource) {
       runtimeSourceFiles += 1;
       runtimeSourceBytes += size;
+      if (size > MAXIMUM_RUNTIME_SOURCE_BYTES && oversizedNextSourcePath === null)
+        oversizedNextSourcePath = relative;
       withinRuntimeSourceLimits =
         runtimeSourceFiles <= MAXIMUM_RUNTIME_SOURCE_FILES &&
         size <= MAXIMUM_RUNTIME_SOURCE_BYTES &&
@@ -433,11 +517,19 @@ async function readTar(
       LOCKFILE_NAMES.has(leaf) ||
       TSCONFIG_NAMES.has(leaf);
     let retain = retainAll;
-    if (retainAll) {
+    if (migrationPrefix !== undefined) {
+      if (relative.startsWith(migrationPrefix)) {
+        migrationBytes += size;
+        migrationInventoryOverflow ||=
+          size > MAX_MIGRATION_BYTES || migrationBytes > MAX_MIGRATION_TOTAL_BYTES;
+        retain = !migrationInventoryOverflow;
+      }
+    } else if (retainAll) {
       // The total inflated size and individual file size are already bounded above.
     } else if (always) {
       alwaysBytes += size;
-      if (alwaysBytes > RETAINED_ALWAYS_BYTES) fail();
+      if (alwaysBytes > RETAINED_ALWAYS_BYTES)
+        throw new ArchiveRefusalError("source_archive_too_large");
       retain = true;
     } else if (withinRuntimeSourceLimits) {
       retain = true;
@@ -468,15 +560,19 @@ async function readTar(
   }
   if (!ended) fail();
   const configuration = inspection.get("ohmyhost.yaml");
-  if (configuration === undefined && !retainAll) throw new RepositoryConfigurationMissingError();
+  if (configuration === undefined && !retainAll && migrationPrefix === undefined)
+    throw new RepositoryConfigurationMissingError();
   return Object.freeze({
     files: Object.freeze(files),
     directories,
     inspection,
     bodies,
     executables,
+    oversizedSourcePaths,
+    oversizedNextSourcePath,
     runtimeSourceOverflow,
     configuration: configuration ?? null,
+    migrationInventoryOverflow,
   });
 }
 
@@ -506,13 +602,19 @@ async function sha256(value: string | Uint8Array, crypto: SubtleCrypto): Promise
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+type ReadMigrationArchive = (
+  inspect: (archive: CompressedArchive) => Promise<readonly string[]>,
+) => Promise<readonly string[]>;
+
 export async function inspectFrameworkArchive(
-  archive: Uint8Array,
+  archive: CompressedArchive,
   crypto: SubtleCrypto = globalThis.crypto.subtle,
+  migrationInspection: boolean | ReadMigrationArchive = false,
 ): Promise<
   Readonly<{
     frameworkPlan: FrameworkPlan;
     buildPlanSha256: string;
+    migrationEffects?: readonly string[];
     companionSource?:
       | Readonly<{
           schemaVersion: "ohmyhost.vite-api-companion/v1";
@@ -530,7 +632,7 @@ export async function inspectFrameworkArchive(
 > {
   try {
     const parsed = await readTar(archive);
-    const repositoryConfig = parseRepositoryConfig(parsed.configuration);
+    const repositoryConfig = parseRepositoryConfig(parsed);
     const application = applicationSnapshot(parsed, repositoryConfig.applicationRoot);
     if (repositoryConfig.database?.enabled === true)
       assertCanonicalMigrationFilenames(application.files, repositoryConfig.database.migrations);
@@ -544,8 +646,20 @@ export async function inspectFrameworkArchive(
     const detection = await adapter.detect(application);
     if (detection.confidenceBasisPoints !== 10_000) fail();
     // The Next.js runtime-source limits bind only a Next.js application, once it is detected.
-    if (parsed.runtimeSourceOverflow && detection.adapter === "nextjs")
+    if (parsed.runtimeSourceOverflow && detection.adapter === "nextjs") {
+      if (parsed.oversizedNextSourcePath !== null) {
+        const prefix = application.root === "." ? "" : `${application.root}/`;
+        const relativePath = parsed.oversizedNextSourcePath.startsWith(prefix)
+          ? parsed.oversizedNextSourcePath.slice(prefix.length)
+          : parsed.oversizedNextSourcePath;
+        throw applicationRefusal(
+          "nextjs",
+          { code: "runtime_source_file_too_large", path: relativePath },
+          application.root,
+        );
+      }
       throw new FrameworkConversionRequiredError("nextjs");
+    }
     let frameworkPlan: FrameworkPlan;
     try {
       frameworkPlan = await adapter.plan({
@@ -563,7 +677,11 @@ export async function inspectFrameworkArchive(
     }
     const planAdapter = sourceFrameworkAdapter(frameworkPlan.adapter);
     try {
-      const reachable = inspectReachableRuntimeSources(frameworkPlan, parsed.bodies);
+      const reachable = inspectReachableRuntimeSources(
+        frameworkPlan,
+        parsed.bodies,
+        parsed.oversizedSourcePaths,
+      );
       for (const [path, source] of reachable.sources) applicationFiles.set(path, source);
       if (reachable.socketPath !== null)
         throw applicationRefusal(
@@ -585,27 +703,37 @@ export async function inspectFrameworkArchive(
       if (error instanceof RuntimeSourceInspectionLimitError)
         throw new FrameworkConversionRequiredError(planAdapter);
       if (error instanceof NextRuntimeSourceSyntaxError)
-        throw applicationRefusal(
-          planAdapter,
-          { code: "source_syntax_invalid", path: error.path },
-          application.root,
-        );
+        throw applicationRefusal(planAdapter, syntaxDiagnostic(error), application.root);
       throw error;
     }
     assertWorkerModuleHandlers(frameworkPlan, applicationFiles);
     assertDatabaseContract(repositoryConfig, applicationFiles, frameworkPlan);
     const companionSource = await workerSourceEvidence(frameworkPlan, applicationFiles, crypto);
-    return Object.freeze({
+    const plan = {
       frameworkPlan,
       buildPlanSha256: await sha256(
         serializeNewProductionFrameworkPlanPreimage(frameworkPlan),
         crypto,
       ),
       ...(companionSource === null ? {} : { companionSource }),
-    });
+    };
+    if (!migrationInspection || !frameworkPlan.database.enabled) return Object.freeze(plan);
+    const withMigrationEffects = (notes: readonly string[]) =>
+      Object.freeze({ ...plan, ...(notes.length === 0 ? {} : { migrationEffects: notes }) });
+    const folder = frameworkPlan.database.migrations;
+    if (typeof migrationInspection === "function") {
+      // Preserve provider and deadline failures from a streamed replay for the owning caller.
+      return inspectMigrationEffects(migrationInspection, application, folder).then(
+        withMigrationEffects,
+      );
+    }
+    return withMigrationEffects(
+      await inspectMigrationEffects((inspect) => inspect(archive), application, folder),
+    );
   } catch (error) {
     if (
       error instanceof RepositoryConfigurationMissingError ||
+      error instanceof ArchiveIntegrityError ||
       error instanceof ViteArchiveInspectionError ||
       error instanceof FrameworkConversionRequiredError ||
       error instanceof MigrationFilenameNoncanonicalError ||
@@ -617,19 +745,45 @@ export async function inspectFrameworkArchive(
   }
 }
 
-/**
- * A schema-invalid ohmyhost.yaml, or one whose bytes are not UTF-8, is the customer's to fix;
- * `ohmyhost init` names the field.
- */
-function parseRepositoryConfig(source: string | null): OhmyhostConfig {
-  if (source !== null) {
+function parseRepositoryConfig(parsed: Awaited<ReturnType<typeof readTar>>): OhmyhostConfig {
+  let root = normalizeApplicationRoot();
+  let runtimeMode: unknown;
+  const encoding = [{ path: "$", expected: CONFIGURATION_EXPECTATIONS.encoding }];
+  let fields: OhmyhostConfigError["fields"] = encoding;
+  if (parsed.configuration !== null) {
     try {
-      return parseOhmyhostConfigYaml(source);
+      return parseOhmyhostConfigYaml(parsed.configuration, (applicationRoot, mode) => {
+        runtimeMode = mode;
+        try {
+          root = normalizeApplicationRoot(applicationRoot);
+        } catch {
+          // Only a valid applicationRoot can select a nested manifest.
+        }
+      });
     } catch (error) {
-      if (!(error instanceof TypeError)) throw error;
+      if (!(error instanceof OhmyhostConfigError)) throw error;
+      fields = error.fields;
     }
   }
-  throw new FrameworkConversionRequiredError(null, REPOSITORY_CONFIGURATION_INVALID);
+  const prefix = root === "." ? "" : `${root}/`;
+  const files = parsed.files
+    .filter((path) => path.startsWith(prefix))
+    .map((path) => path.slice(prefix.length));
+  throw new FrameworkConversionRequiredError(null, {
+    ...REPOSITORY_CONFIGURATION_INVALID,
+    fields,
+    example: detectConfigurationExample(
+      files,
+      applicationInspection(parsed.inspection, root),
+      runtimeMode,
+    ),
+  });
+}
+
+function syntaxDiagnostic(error: NextRuntimeSourceSyntaxError): FrameworkConversionDiagnostic {
+  return error.location === undefined
+    ? { code: "source_syntax_invalid", path: error.path }
+    : { code: "source_syntax_error", path: error.path, ...error.location };
 }
 
 /**
@@ -645,7 +799,7 @@ function planRefusal(
   return applicationRefusal(
     adapter,
     error instanceof NextRuntimeSourceSyntaxError
-      ? { code: "source_syntax_invalid", path: error.path }
+      ? syntaxDiagnostic(error)
       : error instanceof FrameworkConversionDiagnosticError
         ? error.diagnostic
         : null,
@@ -702,6 +856,31 @@ function assertWorkerModuleHandlers(
       finding,
       frameworkPlan.applicationRoot,
     );
+}
+
+async function inspectMigrationEffects(
+  readArchive: ReadMigrationArchive,
+  application: Readonly<{ root: ApplicationRoot; files: readonly string[] }>,
+  folder: string,
+): Promise<readonly string[]> {
+  const paths = application.files.filter((path) => path.startsWith(`${folder}/`)).sort();
+  if (paths.length === 0) return [];
+  const overflow = [
+    "Review the migration inventory. A hosted bundle permits 128 files, 256 KiB per file and 2 MiB total.",
+  ];
+  if (paths.length > MAX_MIGRATION_COUNT) return overflow;
+  const root = application.root === "." ? "" : `${application.root}/`;
+  // Only retain the configured SQL directory in the second scan. Unrelated SQL files cannot exhaust its budget.
+  return readArchive(async (archive) => {
+    const parsed = await readTar(archive, false, `${root}${folder}/`);
+    if (parsed.migrationInventoryOverflow) return overflow;
+    return describeMigrationReplacements(
+      paths.map((path) => ({
+        path: path.slice(folder.length + 1),
+        body: parsed.bodies.get(`${root}${path}`) ?? fail(),
+      })),
+    );
+  });
 }
 
 function assertCanonicalMigrationFilenames(
@@ -952,7 +1131,20 @@ function configText(
       { code: "source_syntax_invalid", path },
       source.application.root,
     );
-  return text ?? fail();
+  if (text === undefined) fail();
+  try {
+    // Keep the framework size limit ahead of parsing.
+    if (
+      text.length <= MAXIMUM_FRAMEWORK_CONFIG_BYTES &&
+      new TextEncoder().encode(text).byteLength <= MAXIMUM_FRAMEWORK_CONFIG_BYTES
+    )
+      inspectWorkerRuntimeImports(path, text);
+  } catch (error) {
+    if (error instanceof NextRuntimeSourceSyntaxError)
+      throw applicationRefusal(adapter, syntaxDiagnostic(error), source.application.root);
+    throw error;
+  }
+  return text;
 }
 
 /**

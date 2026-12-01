@@ -61,6 +61,18 @@ describe("bounded held project database connection", () => {
           .rows[0]?.ok,
       ).toBe(1);
       await third.query({ text: "COMMIT", values: [] });
+      await expect(
+        first.query({
+          text: "SELECT pg_catalog.set_config('application_name', 'test', false)",
+          values: [],
+        }),
+      ).rejects.toBeInstanceOf(ProjectDatabaseInputError);
+      expect(
+        await first.query({
+          text: "SELECT 'set_config(' AS literal -- set_config(",
+          values: [],
+        }),
+      ).toMatchObject({ rows: [{ literal: "set_config(" }] });
       await expect(first.query({ text: "SELECT 1; COMMIT", values: [] })).rejects.toBeDefined();
       expect(await first.query({ text: "SELECT 3 AS n", values: [] })).toMatchObject({
         rows: [{ n: 3 }],

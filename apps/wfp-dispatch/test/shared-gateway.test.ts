@@ -387,6 +387,13 @@ describe("shared project gateway", () => {
     expect(await response.text()).toBe("session");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect.soft(Object.fromEntries(response.headers)).toMatchObject({
+      "strict-transport-security": "max-age=31536000",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "cross-origin-resource-policy": "same-origin",
+      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+    });
     expect(calls[0]?.scope).toEqual({
       projectId: PROJECT_ID,
       environmentId: ENVIRONMENT_ID,
@@ -404,7 +411,17 @@ describe("shared project gateway", () => {
     ] as const)
       expect((await invoke(path, init)).status).toBe(404);
     expect((await invoke("/api/auth/v1/callback/github?code=secret")).status).toBe(200);
-    expect((await invoke("/api/auth/v1-other")).status).toBe(200);
+    const cookies = new Headers();
+    cookies.append("set-cookie", "theme=light; Path=/");
+    cookies.append("set-cookie", "__Host-omh_native.session =test; Secure; Path=/");
+    cookies.append("set-cookie", "omh_native_theme=light; Path=/");
+    adapter.response = new Response("app", { headers: cookies });
+    const appResponse = await invoke("/api/auth/v1-other");
+    expect(appResponse.status).toBe(200);
+    expect(appResponse.headers.getSetCookie()).toEqual([
+      "theme=light; Path=/",
+      "omh_native_theme=light; Path=/",
+    ]);
     enabled = false;
     expect((await invoke("/api/auth/v1/get-session")).status).toBe(403);
     expect(adapter.resolved).toHaveLength(1);
@@ -952,7 +969,7 @@ describe("shared project gateway", () => {
     expect(live.requests).toHaveLength(1);
   });
 
-  it("honors only an exact app media and microphone request on an edge HTML document", async () => {
+  it("allows self/blob media by default and honors only an exact microphone opt-in on an edge HTML document", async () => {
     const adapter = new GatewayAdapter();
     adapter.response = new Response("<html></html>", {
       headers: {
@@ -979,7 +996,8 @@ describe("shared project gateway", () => {
       },
     });
     const denied = await worker.fetch(new Request(`${target.publicOrigin}/`), adapter.environment);
-    expect(denied.headers.get("content-security-policy")).not.toContain("media-src 'self' blob:");
+    expect(denied.headers.get("content-security-policy")).toContain("media-src 'self' blob:");
+    expect(denied.headers.get("content-security-policy")).not.toContain("media-src *");
     expect(denied.headers.get("permissions-policy")).toBe(
       "camera=(), geolocation=(), microphone=()",
     );
@@ -987,7 +1005,6 @@ describe("shared project gateway", () => {
     adapter.response = new Response("<html></html>", {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": "media-src 'self' blob:",
         "permissions-policy": "microphone=(self)",
       },
     });
@@ -995,7 +1012,7 @@ describe("shared project gateway", () => {
       new Request(`${target.publicOrigin}/`),
       adapter.environment,
     );
-    expect(unmarked.headers.get("content-security-policy")).not.toContain("media-src 'self' blob:");
+    expect(unmarked.headers.get("content-security-policy")).toContain("media-src 'self' blob:");
     expect(unmarked.headers.get("permissions-policy")).toBe(
       "camera=(), geolocation=(), microphone=()",
     );
@@ -1500,25 +1517,64 @@ describe("shared project gateway", () => {
     clock += 61_000;
     await gateway.fetch(new Request(target.publicOrigin), adapter.environment);
     expect(diagnostics).toHaveLength(2);
+    // Redacts dynamic ULIDs and query secrets while preserving route structure, status and correlation ID.
+    await gateway.fetch(
+      new Request(
+        `${target.publicOrigin}/api/uploads/reservations/01M8CS59RZTKVAHP57KYB1P54R/complete?token=topsecret`,
+        {
+          method: "POST",
+          headers: {
+            "cf-ray": "98a1b2c3d4e5f6a7-FRA",
+            "x-correlation-id": "untrusted-header-ignored",
+          },
+        },
+      ),
+      adapter.environment,
+    );
+    expect(diagnostics).toHaveLength(3);
+    expect(diagnostics[2]).toMatchObject({
+      code: "RUNTIME_FAILED",
+      route: "/api/uploads/reservations/:id/complete",
+      statusCode: 500,
+      requestId: "98a1b2c3d4e5f6a7-FRA",
+    });
+    expect(JSON.stringify(diagnostics[2])).not.toContain("01M8CS59RZTKVAHP57KYB1P54R");
+    expect(JSON.stringify(diagnostics[2])).not.toContain("topsecret");
   });
 
   it("signs scoped diagnostics without returning provider failures and rejects public probe authority", async () => {
     const adapter = new GatewayAdapter();
     const diagnostics: unknown[] = [];
+    let samples = 0;
+    const limit = vi.fn(async () => ({ success: ++samples <= 3 }));
+    const environment = { ...adapter.environment, DIAGNOSTIC_LIMITER: { limit } };
     const diagnosticWorker = createSharedGatewayWorker({
       now: () => new Date(NOW),
       diagnosticSink: (value) => diagnostics.push(value),
     });
-    adapter.response = new Response("failed", { status: 500 });
-    expect(
-      (await diagnosticWorker.fetch(new Request(target.publicOrigin), adapter.environment)).status,
-    ).toBe(500);
-    for (const [message, expected, text] of [
+    adapter.response = new Response("failed", {
+      status: 503,
+      headers: { "x-ohmyhost-error": "cpu_limit_exceeded" },
+    });
+    const appFailure = await diagnosticWorker.fetch(new Request(target.publicOrigin), environment);
+    expect(appFailure.status).toBe(503);
+    expect(await appFailure.text()).toBe("failed");
+    expect(appFailure.headers.has("x-ohmyhost-error")).toBe(false);
+    for (const [message, expected, text, code, path] of [
       ["Worker not found", 404, ACCESS_GUIDANCE],
       [
+        "Worker exceeded resource limits.",
+        503,
+        "Runtime resource limit exceeded: the Worker may have run out of CPU time or memory.",
+        "runtime_resource_limit_exceeded",
+        "/api/auth/reset-password/fixture-private",
+      ],
+      [
         "CPU time limit exceeded",
-        429,
-        "Runtime limit exceeded: this request used more than 50 ms of CPU time. This is not a rate limit; reduce the work per request.",
+        503,
+        "Runtime resource limit exceeded: the Worker may have run out of CPU time or memory.",
+        "runtime_resource_limit_exceeded",
+        "/api/auth/reset-password?token=fixture-private",
       ],
       [
         "password=provider-secret",
@@ -1528,14 +1584,39 @@ describe("shared project gateway", () => {
     ] as const) {
       adapter.dispatchError = new Error(message);
       const response = await diagnosticWorker.fetch(
-        new Request(target.publicOrigin),
-        adapter.environment,
+        new Request(target.publicOrigin + (path ?? ""), { headers: { "x-nonce": "visitor" } }),
+        environment,
       );
       expect(response.status).toBe(expected);
+      expect(response.headers.get("x-ohmyhost-error")).toBe(code ?? null);
       expect(await response.text()).toBe(text);
     }
-    // One marker per deployment and window: the first failure answers for the others.
-    expect(diagnostics).toHaveLength(1);
+    adapter.dispatchError = new Error("Worker exceeded resource limits.");
+    for (const path of ["/api/auth/reset-password?token=another", "/api/auth/sign-up/email"]) {
+      const response = await diagnosticWorker.fetch(
+        new Request(target.publicOrigin + path),
+        environment,
+      );
+      expect(response.status).toBe(503);
+    }
+    // The reset route is sampled once. A new route still passes through the environment ceiling.
+    expect(limit.mock.calls).toEqual(Array.from({ length: 4 }, () => [{ key: ENVIRONMENT_ID }]));
+    // An unspecific sample does not suppress the allowlisted reset route.
+    expect(diagnostics).toHaveLength(3);
+    expect(diagnostics.slice(1)).toMatchObject([
+      { code: "RUNTIME_RESOURCE_LIMIT_EXCEEDED" },
+      {
+        code: "RUNTIME_RESOURCE_LIMIT_EXCEEDED",
+        route: "/api/auth/reset-password",
+        dispatch: {
+          scriptName: target.targetScriptName,
+          nonce: adapter.requests[3]?.headers.get("x-nonce"),
+        },
+      },
+    ]);
+    expect(adapter.requests[3]?.headers.get("x-nonce")).toMatch(/^[a-f0-9]{32}$/u);
+    expect(diagnostics[1]).not.toHaveProperty("route");
+    expect(JSON.stringify(diagnostics)).not.toContain("fixture-private");
     const signed = diagnostics[0] as Record<string, unknown>;
     expect(signed).toMatchObject({
       organizationId: ORGANIZATION_ID,

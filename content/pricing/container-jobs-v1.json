@@ -1,0 +1,19 @@
+{
+  "id": "container-jobs-2026-11-v1",
+  "rates": [
+    {
+      "meter": "container-job.basic.duration",
+      "unit": "millisecond",
+      "units_per_charge": "350000",
+      "provider_cost_micros": "2723",
+      "credit_micros": "894700"
+    },
+    {
+      "meter": "container-job.build.duration",
+      "unit": "millisecond",
+      "units_per_charge": "175000",
+      "provider_cost_micros": "10696",
+      "credit_micros": "3514400"
+    }
+  ]
+}

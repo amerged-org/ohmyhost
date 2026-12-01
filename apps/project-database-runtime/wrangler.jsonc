@@ -11,5 +11,8 @@
     "bindings": [{ "name": "DATABASE_ENVIRONMENTS", "class_name": "ProjectDatabaseEnvironment" }],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectDatabaseEnvironment"] }],
-  "services": [{ "binding": "OHMYHOST_MAIL_GATEWAY", "service": "ohmyho-mail-gateway-disabled" }],
+  "services": [
+    { "binding": "PASSWORD_WORKER", "service": "ohmyho-project-password-sandbox" },
+    { "binding": "OHMYHOST_MAIL_GATEWAY", "service": "ohmyho-mail-gateway-disabled" },
+  ],
 }

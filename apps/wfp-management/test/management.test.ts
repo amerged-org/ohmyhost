@@ -1,5 +1,8 @@
 import type { WfpDeploymentReceipt } from "@ohmyhost/provider-cloudflare";
-import type { SharedGatewayReceipt as WfpProjectGatewayReceipt } from "@ohmyhost/platform";
+import {
+  verifyJobAppToken,
+  type SharedGatewayReceipt as WfpProjectGatewayReceipt,
+} from "@ohmyhost/platform";
 import type { GatewayRegistry } from "../src/gateway-registry.js";
 import { APPLICATION_ROOT_CONFORMANCE_CORPUS } from "@ohmyhost/contracts";
 import {
@@ -585,6 +588,17 @@ it("preserves native upgrade and echo through every generated edge entry", async
     },
     scheduled() {},
   };`;
+  const classCustomer = `import { WorkerEntrypoint } from "cloudflare:workers";
+    const moduleWorker = ${customer.replace("export default ", "")}
+    export default class extends WorkerEntrypoint {
+      fetch(request) {
+        if (arguments.length !== 1 || this.env.MARK !== "tenant" || this.ctx === undefined) {
+          return new Response(null, { status: 500 });
+        }
+        this.ctx.waitUntil(Promise.resolve());
+        return moduleWorker.fetch(request);
+      }
+    }`;
   const miniflare = new Miniflare(
     convertV4MiniflareOptions({
       rootPath: directory,
@@ -618,11 +632,13 @@ it("preserves native upgrade and echo through every generated edge entry", async
             {
               type: "ESModule" as const,
               path: join(directory, entryWrapperVersion, "index.js"),
-              contents: customer,
+              contents:
+                entryWrapperVersion === "tanstack-edge-wrapper-v1" ? classCustomer : customer,
             },
           ],
           compatibilityDate: "2026-08-25",
           compatibilityFlags: ["nodejs_compat"],
+          bindings: { MARK: "tenant" },
         })),
       ],
     }),
@@ -1058,11 +1074,36 @@ const tombstoneDigest = () =>
     ),
   );
 
-async function artifact(overrides: Record<string, unknown> = {}, framework = "vite") {
+function frameworkSbomComponents(framework: string, astroEdge = false) {
+  const vite = { type: "library", name: "vite", version: "5.4.6" };
+  switch (framework) {
+    case "vite":
+      return [vite];
+    case "nextjs":
+      return [{ type: "library", name: "next", version: "16.4.5" }];
+    case "tanstack-start":
+      return [{ type: "library", name: "@tanstack/react-start", version: "1.168.60" }, vite];
+    case "astro":
+      return [
+        { type: "library", name: "astro", version: "7.4.0" },
+        ...(astroEdge ? [{ type: "library", name: "@astrojs/cloudflare", version: "14.4.0" }] : []),
+      ];
+    default:
+      return [];
+  }
+}
+
+async function artifact(
+  overrides: Record<string, unknown> = {},
+  framework = "vite",
+  components: readonly { type: string; name: string; version: string }[] = frameworkSbomComponents(
+    framework,
+  ),
+) {
   const index = encoder.encode("<!doctype html><title>ok</title>");
   const javascript = encoder.encode("console.log('ok')");
   const sbomBody = encoder.encode(
-    JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components: [] }),
+    JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components }),
   );
   const assets = [
     { path: "/assets/app.js", digest: await sha256(javascript), size: javascript.byteLength },
@@ -1353,7 +1394,7 @@ async function edgeArtifact(
   }[] = [],
   browser?: BrowserPolicy,
   cacheQuota?: {
-    readonly bytes: number;
+    readonly bytes?: number;
     readonly assets: readonly { path: string; body: Uint8Array }[];
     readonly sbom?: Uint8Array;
     readonly framework?: string;
@@ -1375,11 +1416,6 @@ async function edgeArtifact(
   const chunk = encoder.encode(
     'export default { async fetch() { return new Response("edge"); } };\n',
   );
-  const sbomBody =
-    cacheQuota?.sbom ??
-    encoder.encode(
-      JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components: [] }),
-    );
   const extraAssets = cacheQuota?.assets ?? [];
   const assets = functionsRuntime
     ? []
@@ -1439,7 +1475,7 @@ async function edgeArtifact(
     compatibilityDate,
     compatibilityFlags: ["nodejs_compat"] as const,
     entryWrapperVersion,
-    ...(cacheQuota === undefined ? {} : { ssgCacheMaxBytes: cacheQuota.bytes }),
+    ...(cacheQuota?.bytes === undefined ? {} : { ssgCacheMaxBytes: cacheQuota.bytes }),
     ...(cacheQuota?.nextRevalidatePath ? { nextRevalidatePath: true as const } : {}),
   };
   const manifestModules = modules.map((module) => ({
@@ -1475,6 +1511,19 @@ async function edgeArtifact(
               ? "astro"
               : "tanstack-start"),
   );
+  const sbomBody =
+    cacheQuota?.sbom ??
+    encoder.encode(
+      JSON.stringify({
+        bomFormat: "CycloneDX",
+        specVersion: "1.6",
+        version: 1,
+        components: frameworkSbomComponents(
+          evidence.frameworkBuild.framework,
+          entryWrapperVersion === "astro-edge-wrapper-v1",
+        ),
+      }),
+    );
   const artifactDigest = await sha256(
     encoder.encode(JSON.stringify({ ...planEvidence, runtime, assets, modules: manifestModules })),
   );
@@ -1654,6 +1703,65 @@ async function contentUpload(content: Uint8Array) {
 }
 
 describe("verified build artifact provenance", () => {
+  it("requires a component array and admits only complete framework SBOMs", async () => {
+    const input = {
+      organizationId: ORGANIZATION,
+      scope: {
+        projectId: PROJECT,
+        environmentId: ENVIRONMENT,
+        environmentName: "dev" as const,
+        handle: "calm-river-studio",
+      },
+      deploymentId: DEPLOYMENT,
+      knownDeployments: [],
+      runtimeSecretManifest: await emptyRuntimeSecretManifest(),
+    };
+    const cases = [
+      ["functions-v1", undefined],
+      ["nextjs-opennext-wrapper-v1", []],
+      ["vite-api-companion-v1", []],
+      ["tanstack-edge-wrapper-v1", [{ type: "library", name: "vite", version: "5.4.6" }]],
+      ["astro-edge-wrapper-v1", []],
+      ["astro-edge-wrapper-v1", [{ type: "library", name: "astro", version: "7.4.0" }]],
+      [
+        "astro-edge-wrapper-v1",
+        [
+          { type: "library", name: "astro", version: "7.4.0" },
+          { type: "library", group: "@astrojs", name: "cloudflare", version: "14.3.0" },
+        ],
+      ],
+    ] as const;
+    for (const [wrapper, components] of cases) {
+      const { management, provider: providerInstance } = harness();
+      const sbom = encoder.encode(
+        JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components }),
+      );
+      const compatibilityDate =
+        wrapper === "vite-api-companion-v1" || wrapper === "functions-v1"
+          ? "2025-01-01"
+          : wrapper === "astro-edge-wrapper-v1"
+            ? "2026-10-12"
+            : undefined;
+      const bundle = await edgeArtifact(
+        wrapper,
+        undefined,
+        compatibilityDate,
+        undefined,
+        undefined,
+        [],
+        undefined,
+        {
+          assets: [],
+          sbom,
+        },
+      );
+      await expect
+        .soft(management.stageVerifiedArtifact({ ...input, artifact: bundle }), wrapper)
+        .rejects.toBeInstanceOf(WfpManagementInputError);
+      expect(providerInstance.stageCandidate).not.toHaveBeenCalled();
+    }
+  });
+
   it("keeps selected private Next cache capacity separate from the public asset allowance", async () => {
     const mib = 1024 * 1024;
     const check = async (
@@ -1752,6 +1860,7 @@ describe("verified build artifact provenance", () => {
             bomFormat: "CycloneDX",
             specVersion: "1.6",
             version: 1,
+            components: frameworkSbomComponents("nextjs"),
             padding: '["quoted"],{"data":":"}'.repeat(20_000),
           }),
         ),
@@ -2518,6 +2627,7 @@ function harness(input?: {
   trace?: (phase: string) => void;
   removalPollMilliseconds?: number;
   removalDeadlineMilliseconds?: number;
+  jobAppTokenSecret?: string;
   nativeAuthAuthority?: {
     readRegistration(input: { projectId: string; environmentId: string }): Promise<unknown>;
   };
@@ -2542,6 +2652,9 @@ function harness(input?: {
       WFP_ACCOUNT_ID: "00000000000000000000000000000001",
       WFP_DISPATCH_NAMESPACE: "ohmyho-sandbox",
       WFP_API_TOKEN: "secret-token",
+      ...(input?.jobAppTokenSecret === undefined
+        ? {}
+        : { JOB_APP_TOKEN_SECRET: input.jobAppTokenSecret }),
       WFP_WORKERS_DEV_SUBDOMAIN: "your-omh-account",
       ...SANDBOX_GATEWAY_BINDINGS,
       NATIVE_AUTH_SERVICE_US: "ohmyho-native-auth-development-us",
@@ -3183,7 +3296,9 @@ describe("WFP management", () => {
   });
 
   it("publishes a verified Dev artifact to Prod without rebinding its immutable build proof", async () => {
-    const inputArtifact = await artifact();
+    const inputArtifact = await artifact({}, "vite", [
+      { type: "library", name: "vite", version: "5.4.6" },
+    ]);
     const { management, provider: providerInstance } = harness();
 
     await expect(
@@ -3217,6 +3332,57 @@ describe("WFP management", () => {
         buildReused: true,
       }),
     );
+  });
+
+  it("refuses a framework below the current SBOM security floor before promotion or rollback", async () => {
+    const inputArtifact = await artifact({}, "vite", [
+      { type: "library", name: "vite", version: "5.4.5" },
+    ]);
+    const { management, provider: providerInstance, fetch } = harness();
+    const scope = {
+      projectId: PROJECT,
+      environmentId: ENVIRONMENT,
+      environmentName: "dev" as const,
+      handle: "calm-river-studio",
+    };
+    const input = {
+      organizationId: ORGANIZATION,
+      artifact: inputArtifact,
+      runtimeSecretManifest: await emptyRuntimeSecretManifest(),
+    };
+    await expect
+      .soft(
+        management.stageVerifiedArtifact({
+          ...input,
+          scope: { ...scope, environmentId: PROMOTION_ENVIRONMENT, environmentName: "prod" },
+          deploymentId: PROMOTION_DEPLOYMENT,
+          artifactReuse: "promotion",
+          knownDeployments: [],
+        }),
+      )
+      .rejects.toBeInstanceOf(WfpManagementInputError);
+    const candidate = receipt({ artifactDigest: inputArtifact.provenance.artifactDigest });
+    vi.mocked(providerInstance.observeCandidate).mockResolvedValue({
+      state: "ready",
+      scriptName: candidate.scriptName,
+      providerTag: candidate.providerTag,
+      productDeploymentId: candidate.productDeploymentId,
+      artifactDigest: candidate.artifactDigest,
+      observedAt: NOW,
+    });
+    await expect
+      .soft(
+        management.prepareExistingCandidate({
+          ...input,
+          scope,
+          artifactSourceDeploymentId: DEPLOYMENT,
+          candidate,
+        }),
+      )
+      .rejects.toBeInstanceOf(WfpManagementInputError);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(providerInstance.stageCandidate).not.toHaveBeenCalled();
+    expect(providerInstance.observeCandidate).not.toHaveBeenCalled();
   });
 
   it("refreshes bindings in a new candidate only from the exact active immutable source", async () => {
@@ -4864,6 +5030,81 @@ describe("WFP management", () => {
     );
   });
 
+  it("injects deployment-scoped jobs gateway bindings and permits the transfer origin when jobs egress is allowed", async () => {
+    const jobAppTokenSecret = "jobs-hmac-signing-secret-0123456789abcdef";
+    const jobsArtifact = await artifact({
+      runtimePolicy: {
+        healthCheckPath: "/ready",
+        egressAllowedOrigins: ["https://jobs.dev.ohmyho.st"],
+      },
+    });
+    const missingSecret = harness();
+    await expect(
+      missingSecret.management.stageVerifiedArtifact({
+        organizationId: ORGANIZATION,
+        scope: {
+          projectId: PROJECT,
+          environmentId: ENVIRONMENT,
+          environmentName: "dev",
+          handle: "calm-river-studio",
+        },
+        deploymentId: DEPLOYMENT,
+        artifact: jobsArtifact,
+        knownDeployments: [],
+        runtimeSecretManifest: await emptyRuntimeSecretManifest(),
+      }),
+    ).rejects.toBeInstanceOf(WfpManagementInputError);
+    expect(missingSecret.provider.stageCandidate).not.toHaveBeenCalled();
+
+    const { management, provider: providerInstance } = harness({ jobAppTokenSecret });
+    const result = await management.stageVerifiedArtifact({
+      organizationId: ORGANIZATION,
+      scope: {
+        projectId: PROJECT,
+        environmentId: ENVIRONMENT,
+        environmentName: "dev",
+        handle: "calm-river-studio",
+      },
+      deploymentId: DEPLOYMENT,
+      artifact: jobsArtifact,
+      knownDeployments: [],
+      runtimeSecretManifest: await emptyRuntimeSecretManifest(),
+    });
+    if (result.status !== "staged") throw new Error("Expected jobs publication");
+    expect(result.activationRuntimePolicy.egressAllowedOrigins).toEqual([
+      "https://job-files.dev.ohmyho.st",
+      "https://jobs.dev.ohmyho.st",
+    ]);
+    const publication = vi.mocked(providerInstance.stageCandidate).mock.calls[0]?.[0].artifact;
+    if (publication === undefined) throw new Error("Expected jobs publication");
+    const bindings = multipartMetadata(publication.body)["bindings"] as readonly Readonly<{
+      type?: string;
+      name?: string;
+      text?: string;
+    }>[];
+    expect(bindings).toEqual(
+      expect.arrayContaining([
+        {
+          type: "plain_text",
+          name: "OHMYHOST_JOBS_BASE_URL",
+          text: "https://jobs.dev.ohmyho.st",
+        },
+      ]),
+    );
+    const tokenBinding = bindings.find(
+      (entry) => entry.type === "secret_text" && entry.name === "OHMYHOST_JOBS_TOKEN",
+    );
+    expect(tokenBinding?.text).toMatch(/^omh_jobs_v1\./u);
+    await expect(
+      verifyJobAppToken(tokenBinding?.text ?? "", "https://jobs.dev.ohmyho.st", jobAppTokenSecret),
+    ).resolves.toEqual({
+      organizationId: ORGANIZATION,
+      projectId: PROJECT,
+      environmentId: ENVIRONMENT,
+      deploymentId: DEPLOYMENT,
+    });
+  });
+
   it("omits the AI identity when the manifest carries no AI key", async () => {
     const { management, provider: providerInstance } = harness();
     const artifact = await edgeArtifact("nextjs-opennext-wrapper-v1");
@@ -5717,7 +5958,7 @@ export default { fetch(request) {
         body: data,
         contentType: "application/octet-stream",
       })),
-      [0, 1, 2, 3].map((index) => ({
+      [0, 1, 2, 3, 4, 5, 6].map((index) => ({
         path: `data/${index}.bin`,
         body: new Uint8Array(4 * 1024 * 1024),
         contentType: "application/octet-stream",
@@ -5974,8 +6215,8 @@ export default { fetch(request) {
     expect(providerInstance.stageCandidate).not.toHaveBeenCalled();
   });
 
-  it("rejects a raw edge module above the 15 MiB publication boundary", async () => {
-    const oversizedMain = new Uint8Array(15 * 1024 * 1024 + 1).fill(97);
+  it("rejects a raw edge module above the 25 MiB publication boundary", async () => {
+    const oversizedMain = new Uint8Array(25 * 1024 * 1024 + 1).fill(97);
     const { management, fetch, provider: providerInstance } = harness();
 
     await expect(
@@ -5989,6 +6230,32 @@ export default { fetch(request) {
         },
         deploymentId: DEPLOYMENT,
         artifact: await edgeArtifact("nextjs-opennext-wrapper-v1", oversizedMain),
+        knownDeployments: [],
+        runtimeSecretManifest: await emptyRuntimeSecretManifest(),
+      }),
+    ).rejects.toBeInstanceOf(WfpManagementInputError);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(providerInstance.stageCandidate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a cloudflare:sockets import straddling the 512 KiB chunk scan boundary", async () => {
+    const prefix = `// ${"a".repeat(512 * 1024 - 16)}\n`;
+    const straddling = new TextEncoder().encode(
+      `${prefix}import { connect } from "cloudflare:sockets";\nexport default { fetch() { return new Response(String(connect)); } };`,
+    );
+    const { management, fetch, provider: providerInstance } = harness();
+
+    await expect(
+      management.stageVerifiedArtifact({
+        organizationId: ORGANIZATION,
+        scope: {
+          projectId: PROJECT,
+          environmentId: ENVIRONMENT,
+          environmentName: "dev",
+          handle: "calm-river-studio",
+        },
+        deploymentId: DEPLOYMENT,
+        artifact: await edgeArtifact("nextjs-opennext-wrapper-v1", straddling),
         knownDeployments: [],
         runtimeSecretManifest: await emptyRuntimeSecretManifest(),
       }),
@@ -6367,6 +6634,39 @@ export default { fetch(request) {
     }
     expect(fetch).not.toHaveBeenCalled();
     expect(providerInstance.stageCandidate).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw socket references in packaged Worker modules before uploading an artifact", async () => {
+    const runtimeSecretManifest = await emptyRuntimeSecretManifest();
+    for (const [path, source] of [
+      ["assets/static.js", 'import "cloudflare:sockets";'],
+      ["assets/dynamic.mjs", 'export const load = () => import("cloudflare:sockets");'],
+      ["assets/reference.js", 'export default "cloudflare:sockets";'],
+      ["assets/common.cjs", 'module.exports = require("cloudflare:sockets");'],
+    ] as const) {
+      const candidate = await edgeArtifact(undefined, undefined, undefined, undefined, undefined, [
+        { path, body: encoder.encode(source) },
+      ]);
+      const { management, fetch, provider: providerInstance } = harness();
+      await expect(
+        management.stageVerifiedArtifact({
+          organizationId: ORGANIZATION,
+          scope: {
+            projectId: PROJECT,
+            environmentId: ENVIRONMENT,
+            environmentName: "dev",
+            handle: "calm-river-studio",
+          },
+          deploymentId: DEPLOYMENT,
+          artifact: candidate,
+          knownDeployments: [],
+          runtimeSecretManifest,
+        }),
+        path,
+      ).rejects.toBeInstanceOf(WfpManagementInputError);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(providerInstance.stageCandidate).not.toHaveBeenCalled();
+    }
   });
 
   it("fails closed on invalid bucket hashes and provider timeout-after-commit without leaking secrets", async () => {

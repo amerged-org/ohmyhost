@@ -143,3 +143,58 @@ it("closes every held connection at the generation fence", async () => {
     vi.useRealTimers();
   }
 });
+
+it("answers within its deadlines when the authority, the guest body or the database never settles", async () => {
+  const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const source = {
+    sourceConnectionId: id,
+    sourceGeneration: 1,
+    sequence: 1,
+    commitSha: "a".repeat(40),
+  };
+  const fence = { previewId: id, runtimeGeneration: 2, tokenGeneration: 1 };
+  const record = {
+    ...fence,
+    state: "ready",
+    retirement: "none",
+    targetSource: source,
+    appliedSource: source,
+    region: "us",
+    authGeneration: 1,
+    assignmentVersion: 1,
+    billingEpochId: id,
+    dataEnvironmentId: id,
+    ownershipVersion: 1,
+    lifecycleVersion: 1,
+  };
+  const never = () => new Promise<never>(() => {});
+  let authority: () => Promise<unknown> = async () => record;
+  const bindings = {
+    authority: { authorizeRuntime: () => authority() },
+    database: () => ({ execute: never, open: never, openRls: never }),
+    nativeAuth: () => ({ validatePreviewSession: never }),
+    heldDatabase: never,
+    deadlines: { authorityMs: 20, databaseMs: 20, bodyMs: 20 },
+  } as unknown as PreviewCapabilityBindings;
+  const handler = createPreviewCapabilityHandler(bindings);
+  const selection = { source, database: true, auth: true, mail: false, storage: false, ai: false };
+  const call = (path: string, body: BodyInit | null = encodePreviewValue({})) =>
+    handler(
+      new Request(`http://preview.capabilities${path}`, {
+        method: "POST",
+        body,
+        duplex: "half",
+      } as RequestInit),
+      fence,
+      selection,
+      "https://preview.example",
+    ).then((response) => response.status);
+  // A database that never answers is an unknown outcome, not a hanging request.
+  expect(await call("/database/query")).toBe(409);
+  expect(await call("/database/open")).toBe(409);
+  expect(await call("/native-auth/session")).toBe(503);
+  // A guest that never finishes its body, and an authority that never answers, are unavailable.
+  expect(await call("/database/query", new ReadableStream({ start: () => {} }))).toBe(503);
+  authority = never;
+  expect(await call("/database/query")).toBe(503);
+});

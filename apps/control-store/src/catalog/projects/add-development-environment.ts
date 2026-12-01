@@ -17,6 +17,7 @@ import {
   type CatalogContext,
 } from "../common.js";
 import { authorizationRestrictionInput } from "../identity/authorization-restriction.js";
+import { HAS_PAID_PLAN } from "../credit/account.js";
 import { activeGrantGuard, activeGrantSelect } from "../identity/mcp-sql.js";
 import { restrictionAllows } from "../identity/operation-delegations.js";
 import {
@@ -79,6 +80,7 @@ interface Snapshot {
   readonly grant: { readonly grant_id: string } | null;
   readonly revoked: boolean;
   readonly authorized: boolean;
+  readonly workspacePaid: boolean;
 }
 
 const scopeSql = `SELECT p.active_billing_epoch_id AS billing_epoch_id, p.data_mode,
@@ -149,13 +151,14 @@ export async function addDevelopmentEnvironment(
     action: "projects:write",
   });
   const userId = input.principalId.slice(5);
+  const planScope = [input.organizationId, input.occurredAt] as const;
   const command: Command<Snapshot, AddDevelopmentEnvironmentResult> = {
     name: "projects.addDevelopmentEnvironment",
     input,
     retryOn: ["precondition_changed", "consent_changed"],
     naturalKeyTables: ["api_idempotency_records", "environments", "operations", "outbox_events"],
     read: async (db) => {
-      const [record, recordScope, scope, grant, revoked, permission] = await db.batch([
+      const [record, recordScope, scope, grant, revoked, permission, plan] = await db.batch([
         readIdempotencyRecordStatement(db, key),
         db
           .prepare(
@@ -188,6 +191,7 @@ export async function addDevelopmentEnvironment(
         isUser
           ? db.prepare(`SELECT ${authorization.sql} AS allowed`).bind(...authorization.params)
           : db.prepare("SELECT 1 AS allowed"),
+        db.prepare(`SELECT ${HAS_PAID_PLAN} AS paid`).bind(...planScope),
       ]);
       return {
         record: storedIdempotencyRecord(rowsOf(record)[0]),
@@ -196,6 +200,7 @@ export async function addDevelopmentEnvironment(
         grant: rowsOf<{ grant_id: string }>(grant)[0] ?? null,
         revoked: rowsOf(revoked).length > 0,
         authorized: rowsOf<{ allowed: number }>(permission)[0]?.allowed === 1,
+        workspacePaid: rowsOf<{ paid: number }>(plan)[0]?.paid === 1,
       };
     },
     decide: (snapshot) => {
@@ -222,6 +227,7 @@ export async function addDevelopmentEnvironment(
           ? { replay: replay(record) }
           : { reject: conflict("idempotency_key_reused") };
       if (scope.dev_exists === 1) return { reject: conflict("development_environment_exists") };
+      if (!snapshot.workspacePaid) return { reject: conflict("paid_plan_required") };
       const dataId = scope.data_mode === "shared" ? scope.data_environment_id : input.environmentId;
       const result = response(input);
       const operationScope = {
@@ -244,6 +250,7 @@ export async function addDevelopmentEnvironment(
             },
             input.occurredAt,
           ),
+          guard(core.db, "precondition_changed", `NOT ${HAS_PAID_PLAN}`, planScope),
           guard(
             core.db,
             "precondition_changed",

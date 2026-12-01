@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import process from "node:process";
 import {
   executeReleaseTrain,
   manifestDigest,
+  protectedReleaseIngress,
   releaseApprovalDigest,
   validateTrainManifest,
 } from "../scripts/release-pipeline.mjs";
@@ -126,6 +129,133 @@ async function fixture(context, value = manifest()) {
   };
   return { options, calls, statePath };
 }
+
+test("release ingress excludes only verified active customer Paid routes on both sides", async (context) => {
+  const gateway = "ohmyho-gateway-production";
+  const databaseId = "12345678-1234-4234-8234-123456789012";
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  database.exec(`
+    CREATE TABLE paid_project_domains (
+      hostname TEXT, state TEXT, hostname_proven_at TEXT, deleted_at TEXT, gateway_script_name TEXT
+    );
+    INSERT INTO paid_project_domains VALUES
+      ('added.example', 'active', 'proof', NULL, '${gateway}'),
+      ('removed.example', 'active', 'proof', NULL, '${gateway}'),
+      ('pending.example', 'pending', 'proof', NULL, '${gateway}'),
+      ('unverified.example', 'active', NULL, NULL, '${gateway}'),
+      ('deleted.example', 'active', 'proof', 'deleted', '${gateway}'),
+      ('foreign.example', 'active', 'proof', NULL, '${first}'),
+      ('check.omh.st', 'active', 'proof', NULL, '${gateway}'),
+      ('app.ohmyho.st', 'active', 'proof', NULL, '${gateway}'),
+      ('poc.installation.example.test', 'active', 'proof', NULL, '${gateway}');
+  `);
+  const route = (pattern, script = gateway) => ({ pattern, script });
+  const preserved = [
+    route("*.check.omh.st/*"),
+    route("check.omh.st/*"),
+    route("app.ohmyho.st/*"),
+    route("poc.installation.example.test/*"),
+    route("pending.example/*"),
+    route("unverified.example/*"),
+    route("deleted.example/*"),
+    route("foreign.example/*"),
+    route("removed.example/api/*"),
+    route("removed.example/*", first),
+  ];
+  const baseline = { ...snapshot, routes: [...preserved, route("removed.example/*")] };
+  const observation = { ...snapshot, routes: [...preserved, route("added.example/*")] };
+  const options = {
+    manifest: {
+      ...manifest(),
+      environment: "production",
+      steps: [
+        { kind: "worker", workerName: "ohmyho-control-store-production", core: { databaseId } },
+        { kind: "worker", workerName: gateway },
+      ],
+    },
+    baseline,
+    observation,
+    run: async () => JSON.stringify({ type: "api_token", token: "test-token" }),
+    fetch: async (url, init) => {
+      assert.equal(
+        new globalThis.URL(url).pathname,
+        `/client/v4/accounts/${ACCOUNT}/d1/database/${databaseId}/query`,
+      );
+      assert.equal(init.method, "POST");
+      const { sql, params } = JSON.parse(init.body);
+      assert.deepEqual(params, [gateway]);
+      const results = database.prepare(sql).all(...params);
+      return globalThis.Response.json({ success: true, result: [{ success: true, results }] });
+    },
+  };
+  const unchanged = { ...snapshot, routes: preserved };
+  assert.deepEqual(await protectedReleaseIngress(options), [unchanged, unchanged]);
+  const [recorded, live] = await protectedReleaseIngress({
+    ...options,
+    observation: { ...observation, routes: observation.routes.slice(1) },
+  });
+  assert.notDeepEqual(recorded, live);
+  await assert.rejects(
+    protectedReleaseIngress({
+      ...options,
+      fetch: async () => new globalThis.Response(null, { status: 503 }),
+    }),
+    /Paid domain ingress readback failed/u,
+  );
+});
+
+test("the retained ingress snapshots agree when an existing Paid route is activated during the train", async (context) => {
+  const core = "ohmyho-control-store-poc-private-fullstack";
+  const gateway = "ohmyho-gateway-poc-private-fullstack";
+  const value = manifest([
+    {
+      id: "core",
+      kind: "worker",
+      workerName: core,
+      config: "apps/control-store/wrangler.jsonc",
+      configSha256,
+      dependsOn: [],
+      core: {
+        databaseId: "12345678-1234-4234-8234-123456789012",
+        databaseName: "ohmyho-control-core-development",
+      },
+    },
+    {
+      id: "gateway",
+      kind: "worker",
+      workerName: gateway,
+      config: "apps/wfp-dispatch/wrangler.shared.jsonc",
+      configSha256,
+      dependsOn: ["core"],
+    },
+  ]);
+  const { options, statePath } = await fixture(context, value);
+  const ingress = {
+    ...snapshot,
+    workers: [core, gateway].map((workerName) => ({ ...snapshot.workers[0], workerName })),
+    routes: [{ pattern: "activating.example/*", script: gateway }],
+  };
+  let active = false;
+  await executeReleaseTrain({
+    ...options,
+    observeIngress: async () => ingress,
+    release: async ({ expectedName }) => {
+      if (expectedName === gateway) active = true;
+      return receipt(expectedName);
+    },
+    run: async () => JSON.stringify({ type: "api_token", token: "test-token" }),
+    fetch: async () =>
+      globalThis.Response.json({
+        success: true,
+        result: [{ success: true, results: active ? [{ hostname: "activating.example" }] : [] }],
+      }),
+  });
+  const state = JSON.parse(await readFile(statePath, "utf8"));
+  assert.equal(state.status, "completed");
+  assert.deepEqual(state.baseline, state.after);
+  assert.deepEqual(state.after.routes, []);
+});
 
 test("train validates ordered dependencies, worker identity, source and exact approval scope before any side effects", async (context) => {
   for (const change of [
@@ -823,4 +953,103 @@ test("Preview creation requires its exact provider chain and bootstraps only a t
   };
   await assert.rejects(executeReleaseTrain(vanished.options), /ingress or schedules drifted/u);
   assert.equal(attempted, true);
+});
+
+test("job publisher bootstrap pins both images, the canonical transfer domain and its sole runtime credential", async () => {
+  const { validateJobPublisherConfiguration, isJobPublisherStep, closedTransition } = await import(
+    "../scripts/release-private-worker.mjs"
+  );
+  const { readEnvironmentProfiles, isManualCoreProfile } = await import(
+    "../scripts/control-core-manifest.mjs"
+  );
+  const root = process.cwd();
+  for (const environment of ["development", "production"]) {
+    const profiles = await readEnvironmentProfiles({ repositoryRoot: root, environment });
+    const profile = profiles.find(
+      (p) => p.config === "apps/job-publisher/wrangler." + environment + ".jsonc",
+    );
+    assert.ok(profile);
+    assert.ok(
+      isManualCoreProfile("apps/job-executor/wrangler." + environment + ".jsonc", environment),
+    );
+    const config = profile.configuration,
+      workerName = config.name,
+      step = { id: "publisher", kind: "worker", workerName, config: profile.config };
+    assert.ok(isJobPublisherStep(step));
+    validateJobPublisherConfiguration({ environment, configuration: config });
+    assert.throws(() =>
+      validateJobPublisherConfiguration({
+        environment,
+        configuration: { ...config, containers: config.containers.slice(1) },
+      }),
+    );
+    assert.throws(() =>
+      validateJobPublisherConfiguration({
+        environment,
+        configuration: {
+          ...config,
+          routes: [{ pattern: "elsewhere.example", custom_domain: true }],
+        },
+      }),
+    );
+    const accountId = config.account_id;
+    const manifest = { accountId, environment, steps: [step] };
+    const baseline = {
+      domains: [],
+      routes: [],
+      workers: [{ workerName, presence: { kind: "absent", accountId, workerName } }],
+    };
+    const domain = {
+      hostname: config.routes[0].pattern,
+      id: "a".repeat(32),
+      zone_id: "b".repeat(32),
+      service: workerName,
+      environment: "production",
+    };
+    const gatewayDomain = {
+      hostname: config.routes[1].pattern,
+      id: "c".repeat(32),
+      zone_id: "b".repeat(32),
+      service: workerName,
+      environment: "production",
+    };
+    const observation = {
+      domains: [domain, gatewayDomain],
+      routes: [],
+      workers: [
+        {
+          workerName,
+          crons: ["* * * * *"],
+          subdomain: { enabled: false, previews_enabled: false },
+        },
+      ],
+    };
+    assert.equal(
+      closedTransition({
+        manifest,
+        baseline,
+        observation,
+        steps: { publisher: { status: "completed" } },
+      }),
+      true,
+    );
+    assert.equal(
+      closedTransition({
+        manifest,
+        baseline,
+        observation: { ...observation, domains: [] },
+        steps: { publisher: { status: "completed" } },
+      }),
+      false,
+    );
+    assert.equal(
+      closedTransition({
+        manifest,
+        baseline,
+        observation: { ...observation, domains: [{ ...domain, hostname: "foreign.example" }] },
+        steps: { publisher: { status: "running" } },
+      }),
+      false,
+    );
+  }
 });

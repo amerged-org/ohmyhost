@@ -1,3 +1,9 @@
+import type {
+  MakeCredentialRequestInput,
+  MakeCredentialRequestLookup,
+  MakeCredentialRequestResult,
+} from "./make-credential-requests.js";
+
 /** Private service bindings only. None of these types is returned by the public fetch handler. */
 export type OriginatingCredential =
   | {
@@ -173,6 +179,12 @@ export interface ConnectionBrokerManagement {
   }>;
   beginBrowser(input: ConnectionActor): Promise<{ url: string }>;
   listConnectionCatalog(input: CatalogRequest): Promise<unknown>;
+  createMakeCredentialRequest(
+    input: MakeCredentialRequestInput,
+  ): Promise<MakeCredentialRequestResult>;
+  getMakeCredentialRequest(
+    input: MakeCredentialRequestLookup,
+  ): Promise<MakeCredentialRequestResult>;
   disconnectConnectionGrant(input: {
     organizationId: string;
     principalId: string;

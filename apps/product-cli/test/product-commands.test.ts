@@ -1,3 +1,6 @@
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { WorkosDeviceFlowClient } from "@ohmyhost/workos-auth-contracts/device-flow";
 import { describe, expect, it, vi } from "vitest";
 
@@ -203,6 +206,8 @@ const createCli = (
     revocationFetch?: typeof globalThis.fetch;
     credentialExpiresAt?: string;
     tokenRefresher?: ConstructorParameters<typeof ProductCli>[0]["tokenRefresher"];
+    pollIntervalMilliseconds?: number;
+    sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   } = {},
 ) => {
   const links: ProjectLinkMetadata[] = [];
@@ -227,6 +232,9 @@ const createCli = (
     },
     changeDatabaseCompute: async () => {
       throw new Error("Unexpected compute mutation");
+    },
+    migrateDatabase: async () => {
+      throw new Error("Unexpected database migration");
     },
     createProjectDatabaseAccess: async () => {
       throw new Error("Unexpected database access issuance");
@@ -568,6 +576,17 @@ const createCli = (
       applied_secret_count: 1,
       last_error: null,
     })),
+    createSecretInputRequest: vi.fn(async () => ({
+      request_id: "a".repeat(64),
+      url: "https://portal.example.test/mcp/secrets?form=fake",
+      expires_at: "2026-11-23T14:00:00.000Z",
+    })),
+    getSecretInputRequest: vi.fn(async () => ({
+      request_id: "a".repeat(64),
+      state: "saved" as const,
+      expires_at: "2026-11-23T14:00:00.000Z",
+      secrets: [{ name: SECRET.name, state: "saved" as const }],
+    })),
     managedMail: vi.fn(async () => ({ sending: "pending", receiving: "disabled" })),
     ...overrides.api,
   };
@@ -613,6 +632,10 @@ const createCli = (
     operationEventSink: { write: overrides.writeEvent ?? (() => undefined) },
     readSecretValue: overrides.readSecretValue ?? (async () => "postgres://private"),
     ...(overrides.spawnPsql === undefined ? {} : { spawnPsql: overrides.spawnPsql }),
+    ...(overrides.pollIntervalMilliseconds === undefined
+      ? {}
+      : { pollIntervalMilliseconds: overrides.pollIntervalMilliseconds }),
+    ...(overrides.sleep === undefined ? {} : { sleep: overrides.sleep }),
   });
   return { cli, api, links };
 };
@@ -934,27 +957,27 @@ describe("WP-30 product commands", () => {
   });
 
   it("returns the new project id of an accepted project create, so a retry can be matched to it", async () => {
-    const { cli } = createCli({
-      api: { createProject: vi.fn(async () => ({ ...OPERATION, project_id: PROJECT_ID })) },
+    const nextStep = "Read the operation and then save the checkout.";
+    const { cli, api } = createCli({
+      api: {
+        createProject: vi.fn(async () => ({
+          ...OPERATION,
+          project_id: PROJECT_ID,
+          next_step: nextStep,
+        })),
+      },
     });
-    const result = await cli.run([
-      "project",
-      "create",
-      "--organization",
-      "00000000000000000000000001",
-      "--name",
-      "alpha",
-      "--idempotency-key",
-      "create-alpha",
-      "--json",
-    ]);
+    const result = await cli.run(["project", "create", "--name", "alpha", "--json"]);
 
     expect(result.exitCode).toBe(0);
+    expect(api.createProject).toHaveBeenCalledWith({ name: "alpha" });
     expect(JSON.parse(result.stdout)).toMatchObject({
       command: "project create",
       status: "accepted",
       project_id: PROJECT_ID,
       operation: { id: OPERATION.id },
+      next_step: nextStep,
+      next_action: expect.stringContaining("Retrying without a key may create another project."),
     });
   });
 
@@ -1372,6 +1395,12 @@ describe("WP-30 product commands", () => {
       status: "sleeping" as const,
       url: `https://${"a".repeat(52)}.preview.dev.omh.st`,
       source: null,
+      applied_source: null,
+      ready_to_show: false,
+      expires_at: "2099-01-01T00:00:00.000Z",
+      failure: null,
+      retry_after_seconds: null,
+      data: null,
     }));
     const { cli } = createCli({ api: { preview } });
     const opened = await cli.run([
@@ -1555,6 +1584,67 @@ describe("WP-30 product commands", () => {
       });
       expect(JSON.parse((await next.cli.run(argv)).stdout)).toMatchObject({ status: state });
     }
+  });
+
+  it("names native Make credential commands and sends only their selected workspace grant", async () => {
+    const requestId = "f".repeat(64);
+    const connection = vi.fn(async () => ({
+      state: "created",
+      request_id: requestId,
+      provider_status: "pending",
+    }));
+    const { cli } = createCli({ api: { connection } });
+    const context = ["--organization", PROJECT_ID, "--grant", PROJECT_ID];
+    const selections = [
+      { app_name: "google-sheets", app_version: 2, endpoint_names: ["getValues"] },
+    ];
+    const create = await cli.run([
+      "connection",
+      "credential-request-create",
+      ...context,
+      "--provider-organization",
+      "1",
+      "--team",
+      "1219",
+      "--selections",
+      JSON.stringify(selections),
+      "--idempotency-key",
+      "once",
+    ]);
+    expect(JSON.parse(create.stdout)).toMatchObject({
+      command: "connection credential-request-create",
+      result: { request_id: requestId },
+    });
+    expect(connection).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        kind: "connection-credential-request-create",
+        organizationId: PROJECT_ID,
+        grantId: PROJECT_ID,
+        teamId: 1219,
+        selections,
+        idempotencyKey: "once",
+      }),
+    );
+    const status = await cli.run([
+      "connection",
+      "credential-request-status",
+      ...context,
+      "--request",
+      requestId,
+    ]);
+    expect(JSON.parse(status.stdout)).toMatchObject({
+      command: "connection credential-request-status",
+      result: { provider_status: "pending" },
+    });
+    expect(connection).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        kind: "connection-credential-request-status",
+        grantId: PROJECT_ID,
+        requestId,
+      }),
+    );
   });
 
   it("disconnects the workspace GitHub connection only with --yes and never with a key", async () => {
@@ -1915,10 +2005,16 @@ describe("WP-30 product commands", () => {
     expect(JSON.parse(read.stdout).operation.reconciliation).toEqual(reconciliation);
   });
 
-  it("attaches the Dev access note as a conditional instruction to a deploy named by plan id", async () => {
+  it("uses the successful deployment's guidance when it has a public Prod URL", async () => {
     const succeeded = { ...OPERATION, state: "succeeded" as const, deployment_id: PLAN.id };
-    const { cli } = createCli({ api: { getOperation: vi.fn(async () => succeeded) } });
-    const result = await cli.run([
+    const liveSite = "https://calm-panda-builds.check.omh.st";
+    const nextStep = `Open ${liveSite} and try the app's main action.`;
+    const getOperation = vi
+      .fn(async (): Promise<typeof succeeded & { next_step?: string }> => succeeded)
+      .mockResolvedValueOnce(succeeded)
+      .mockResolvedValueOnce({ ...succeeded, next_step: nextStep });
+    const { cli } = createCli({ api: { getOperation } });
+    const command = [
       "deploy",
       "--project",
       PLAN.project_id,
@@ -1929,11 +2025,19 @@ describe("WP-30 product commands", () => {
       "--yes",
       "--wait",
       "--json",
-    ]);
+    ];
+    const result = await cli.run(command);
     expect(result.exitCode).toBe(0);
-    // The CLI cannot read the environment of a plan ID, so the note says what to check if this was a Dev deployment.
     expect(JSON.parse(result.stdout)).toMatchObject({
-      notes: [expect.stringMatching(/If this is a Dev deployment.*dev-share link/u)],
+      notes: [
+        "Show the app with 'OHMYHOST_ENVIRONMENT=development ohmyhost project preview open --project <id> --environment dev|prod --json'. Use dev on Paid when the project has Dev, or prod on Free or when Dev is absent. If the user asks for the deployed Dev site, give the protected Dev share_url returned by 'OHMYHOST_ENVIRONMENT=development ohmyhost project dev-share link --project <id> --json'.",
+      ],
+    });
+    const published = await cli.run(command);
+    expect(published.exitCode).toBe(0);
+    expect(JSON.parse(published.stdout)).toMatchObject({
+      operation: { next_step: nextStep },
+      notes: [nextStep],
     });
   });
 
@@ -1985,9 +2089,8 @@ describe("WP-30 product commands", () => {
       status: "completed",
       operation: { state: "succeeded" },
     });
-    // A --plan-id deploy names no environment the CLI can read, so it gets the conditional Dev access note.
     expect((JSON.parse(result.stdout) as { notes?: string[] }).notes).toEqual([
-      expect.stringMatching(/If this is a Dev deployment/u),
+      expect.stringContaining("project preview open"),
     ]);
   });
 
@@ -2005,6 +2108,7 @@ describe("WP-30 product commands", () => {
       "--idempotency-key",
       "deploy-prod",
       "--yes",
+      "--wait",
       "--json",
     ]);
     expect(result.exitCode).toBe(0);
@@ -2020,8 +2124,7 @@ describe("WP-30 product commands", () => {
     });
     const body = JSON.parse(result.stdout) as Record<string, unknown>;
     expect(body).toMatchObject({ command: "deploy", plan: { environment: "prod" } });
-    // Dev access notes do not apply to a Prod deployment.
-    expect(body["notes"]).toBeUndefined();
+    expect(body["notes"]).toEqual([expect.stringContaining("project preview open")]);
     const planned = await cli.run([
       "plan",
       "--project",
@@ -2835,6 +2938,82 @@ describe("WP-30 product commands", () => {
         runtime_provider: "wfp",
         applied_secret_count: 1,
         last_error: null,
+      },
+    });
+  });
+
+  it("creates a protected secret form and reads its state without a value or a stdin read", async () => {
+    const readSecretValue = vi.fn(async () => "must-not-be-read");
+    const { cli, api } = createCli({ readSecretValue });
+    const scope = ["--project", PLAN.project_id, "--environment", ENVIRONMENT_ID];
+
+    const created = await cli.run([
+      "secret",
+      "form",
+      "create",
+      ...scope,
+      "--names",
+      `${SECRET.name},OTHER_KEY`,
+      "--json",
+    ]);
+    const read = await cli.run(["secret", "form", "status", "a".repeat(64), ...scope, "--json"]);
+    const refused = await Promise.all(
+      [
+        ["--names", `${SECRET.name},${SECRET.name}`],
+        ["--names", "OHMYHOST_KEY"],
+        ["--names", Array.from({ length: 11 }, (_, index) => `NAME_${String(index)}`).join(",")],
+      ].map((names) => cli.run(["secret", "form", "create", ...scope, ...names, "--json"])),
+    );
+
+    expect(created.exitCode).toBe(0);
+    expect(api.createSecretInputRequest).toHaveBeenCalledWith({
+      projectId: PLAN.project_id,
+      environmentId: ENVIRONMENT_ID,
+      names: [SECRET.name, "OTHER_KEY"],
+    });
+    expect(JSON.parse(created.stdout)).toEqual({
+      version: 1,
+      command: "secret form create",
+      status: "created",
+      request_id: "a".repeat(64),
+      url: "https://portal.example.test/mcp/secrets?form=fake",
+      expires_at: "2026-11-23T14:00:00.000Z",
+    });
+    expect(api.getSecretInputRequest).toHaveBeenCalledWith({
+      projectId: PLAN.project_id,
+      environmentId: ENVIRONMENT_ID,
+      requestId: "a".repeat(64),
+    });
+    expect(JSON.parse(read.stdout)).toMatchObject({
+      command: "secret form status",
+      status: "saved",
+      secrets: [{ name: SECRET.name, state: "saved" }],
+    });
+    expect(refused.map((result) => result.exitCode)).toEqual([2, 2, 2]);
+    expect(api.createSecretInputRequest).toHaveBeenCalledOnce();
+    expect(readSecretValue).not.toHaveBeenCalled();
+
+    const { cli: interruptedCli } = createCli({
+      api: {
+        createSecretInputRequest: async () => {
+          throw new DOMException("The response timed out.", "TimeoutError");
+        },
+      },
+    });
+    const lost = await interruptedCli.run([
+      "secret",
+      "form",
+      "create",
+      ...scope,
+      "--names",
+      SECRET.name,
+      "--json",
+    ]);
+    expect(lost.exitCode).toBe(8);
+    expect(JSON.parse(lost.stdout)).toMatchObject({
+      error: {
+        code: "request_timeout",
+        suggested_action: expect.stringMatching(/new link.*original link expires/u),
       },
     });
   });
@@ -4823,4 +5002,333 @@ it("signs an export download link through its own command and never reads one fr
     "--json",
   ]);
   expect(withKey.exitCode).toBe(2);
+});
+
+it("follows deployment logs with deduplication and rejects --follow combined with --cursor", async () => {
+  const controller = new AbortController();
+  const written: string[] = [];
+  let calls = 0;
+  const { cli } = createCli({
+    writeEvent: (line) => written.push(line),
+    api: {
+      async getDeploymentLogs() {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            items: [
+              {
+                id: "01K2F3G4H5J6K7M8N9P0QRSTV1",
+                source: "runtime" as const,
+                code: "RUNTIME_FAILED",
+                message: "CUSTOMER_RUNTIME_FAILED",
+                occurred_at: "2026-11-27T10:00:00.000Z",
+                status_code: 500,
+              },
+            ],
+          };
+        }
+        controller.abort();
+        return {
+          items: [
+            {
+              id: "01K2F3G4H5J6K7M8N9P0QRSTV2",
+              source: "runtime" as const,
+              code: "RUNTIME_EXCEPTION",
+              message: "CUSTOMER_RUNTIME_EXCEPTION",
+              occurred_at: "2026-11-27T10:00:02.000Z",
+              status_code: 500,
+            },
+            {
+              id: "01K2F3G4H5J6K7M8N9P0QRSTV1",
+              source: "runtime" as const,
+              code: "RUNTIME_FAILED",
+              message: "CUSTOMER_RUNTIME_FAILED",
+              occurred_at: "2026-11-27T10:00:00.000Z",
+              status_code: 500,
+            },
+          ],
+        };
+      },
+    },
+    pollIntervalMilliseconds: 1,
+    sleep: async () => undefined,
+  });
+
+  const rejected = await cli.run([
+    "deployment",
+    "logs",
+    "--project",
+    PROJECT_ID,
+    "--deployment",
+    OPERATION.id,
+    "--follow",
+    "--cursor",
+    "abc",
+  ]);
+  expect(rejected.exitCode).toBe(2);
+
+  const followed = await cli.run(
+    [
+      "deployment",
+      "logs",
+      "--project",
+      PROJECT_ID,
+      "--deployment",
+      OPERATION.id,
+      "--follow",
+      "--json",
+    ],
+    controller.signal,
+  );
+  expect(followed.exitCode).toBe(0);
+  const rawLines = (written.length > 0 ? written.join("") : followed.stdout)
+    .trim()
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as { id: string });
+  expect(rawLines.map((line) => line.id)).toEqual([
+    "01K2F3G4H5J6K7M8N9P0QRSTV1",
+    "01K2F3G4H5J6K7M8N9P0QRSTV2",
+  ]);
+
+  // Also exercise the real default sleep timer + abort path on --follow and the W58 dev commands via ProductCli.
+  const realSleepController = new AbortController();
+  let sleepCalls = 0;
+  const { cli: sleepCli } = createCli({
+    api: {
+      getDeploymentLogs: async () => {
+        sleepCalls += 1;
+        if (sleepCalls === 2) {
+          setTimeout(() => realSleepController.abort(), 5);
+        }
+        return { items: [] };
+      },
+    },
+    pollIntervalMilliseconds: 50,
+  });
+  const realFollowed = await sleepCli.run(
+    [
+      "deployment",
+      "logs",
+      "--project",
+      PROJECT_ID,
+      "--deployment",
+      OPERATION.id,
+      "--follow",
+      "--json",
+    ],
+    realSleepController.signal,
+  );
+  expect(realFollowed.exitCode).toBe(0);
+
+  const devDir = await mkdtemp(join(tmpdir(), "omh-cli-dev-"));
+  const prevToken = process.env["OHMYHOST_API_TOKEN"];
+  const prevProject = process.env["OHMYHOST_PROJECT_ID"];
+  const prevEnvId = process.env["OHMYHOST_ENVIRONMENT_ID"];
+  const prevWhSecret = process.env["OHMYHOST_DATABASE_WEBHOOK_SECRET"];
+  try {
+    await writeFile(
+      join(devDir, "ohmyhost.yaml"),
+      [
+        "version: 1",
+        "project: cli-dev-fixture",
+        "build:",
+        "  install: pnpm install --frozen-lockfile",
+        "  command: pnpm run build",
+        "  output: dist",
+        "runtime:",
+        "  mode: edge",
+        "functions:",
+        "  crons:",
+        '    - "*/15 * * * *"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      join(devDir, "worker.js"),
+      `export default {
+        fetch() { return new Response("ok"); },
+        scheduled() {},
+      };\n`,
+      "utf8",
+    );
+    process.env["OHMYHOST_API_TOKEN"] = "ohmyhost_api_test_token_1234567890";
+    process.env["OHMYHOST_PROJECT_ID"] = PROJECT_ID;
+    process.env["OHMYHOST_ENVIRONMENT_ID"] = "01H00000000000000000000602";
+    process.env["OHMYHOST_DATABASE_WEBHOOK_SECRET"] = "test-webhook-secret-1234567890";
+
+    const edgeAbort = new AbortController();
+    const edgeEvents: string[] = [];
+    const { cli: devCli } = createCli({
+      writeEvent(chunk: string) {
+        edgeEvents.push(chunk);
+        if (chunk.includes("dev_edge_listening")) {
+          setTimeout(() => edgeAbort.abort(), 10);
+        }
+      },
+    });
+    const edgeRun = await devCli.run(
+      ["dev", "--edge", "--directory", devDir, "--port", "43921", "--json"],
+      edgeAbort.signal,
+    );
+    expect(edgeRun.exitCode, edgeRun.stdout).toBe(0);
+    expect(edgeEvents.some((e) => e.includes("dev_edge_listening"))).toBe(true);
+
+    const cronRun = await devCli.run([
+      "dev",
+      "cron",
+      "trigger",
+      "--directory",
+      devDir,
+      "--all",
+      "--json",
+    ]);
+    expect(cronRun.exitCode, cronRun.stdout).toBe(0);
+    expect(JSON.parse(cronRun.stdout)).toMatchObject({ status: "succeeded" });
+
+    const webhookServerAbort = new AbortController();
+    let listeningUrl = "";
+    const { cli: webhookEdgeCli } = createCli({
+      writeEvent(chunk: string) {
+        if (chunk.includes("dev_edge_listening")) {
+          listeningUrl = (JSON.parse(chunk.trim()) as { url: string }).url;
+        }
+      },
+    });
+    const edgeBg = webhookEdgeCli.run(
+      ["dev", "--edge", "--directory", devDir, "--port", "43922", "--json"],
+      webhookServerAbort.signal,
+    );
+    while (listeningUrl === "") await new Promise((r) => setTimeout(r, 5));
+    try {
+      const replayRun = await devCli.run([
+        "dev",
+        "webhook",
+        "replay",
+        "--directory",
+        devDir,
+        "--url",
+        `${listeningUrl}/hook`,
+        "--json",
+      ]);
+      expect(replayRun.exitCode, replayRun.stdout).toBe(0);
+    } finally {
+      webhookServerAbort.abort();
+      await edgeBg;
+    }
+  } finally {
+    await rm(devDir, { recursive: true, force: true });
+    if (prevToken === undefined) delete process.env["OHMYHOST_API_TOKEN"];
+    else process.env["OHMYHOST_API_TOKEN"] = prevToken;
+    if (prevProject === undefined) delete process.env["OHMYHOST_PROJECT_ID"];
+    else process.env["OHMYHOST_PROJECT_ID"] = prevProject;
+    if (prevEnvId === undefined) delete process.env["OHMYHOST_ENVIRONMENT_ID"];
+    else process.env["OHMYHOST_ENVIRONMENT_ID"] = prevEnvId;
+    if (prevWhSecret === undefined) delete process.env["OHMYHOST_DATABASE_WEBHOOK_SECRET"];
+    else process.env["OHMYHOST_DATABASE_WEBHOOK_SECRET"] = prevWhSecret;
+  }
+});
+
+it("forwards --permissions on token create and explains inbound ULIDs on mail messages get/retry with a UUID", async () => {
+  const created: unknown[] = [];
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "ohmyhost-token-perm-")));
+  try {
+    const outFile = join(dir, ".env.local");
+    const { cli } = createCli({
+      api: {
+        createUserApiKey: vi.fn(async (input) => {
+          created.push(input);
+          return {
+            request_id: "01K2F3G4H5J6K7M8N9P0QRSTVW",
+            replayed: false,
+            key: {
+              id: "api_key_1",
+              organization_id: "00000000000000000000000001",
+              name: input.name,
+              obfuscated_value: "sk_...1234",
+              permissions: [...(input.permissions ?? ["runtime:use"])],
+              expires_at: null,
+              created_at: "2026-11-29T00:00:00.000Z",
+              last_used_at: null,
+            },
+            value: "sk_example_aaaaaaaaaaaaaaaaaaaaaa",
+          };
+        }),
+      },
+    });
+    const ok = await cli.run([
+      "token",
+      "create",
+      "--organization",
+      "00000000000000000000000001",
+      "--name",
+      "local-dev",
+      "--idempotency-key",
+      "k-perm-1",
+      "--out",
+      outFile,
+      "--permissions",
+      "runtime:use,projects:read",
+      "--json",
+    ]);
+    expect(ok.exitCode, `${ok.stdout}\n${ok.stderr}`).toBe(0);
+    expect(created).toEqual([
+      expect.objectContaining({
+        name: "local-dev",
+        permissions: ["projects:read", "runtime:use"],
+      }),
+    ]);
+
+    const invalidPerm = await cli.run([
+      "token",
+      "create",
+      "--organization",
+      "00000000000000000000000001",
+      "--name",
+      "bad",
+      "--idempotency-key",
+      "k-perm-2",
+      "--out",
+      outFile,
+      "--permissions",
+      "api-keys:manage",
+      "--json",
+    ]);
+    expect(invalidPerm.exitCode).toBe(2);
+
+    const uuidGet = await cli.run([
+      "mail",
+      "messages",
+      "get",
+      "--project",
+      PROJECT_ID,
+      "--environment",
+      ENVIRONMENT_ID,
+      "--message",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "--json",
+    ]);
+    expect(uuidGet.exitCode).toBe(2);
+    expect(JSON.parse(uuidGet.stdout).error.suggested_action).toContain("inbound ULID");
+
+    const uuidRetry = await cli.run([
+      "mail",
+      "messages",
+      "retry",
+      "--project",
+      PROJECT_ID,
+      "--environment",
+      ENVIRONMENT_ID,
+      "--message",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "--idempotency-key",
+      "k-retry-1",
+      "--json",
+    ]);
+    expect(uuidRetry.exitCode).toBe(2);
+    expect(JSON.parse(uuidRetry.stdout).error.suggested_action).toContain("inbound ULID");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

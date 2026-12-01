@@ -75,3 +75,6 @@ docs/plan/evidence/W41/20261115-live-preview-backup-diagram-review.json
 
 # Preserve the normal website header copied from ohmyhost-web d46be1b.
 apps/control-api/test/fixtures/website-header.html
+
+# Keep the original seven-day review and its machine index byte-identical.
+docs/plan/progress/ohmyho-review-2026-11-17/

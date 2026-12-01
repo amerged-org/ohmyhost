@@ -1,6 +1,12 @@
+import { GUEST_POOL_ORGANIZATION_ID } from "@ohmyhost/contracts/previews";
 import { isWorkerPostgresDatabaseError, type PgcfPostgresTarget } from "@ohmyhost/database";
+import {
+  decodePreviewValue,
+  encodePreviewValue,
+} from "@ohmyhost/customer-runtime/preview-transport";
 import { RpcTarget, WorkerEntrypoint, DurableObject } from "cloudflare:workers";
 import {
+  assertGuestDatabaseWithinLimits,
   connectBoundedProjectDatabase,
   connectRlsProjectDatabase,
   createProjectDatabaseService,
@@ -45,6 +51,16 @@ import {
   readPreviewDatabaseFence,
   type ProjectPreviewDatabaseBindings,
 } from "./preview-database.js";
+import { isSupportedPasswordHash, PASSWORD_HASH_UNAVAILABLE } from "./password-hashing.js";
+import type PasswordWorker from "./password-worker.js";
+type PasswordService = Pick<PasswordWorker, "hashPassword" | "verifyPassword">;
+
+function readPassword(input: unknown): string {
+  const maxBytes = 4 * 1024;
+  if (typeof input !== "string" || input.length > maxBytes || Buffer.byteLength(input) > maxBytes)
+    throw new TypeError("password_hash_input_invalid");
+  return input;
+}
 
 interface DatabaseObjectNamespace {
   jurisdiction(region: DatabaseRegion): DatabaseObjectNamespace;
@@ -54,6 +70,7 @@ export interface ProjectDatabaseBindings
   extends QaDatabaseBindings,
     ProjectPreviewDatabaseBindings {
   readonly DATABASE_ENVIRONMENTS: DatabaseObjectNamespace;
+  readonly PASSWORD_WORKER?: PasswordService;
   readonly DATABASE_REGION: DatabaseRegion;
   readonly DATABASE_REGISTRY_KEY: string;
   readonly DATABASE_REGISTRY_KEY_VERSION?: string;
@@ -100,6 +117,56 @@ export class ProjectDatabasePreview extends WorkerEntrypoint<ProjectDatabaseBind
   }
 }
 
+/** Bound only by Control API's Owner-authenticated local runtime bridge. */
+export class ProjectDatabaseLocalBridge extends WorkerEntrypoint<ProjectDatabaseBindings> {
+  public query(rawScope: unknown, input: unknown) {
+    const scope = readDatabaseBindingScope(rawScope, this.env.DATABASE_REGION);
+    return databaseObject(this.env, scope).query(scope, input);
+  }
+  public transaction(rawScope: unknown, input: unknown) {
+    const scope = readDatabaseBindingScope(rawScope, this.env.DATABASE_REGION);
+    return databaseObject(this.env, scope).transaction(scope, input);
+  }
+  /** Standard Worker Fetcher entrypoint so `workerd` passes WebSocket 101 upgrades cleanly. */
+  public async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return Response.json(
+        { code: "upgrade_required" },
+        { status: 426, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const header = request.headers.get("x-omh-local-db-ws");
+    if (!header) {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    let parsed: unknown;
+    try {
+      const bin = atob(header.replaceAll("-", "+").replaceAll("_", "/"));
+      const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      parsed = decodePreviewValue(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    if (!isRecord(parsed)) {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const scope = readDatabaseBindingScope(parsed["scope"], this.env.DATABASE_REGION);
+    const stub = databaseObject(this.env, scope) as ProjectDatabaseEnvironment & {
+      fetch(req: Request): Promise<Response>;
+    };
+    return stub.fetch(request);
+  }
+}
+
 /** This entrypoint alone is bound into untrusted customer applications. */
 export class ProjectDatabaseService extends WorkerEntrypoint<
   ProjectDatabaseBindings,
@@ -108,6 +175,35 @@ export class ProjectDatabaseService extends WorkerEntrypoint<
   public fetch(request: Request) {
     const scope = readDatabaseBindingScope(this.ctx.props, this.env.DATABASE_REGION);
     return databaseObject(this.env, scope).authenticate(scope, request);
+  }
+  public async hashPassword(input: unknown) {
+    const password = readPassword(input);
+    return this.#passwordCall((worker, key) => worker.hashPassword(key, password));
+  }
+  public async verifyPassword(input: unknown) {
+    if (!isRecord(input) || typeof input["hash"] !== "string")
+      throw new TypeError("password_hash_input_invalid");
+    const password = readPassword(input["password"]);
+    const hash = input["hash"];
+    if (!isSupportedPasswordHash(hash)) return false;
+    return this.#passwordCall((worker, key) => worker.verifyPassword(key, password, hash));
+  }
+  async #passwordCall<Result>(run: (worker: PasswordService, key: string) => Promise<Result>) {
+    const scope = readDatabaseBindingScope(this.ctx.props, this.env.DATABASE_REGION);
+    let authorized: boolean;
+    try {
+      authorized = await databaseObject(this.env, scope).authorizePassword(scope);
+    } catch {
+      return PASSWORD_HASH_UNAVAILABLE;
+    }
+    if (authorized !== true) throw new Error("project_database_unavailable");
+    const worker = this.env.PASSWORD_WORKER;
+    if (worker === undefined) return PASSWORD_HASH_UNAVAILABLE;
+    try {
+      return await run(worker, `${scope.projectId}:${scope.environmentId}`);
+    } catch {
+      return PASSWORD_HASH_UNAVAILABLE;
+    }
   }
   public query(input: unknown) {
     const scope = readDatabaseBindingScope(this.ctx.props, this.env.DATABASE_REGION);
@@ -236,6 +332,10 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
         await authorizePreviewDatabase(this.env, call.fence, inspect, initial);
       };
       const resources = await deadline.run(() => this.resources(initial.scope));
+      const guestGuard =
+        initial.scope.organizationId === GUEST_POOL_ORGANIZATION_ID
+          ? assertGuestDatabaseWithinLimits
+          : undefined;
       const result = await executePreviewDatabase(
         resources.uri,
         this.dependencies(resources.pools.transaction, initial.scope),
@@ -243,6 +343,7 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
         call.input,
         authorize,
         deadline,
+        guestGuard,
       );
       try {
         await deadline.run(authorize);
@@ -271,6 +372,10 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
       };
       const scope = initial.scope;
       const resources = await this.resources(scope);
+      const guestGuard =
+        scope.organizationId === GUEST_POOL_ORGANIZATION_ID
+          ? assertGuestDatabaseWithinLimits
+          : undefined;
       if (rls) {
         const connection = await connectRlsProjectDatabase(
           resources.uri,
@@ -278,6 +383,8 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
           slotKey(scope.physicalEnvironmentId),
           input["identity"],
           authorize,
+          undefined,
+          guestGuard,
         );
         const target: ProjectDatabaseRlsConnection = new ProjectDatabaseRlsConnection(
           connection,
@@ -293,6 +400,7 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
         slotKey(scope.physicalEnvironmentId),
         () => Date.now(),
         authorize,
+        guestGuard,
       );
       try {
         await authorize();
@@ -309,6 +417,9 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
       this.connections.set(target, scope.environmentId);
       return target;
     });
+  }
+  public authorizePassword(scope: DatabaseBindingScope) {
+    return this.registry.isActive(scope);
   }
   public query(scope: DatabaseBindingScope, input: unknown) {
     return executeRpc("query", async () => {
@@ -368,6 +479,165 @@ export class ProjectDatabaseEnvironment extends DurableObject<ProjectDatabaseBin
       this.connections.set(target, scope.environmentId);
       return target;
     });
+  }
+  private readonly usedLocalBridgeNonces = new Map<string, number>();
+
+  /** Handles WebSocket upgrades from `ProjectDatabaseLocalBridge.fetch` with DO-scoped single-use nonce enforcement. */
+  public async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return Response.json(
+        { code: "upgrade_required" },
+        { status: 426, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const header = request.headers.get("x-omh-local-db-ws");
+    if (!header) {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    let parsed: unknown;
+    try {
+      const bin = atob(header.replaceAll("-", "+").replaceAll("_", "/"));
+      const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      parsed = decodePreviewValue(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    if (!isRecord(parsed)) {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const mode = parsed["mode"];
+    const nonce = parsed["nonce"];
+    const exp = parsed["exp"];
+    if (
+      (mode !== "open" && mode !== "openRls") ||
+      typeof nonce !== "string" ||
+      typeof exp !== "number" ||
+      !Number.isFinite(exp) ||
+      exp < Date.now()
+    ) {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const now = Date.now();
+    for (const [k, expiresAt] of this.usedLocalBridgeNonces) {
+      if (expiresAt <= now) this.usedLocalBridgeNonces.delete(k);
+    }
+    if (this.usedLocalBridgeNonces.has(nonce)) {
+      return Response.json(
+        { code: "unauthorized" },
+        { status: 401, headers: { "cache-control": "no-store" } },
+      );
+    }
+    this.usedLocalBridgeNonces.set(nonce, exp);
+    const scope = readDatabaseBindingScope(parsed["scope"], this.env.DATABASE_REGION);
+    return this.openLocalBridgeWebSocket(scope, mode, parsed["identity"] ?? null);
+  }
+
+  public async openLocalBridgeWebSocket(
+    scope: DatabaseBindingScope,
+    mode: "open" | "openRls",
+    identity: unknown,
+  ): Promise<Response> {
+    const connection =
+      mode === "openRls" ? await this.openRls(scope, identity) : await this.open(scope);
+    const pairCtor = Reflect.get(globalThis, "WebSocketPair") as
+      | (new () => {
+          0: WebSocket;
+          1: WebSocket & { accept(): void };
+        })
+      | undefined;
+    if (pairCtor === undefined) {
+      try {
+        await connection.close();
+      } catch {
+        // Ignore close errors during fallback rejection.
+      }
+      return Response.json(
+        { error: "service_unavailable" },
+        { status: 503, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const pair = new pairCtor();
+    const client = pair[0];
+    const server = pair[1];
+    server.accept();
+    let closed = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const teardown = () => {
+      if (closed) return;
+      closed = true;
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      void (async () => {
+        try {
+          await connection.close();
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      })();
+      try {
+        server.close(1000, "closed");
+      } catch {
+        // Ignore already-closed WebSocket.
+      }
+    };
+    const touch = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      idleTimer = setTimeout(teardown, 30_000);
+    };
+    touch();
+    server.addEventListener("close", teardown, { once: true });
+    server.addEventListener("error", teardown, { once: true });
+    server.addEventListener("message", (event) => {
+      if (closed || typeof event.data !== "string") return;
+      touch();
+      let frame: unknown;
+      try {
+        frame = decodePreviewValue(event.data);
+      } catch {
+        teardown();
+        return;
+      }
+      if (!isRecord(frame) || typeof frame["id"] !== "number" || typeof frame["op"] !== "string") {
+        teardown();
+        return;
+      }
+      const id = frame["id"];
+      const op = frame["op"];
+      void (async () => {
+        try {
+          if (op === "query") {
+            const result = await connection.query(frame["payload"]);
+            if (!closed) server.send(encodePreviewValue({ id, ok: true, result }));
+          } else if (op === "commit" && "commit" in connection) {
+            const result = await connection.commit();
+            if (!closed) server.send(encodePreviewValue({ id, ok: true, result }));
+          } else if (op === "close") {
+            await connection.close();
+            if (!closed) server.send(encodePreviewValue({ id, ok: true, result: null }));
+            teardown();
+          } else {
+            if (!closed) server.send(encodePreviewValue({ id, ok: false }));
+          }
+        } catch {
+          if (!closed) server.send(encodePreviewValue({ id, ok: false }));
+        }
+      })();
+    });
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+    } as ResponseInit);
   }
   public async authenticate(scope: DatabaseBindingScope, request: Request): Promise<Response> {
     try {

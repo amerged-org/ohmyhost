@@ -1,9 +1,11 @@
+import { shiftStored } from "../../timestamps.js";
 import { z } from "zod";
 import { isSignupUtm } from "@ohmyhost/contracts/signup-attribution";
 import { guard } from "../../guards.js";
 import { runCommand } from "../../run-command.js";
 import { instant, publicTimestamp, ulid, type CatalogContext } from "../common.js";
-import { workosUserId } from "./shared.js";
+import { exactInstant, workosUserId } from "./shared.js";
+import { ACTIVE_WORKSPACE_OWNER } from "./workspace-owner-sql.js";
 
 /** These identifiers came from the already authenticated principal or the private AuthStatus response. */
 const mappingsInput = z.strictObject({ organizationIds: z.array(ulid).max(100) });
@@ -117,4 +119,37 @@ export async function recordAccountSignupSource(context: CatalogContext, raw: un
       };
     },
   });
+}
+
+const signupClaim = z.strictObject({
+  organizationId: ulid,
+  userId: workosUserId,
+  provider: z.enum(["ga4", "openai_ads"]),
+  now: exactInstant,
+});
+
+/** One claim per destination, only after the user's actual first workspace completed. */
+export async function claimInitialSignupConversion(context: CatalogContext, raw: unknown) {
+  const { organizationId, userId, provider, now } = signupClaim.parse(raw);
+  const db = (await context.router.routeShard(0)).db;
+  const result = await db
+    .prepare(
+      `WITH completed AS (
+        SELECT s.utm_parameters AS utm FROM user_signup s
+        JOIN onboarding_requests r ON r.request_id=s.first_request_id AND r.workos_user_id=s.workos_user_id
+        WHERE s.workos_user_id=?2 AND r.organization_id=?1 AND r.completed_at BETWEEN ?5 AND ?4 AND ${ACTIVE_WORKSPACE_OWNER}
+      ), acquisition AS (
+        SELECT CASE WHEN ?3='ga4'
+          AND json_extract(utm,'$.utm_source')='chatgpt' AND json_extract(utm,'$.utm_medium')='paid'
+          AND json_extract(utm,'$.utm_campaign')='ohmyho_kampagne'
+          AND json_extract(utm,'$.utm_content') IN ('vercel_supabase_alternative','keep_nextjs_leave_vercel','one_tiny_app_three_bills','publish_with_ohmyhost','supabase_just_for_postgres')
+          AND json_extract(utm,'$.utm_term') IN ('stack_switchers','business_apps','indie_builders','broad_control')
+          THEN utm END AS known FROM completed)
+      INSERT INTO signup_conversion_claims(organization_id,workos_user_id,provider,claimed_at,acquisition_creative,acquisition_context)
+      SELECT ?1,?2,?3,?4,json_extract(known,'$.utm_content'),json_extract(known,'$.utm_term') FROM acquisition WHERE true
+      ON CONFLICT(workos_user_id,provider) DO NOTHING RETURNING 1 AS claimed`,
+    )
+    .bind(organizationId, userId, provider, now, shiftStored(now, -30 * 60 * 1000))
+    .first<{ claimed: number }>();
+  return result?.claimed === 1;
 }

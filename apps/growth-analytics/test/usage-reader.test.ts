@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { readUsageCalls, parseUsageCursor } from "../src/usage-reader.js";
 import { handleGrowthOperatorRequest } from "../src/operator-routes.js";
 import type { GrowthD1 } from "../src/event-store.js";
+import { readUsageArchive } from "../src/usage-bucket.js";
 
 const started = {
   schema_version: 1,
@@ -106,7 +107,7 @@ it("folds duplicate starts and finishes and distinguishes acceptance from job st
   );
   expect(erased.rows).toEqual([]);
 });
-it("pages through every buffered record and archive shard and retries unavailable objects", async () => {
+it("pages through every buffered record and archive shard and retries transport errors", async () => {
   const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
   const row = (n: number) => ({ ...started, record_id: uid(n), invocation_id: uid(n) });
   const hot = Array.from({ length: 205 }, (_, i) => ({
@@ -133,14 +134,81 @@ it("pages through every buffered record and archive shard and retries unavailabl
   }
   expect(cursor).toBeNull();
   expect(seen.size).toBe(256);
-  const missing = await readUsageCalls(db([], indexes), undefined, {
-    day: "2026-11-16",
-    accountId: null,
-  });
-  expect(missing.partial).toBe(true);
-  expect(parseUsageCursor(missing.nextCursor).archive).toBe("");
+  const unavailable = await readUsageCalls(
+    db([], indexes),
+    {
+      read: async () => {
+        throw new Error("transport unavailable");
+      },
+    },
+    { day: "2026-11-16", accountId: null },
+  );
+  expect(unavailable.partial).toBe(true);
+  expect(parseUsageCursor(unavailable.nextCursor).archive).toBe("");
   expect(() => parseUsageCursor("not-json")).toThrow();
   expect(() => parseUsageCursor('{"hot":-1,"archive":""}')).toThrow();
+});
+
+it("advances past permanently unreadable archive shards and reaches the next readable shard", async () => {
+  const bodies = [
+    null,
+    "x".repeat(2_000_001),
+    "{}\n".repeat(101),
+    "{invalid",
+    JSON.stringify(finished),
+  ];
+  const indexes = bodies.map((_, i) => ({
+    object_key: `usage/v1/subject=anonymous/day=2026-11-16/${String(i).padStart(64, "0")}.ndjson`,
+    subject_key: "anonymous",
+  }));
+  const reader = {
+    read: async (key: string) => bodies[indexes.findIndex((row) => row.object_key === key)] ?? null,
+  };
+  let cursor: string | null = null;
+  for (const index of indexes.slice(0, -1)) {
+    const page = await readUsageCalls(db([], indexes), reader, {
+      day: "2026-11-16",
+      accountId: null,
+      cursor,
+    });
+    expect(page).toMatchObject({ partial: true, rows: [] });
+    expect(parseUsageCursor(page.nextCursor).archive).toBe(index.object_key);
+    cursor = page.nextCursor ?? null;
+  }
+  const page = await readUsageCalls(db([], indexes), reader, {
+    day: "2026-11-16",
+    accountId: null,
+    cursor,
+  });
+  expect(page).toMatchObject({
+    partial: false,
+    nextCursor: null,
+    rows: [{ record_id: finished.record_id }],
+  });
+});
+
+it("reports invalid UTF-8 and oversized R2 objects as permanently unreadable", async () => {
+  const bucket = {
+    async get(key: string) {
+      return {
+        size: key === "oversized" ? 101 : 1,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0xff]));
+            if (key !== "oversized") controller.close();
+          },
+          cancel() {
+            throw new Error("cancel failed");
+          },
+        }),
+      };
+    },
+    put: async () => null,
+    delete: async () => undefined,
+    list: async () => ({ objects: [], truncated: false as const }),
+  };
+  await expect(readUsageArchive(bucket, "corrupt", 100)).resolves.toBeNull();
+  await expect(readUsageArchive(bucket, "oversized", 100)).resolves.toBeNull();
 });
 
 it("requires identity permission and returns no-store calls", async () => {

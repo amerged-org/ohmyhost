@@ -1,5 +1,7 @@
 {
   "AccountMetadataRuntime": {
+    "claimFirstPaidConversion": "accountMetadata.claimFirstPaidConversion",
+    "claimInitialSignupConversion": "accountMetadata.claimInitialSignupConversion",
     "readAccountProfileFacts": "accountMetadata.readAccountProfileFacts",
     "readCurrentIdentityMappings": "accountMetadata.readCurrentIdentityMappings",
     "recordAccountSignupSource": "accountMetadata.recordAccountSignupSource"
@@ -35,6 +37,7 @@
     "readRecharge": "stripeBilling.readRecharge",
     "readRechargePolicy": "stripeBilling.readRechargePolicy",
     "readStripeBillingCustomer": "stripeBilling.readStripeBillingCustomer",
+    "recordPaidCheckoutActor": "stripeBilling.recordPaidCheckoutActor",
     "recordStripeSubscriptionEnd": "stripeBilling.recordStripeSubscriptionEnd",
     "recoverExpiredStripeInboxClaims": "stripeBilling.recoverExpiredStripeInboxClaims",
     "renewStripeCustomerIntent": "stripeBilling.renewStripeCustomerIntent",
@@ -54,6 +57,7 @@
     "admitPaidProjectDomain": "billing.admitPaidProjectDomain",
     "beginPaidDomainRecovery": "identity.beginPaidDomainRecovery",
     "claimAuthorization": "cloudflareDomain.claimAuthorization",
+    "readAuthorization": "cloudflareDomain.readAuthorization",
     "claimGrantUse": "cloudflareDomain.claimGrantUse",
     "claimPaidDomainApply": "cloudflareDomain.claimPaidDomainApply",
     "claimPaidDomainDelete": "cloudflareDomain.claimPaidDomainDelete",
@@ -137,7 +141,10 @@
     "terminateConnectionAttempt": "connections.terminateConnectionAttempt",
     "readMakeActionBinding": "connections.readMakeActionBinding",
     "admitMakeActionExecution": "connections.admitMakeActionExecution",
-    "finishMakeActionExecution": "connections.finishMakeActionExecution"
+    "finishMakeActionExecution": "connections.finishMakeActionExecution",
+    "readMakeCredentialRequest": "connections.readMakeCredentialRequest",
+    "admitMakeCredentialRequest": "connections.admitMakeCredentialRequest",
+    "finishMakeCredentialRequest": "connections.finishMakeCredentialRequest"
   },
   "ConnectionControlRuntime": {
     "createConnectionImport": "connections.createConnectionImport",
@@ -148,6 +155,56 @@
     "readIntegrationPortalHandoff": "connections.readIntegrationPortalHandoff",
     "readIntegrationPortalStatus": "connections.readIntegrationPortalStatus",
     "createMakeActionBinding": "connections.createMakeActionBinding"
+  },
+  "ContainerJobRetirementRuntime": {
+    "claimVersion": "containerJobRetirement.claimVersion",
+    "completeVersion": "containerJobRetirement.completeVersion",
+    "pendingVersions": "containerJobRetirement.pendingVersions",
+    "recordIdentity": "containerJobRetirement.recordIdentity",
+    "settleFencedBuild": "containerJobRetirement.settleFencedBuild"
+  },
+  "ContainerJobsExecutorRuntime": {
+    "claimAttempt": "containerJobsExecutor.claimAttempt",
+    "claimBuild": "containerJobsExecutor.claimBuild",
+    "finishAttempt": "containerJobsExecutor.finishAttempt",
+    "finishBuild": "containerJobsExecutor.finishBuild",
+    "getAttempt": "containerJobsExecutor.getAttempt",
+    "listDispatches": "containerJobsExecutor.listDispatches",
+    "markRunning": "containerJobsExecutor.markRunning",
+    "readBuildSource": "containerJobsExecutor.readBuildSource"
+  },
+  "ContainerJobsRuntime": {
+    "cancelRun": "containerJobs.cancelRun",
+    "getRun": "containerJobs.getRun",
+    "getVersion": "containerJobs.getVersion",
+    "publishVersion": "containerJobs.publishVersion",
+    "quoteRun": "containerJobs.quoteRun",
+    "startRun": "containerJobs.startRun"
+  },
+  "JobAppRuntime": {
+    "cancelRun": "containerJobs.cancelRun",
+    "getRun": "containerJobs.getRun",
+    "quoteRun": "containerJobs.quoteRun",
+    "requestDownload": "jobFiles.requestDownload",
+    "requestUpload": "jobFiles.requestUpload",
+    "startRun": "containerJobs.startRun"
+  },
+  "JobBuildSourceRuntime": {
+    "readBuildSource": "containerJobsExecutor.readBuildSource"
+  },
+  "JobFileStoreRuntime": {
+    "completeOutput": "jobFiles.completeOutput",
+    "completeUpload": "jobFiles.completeUpload",
+    "expiredFiles": "jobFiles.expiredFiles",
+    "redeemGrant": "jobFiles.redeemGrant",
+    "requestDownload": "jobFiles.requestDownload",
+    "requestUpload": "jobFiles.requestUpload",
+    "reserveOutput": "jobFiles.reserveOutput",
+    "resolveAttemptFile": "jobFiles.resolveAttemptFile",
+    "retireFile": "jobFiles.retireFile"
+  },
+  "JobInputLookupRuntime": {
+    "resolveAttemptFile": "jobFiles.resolveAttemptFile"
   },
   "ControlRuntime": {
     "acceptApiOperation": "operations.acceptApiOperation",
@@ -172,8 +229,11 @@
     "claimUserApiKeyCreation": "identity.claimUserApiKeyCreation",
     "completeMcpGithub": "identity.completeMcpGithub",
     "completeMcpSecret": "identity.completeMcpSecret",
+    "completeSecretInputRequest": "secretInputRequests.completeSecretInputRequest",
     "consumeMcpHandoff": "identity.consumeMcpHandoff",
+    "consumeSecretInputRequest": "secretInputRequests.consumeSecretInputRequest",
     "createInitialProject": "projects.createInitialProject",
+    "createSecretInputRequest": "secretInputRequests.createSecretInputRequest",
     "ensureEnvironmentSecret": "secrets.ensureEnvironmentSecret",
     "failInboxEvent": "operations.failInboxEvent",
     "findExpiredFinalInboxClaim": "operations.findExpiredFinalInboxClaim",
@@ -210,6 +270,8 @@
     "readMcpPlanEnvironmentName": "remoteMcp.readMcpPlanEnvironmentName",
     "readMcpProjectOrganization": "remoteMcp.readMcpProjectOrganization",
     "readMcpRecoveryContext": "remoteMcp.readMcpRecoveryContext",
+    "readSecretInputRequest": "secretInputRequests.readSecretInputRequest",
+    "readSecretInputRequestStatus": "secretInputRequests.readSecretInputRequestStatus",
     "readPoweredByFlag": "apiMetadata.readPoweredByFlag",
     "readProjectComputeContext": "productDatabase.readComputeContext",
     "readProjectDatabaseAccessHistory": "productDatabase.readAccessHistory",
@@ -311,20 +373,25 @@
     "abortWebhookActivation": "productDatabase.abortWebhookActivation",
     "acceptProductCompute": "productDatabase.acceptCompute",
     "acceptProductDatabaseWrite": "productDatabase.acceptWrite",
+    "acceptProductMigration": "productDatabase.acceptMigration",
     "acknowledgeProductComputeOutbox": "productDatabase.acknowledgeComputeOutbox",
     "beginProductEntitlement": "productDatabase.beginEntitlement",
     "beginWebhookActivation": "productDatabase.beginWebhookActivation",
     "beginWebhookDeactivation": "productDatabase.beginWebhookDeactivation",
     "claimProductCompute": "productDatabase.claimCompute",
     "claimProductEntitlement": "productDatabase.claimEntitlement",
+    "claimProductMigration": "productDatabase.claimMigration",
     "completeProductCompute": "productDatabase.completeCompute",
+    "completeProductMigration": "productDatabase.completeMigration",
     "expireProductDatabaseWrites": "productDatabase.expireWrites",
     "finishProductDatabaseWrite": "productDatabase.finishWrite",
     "finishWebhookActivation": "productDatabase.finishWebhookActivation",
     "finishWebhookDeactivation": "productDatabase.finishWebhookDeactivation",
     "issueProductDatabaseAccess": "productDatabase.issueAccess",
+    "markProductDatabaseAccessSweepAttempts": "productDatabase.markAccessSweepAttempts",
     "readDataChangeProductAccess": "productDatabase.readDataChangeAccess",
     "readDueProductCompute": "productDatabase.readDueCompute",
+    "readDueProductMigrations": "productDatabase.readDueMigrations",
     "readExpiredProductDatabaseWrites": "productDatabase.readExpiredWrites",
     "readProductAccessCreditAdmission": "productDatabase.readAccessCreditAdmission",
     "readProductComputeJob": "productDatabase.readComputeJob",
@@ -332,7 +399,6 @@
     "readProductDatabaseAccess": "productDatabase.readAccess",
     "readProductDatabaseAccessForIssuance": "productDatabase.readAccessForIssuance",
     "readProductDatabaseAccessSweep": "productDatabase.readAccessSweep",
-    "markProductDatabaseAccessSweepAttempts": "productDatabase.markAccessSweepAttempts",
     "readProductDiagnosticTarget": "productDatabase.readDiagnosticTarget",
     "readProductEntitlementTargets": "productDatabase.readEntitlementTargets",
     "readWebhookSubscription": "productDatabase.readWebhookSubscription",
@@ -342,6 +408,7 @@
     "recordProductEntitlementCheckFailure": "productDatabase.recordEntitlementCheckFailure",
     "releaseProductComputeUse": "productDatabase.releaseComputeUse",
     "replayProductCompute": "productDatabase.replayCompute",
+    "replayProductMigration": "productDatabase.replayMigration",
     "revokeProductDatabaseAccess": "productDatabase.revokeAccess"
   },
   "DeploymentWorkflowRuntime": {
@@ -753,10 +820,24 @@
     "destroy": "previews.destroy <- {\"probe\":1,\"clock\":\"execution\"}",
     "confirmDestroy": "previews.confirmDestroy <- {\"probe\":1,\"clock\":\"execution\"}",
     "listProjectPendingSources": "previews.listProjectPendingSources",
+    "readDatabaseState": "previews.readDatabaseState",
     "readGithubCandidates": "previews.readGithubCandidates <- {\"probe\":1,\"clock\":\"execution\"}",
     "acceptGithubSource": "previews.acceptGithubSource <- {\"probe\":1,\"clock\":\"execution\"}",
     "readInitialGithubCandidate": "previews.readInitialGithubCandidate <- {\"probe\":1,\"clock\":\"execution\"}",
-    "acceptInitialGithubSource": "previews.acceptInitialGithubSource <- {\"probe\":1,\"clock\":\"execution\"}"
+    "acceptInitialGithubSource": "previews.acceptInitialGithubSource <- {\"probe\":1,\"clock\":\"execution\"}",
+    "createGuestDraft": "previews.createGuestDraft <- {\"probe\":1,\"clock\":\"execution\"}",
+    "resolveGuestDraftByEdit": "previews.resolveGuestDraftByEdit <- {\"probe\":1,\"clock\":\"execution\"}",
+    "readGuestDraftByClaim": "previews.readGuestDraftByClaim <- {\"probe\":1,\"clock\":\"execution\"}",
+    "reserveGuestDraftClaim": "previews.reserveGuestDraftClaim <- {\"probe\":1,\"clock\":\"execution\"}",
+    "completeGuestDraftClaim": "previews.completeGuestDraftClaim <- {\"probe\":1,\"clock\":\"execution\"}",
+    "expireGuestDrafts": "previews.expireGuestDrafts <- {\"probe\":1,\"clock\":\"execution\"}",
+    "listGuestDraftsDueForArchive": "previews.listGuestDraftsDueForArchive <- {\"probe\":1,\"clock\":\"execution\"}",
+    "archiveGuestDraft": "previews.archiveGuestDraft <- {\"probe\":1,\"clock\":\"execution\"}",
+    "expireArchivedGuestDrafts": "previews.expireArchivedGuestDrafts <- {\"probe\":1,\"clock\":\"execution\"}",
+    "markGuestDraftDatabaseActive": "previews.markGuestDraftDatabaseActive <- {\"probe\":1,\"clock\":\"execution\"}",
+    "retireGuestDraftDatabase": "previews.retireGuestDraftDatabase <- {\"probe\":1,\"clock\":\"execution\"}",
+    "listPendingGuestDraftCleanups": "previews.listPendingGuestDraftCleanups <- {\"probe\":1,\"clock\":\"execution\"}",
+    "markGuestDraftCleaned": "previews.markGuestDraftCleaned <- {\"probe\":1,\"clock\":\"execution\"}"
   },
   "ProductApiRuntime": {
     "acceptApiProductOperation": "productApi.acceptApiProductOperation",
@@ -781,7 +862,8 @@
     "readApiPromotionTarget": "productApi.readApiPromotionTarget",
     "readApiRenameAdmission": "productApi.readApiRenameAdmission",
     "readApiRollbackTarget": "productApi.readApiRollbackTarget",
-    "requireApiUsableConfirmation": "productApi.requireApiUsableConfirmation"
+    "requireApiUsableConfirmation": "productApi.requireApiUsableConfirmation",
+    "resolveLocalRuntimeScope": "productApi.resolveLocalRuntimeScope"
   },
   "ProductProviderAuthorizationRuntime": {
     "authorizeProductProviderMutation": "provisioning.authorizeProviderMutation"
@@ -827,6 +909,7 @@
     "finishScopeCleanup": "previews.finishScopeCleanup <- {\"probe\":1,\"clock\":\"execution\"}",
     "resumeSuspended": "previews.resumeSuspended <- {\"probe\":1,\"clock\":\"execution\"}",
     "recordStopped": "previews.recordStopped <- {\"probe\":1,\"clock\":\"execution\"}",
+    "recordFailure": "previews.recordFailure <- {\"probe\":1,\"clock\":\"execution\"}",
     "queueNativePreparation": "previews.queueNativePreparation <- {\"probe\":1,\"clock\":\"execution\"}",
     "readNativePreparation": "previews.readNativePreparation",
     "listPendingNativePreparations": "previews.listPendingNativePreparations",
@@ -972,6 +1055,7 @@
     "recordWorkosWebhook": "ingress.recordWorkosWebhook"
   },
   "WorkosRuntime": {
+    "advanceWorkosSignupSweep": "identity.advanceWorkosSignupSweep",
     "applyPolledWorkosSnapshot": "identity.applyPolledWorkosSnapshot",
     "applyWorkosOrganizationDeletion": "identity.applyWorkosOrganizationDeletion",
     "authorizeUserApiKeyScope": "identity.authorizeUserApiKeyScope",
@@ -983,16 +1067,19 @@
     "findExpiredFinalWorkosInboxClaim": "identity.findExpiredFinalWorkosInboxClaim",
     "finishUserApiKeyCreation": "identity.finishUserApiKeyCreation",
     "isCreditWarningOwner": "identity.isCreditWarningOwner",
+    "isPendingWorkosOnboardingMembership": "identity.isPendingWorkosOnboardingMembership",
     "isSessionEligible": "identity.isSessionEligible",
     "isSignupFeedbackClaim": "identity.isSignupFeedbackClaim",
     "prepareWorkosOnboarding": "identity.prepareWorkosOnboarding",
     "readCreditWarningScope": "identity.readCreditWarningScope",
     "readSessionRevocation": "identity.readSessionRevocation",
     "readUserApiKeyNames": "identity.readUserApiKeyNames",
+    "readWorkosSignupSweep": "identity.readWorkosSignupSweep",
     "recordTerminalRevocation": "identity.recordTerminalRevocation",
     "recordUserApiKeyRevocationAudit": "identity.recordUserApiKeyRevocationAudit",
     "recordWorkosInboxFailure": "identity.recordWorkosInboxFailure",
     "recordWorkosOnboardingOrganization": "identity.recordWorkosOnboardingOrganization",
+    "recordWorkosSignupRetry": "identity.recordWorkosSignupRetry",
     "recoverExpiredFinalWorkosInboxLease": "identity.recoverExpiredFinalWorkosInboxLease",
     "revokeLocalAuthorizationForUncertainSnapshot": "identity.revokeLocalAuthorizationForUncertainSnapshot"
   }

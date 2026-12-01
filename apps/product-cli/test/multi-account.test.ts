@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CredentialStoreUnavailableError } from "../src/credential-store.js";
+import { NativeKeyringProfileRegistry } from "../src/profile-store.js";
 import {
   createAuthenticatedProductTransport,
   listSavedProfiles,
@@ -17,6 +19,8 @@ import {
   FakeCloud,
   KEY_A,
   KEY_B,
+  NEWCOMER_USER,
+  NEWCOMER_WORKSPACE,
   ORG_A,
   ORG_B,
   ORG_LABS,
@@ -85,6 +89,133 @@ const actingAs = (profile: LocalProfile) => ({
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+const FIRST_WORKSPACE_REQUEST = {
+  key: `initial-workspace:${NEWCOMER_USER}`,
+  body: { name: "My workspace" },
+};
+const NEWCOMER_AT = (organization: string) => `${NEWCOMER_USER}@${organization}`;
+const REPEAT = `organization create --name "My workspace" --idempotency-key initial-workspace:${NEWCOMER_USER}`;
+const firstWorkspaceRows: ReadonlyArray<{
+  readonly name: string;
+  readonly cloud: Partial<FakeCloud["newcomer"]>;
+  readonly flags?: readonly string[];
+  readonly exitCode: number;
+  readonly document: Record<string, unknown>;
+  /** Every first-workspace request the cloud received. */
+  readonly requests: readonly { key: string | null; body: Record<string, unknown> }[];
+  readonly saved: readonly string[];
+  readonly nextAction?: string;
+}> = [
+  {
+    name: "a verified account without one gets My workspace and the login is bound to it",
+    cloud: { source: "hn-launch" },
+    exitCode: 0,
+    document: {
+      status: "authenticated",
+      organization: { id: NEWCOMER_WORKSPACE.id, name: "My workspace" },
+      profile: { name: "my-workspace", organization_id: NEWCOMER_WORKSPACE.id },
+    },
+    requests: [
+      { ...FIRST_WORKSPACE_REQUEST, body: { name: "My workspace", signup_source: "hn-launch" } },
+    ],
+    saved: [NEWCOMER_AT(NEWCOMER_WORKSPACE.id)],
+  },
+  {
+    name: "a refusal binds the one workspace that exists",
+    cloud: { creation: "forbidden", appearAfter: [NEWCOMER_WORKSPACE] },
+    exitCode: 0,
+    document: { organization: { id: NEWCOMER_WORKSPACE.id } },
+    requests: [FIRST_WORKSPACE_REQUEST],
+    saved: [NEWCOMER_AT(NEWCOMER_WORKSPACE.id)],
+  },
+  {
+    name: "a refusal with several workspaces asks which one",
+    cloud: { creation: "conflict", appearAfter: [NEWCOMER_WORKSPACE, ORG_LABS] },
+    exitCode: 0,
+    document: {
+      organization: null,
+      organizations: [{ id: NEWCOMER_WORKSPACE.id }, { id: ORG_LABS.id }],
+    },
+    requests: [FIRST_WORKSPACE_REQUEST],
+    saved: [NEWCOMER_AT("none")],
+    nextAction: "organization use",
+  },
+  {
+    name: "a refusal with none ends without a workspace and keeps today's next action",
+    cloud: { creation: "forbidden" },
+    exitCode: 0,
+    document: { organization: null, organizations: [] },
+    requests: [FIRST_WORKSPACE_REQUEST],
+    saved: [NEWCOMER_AT("none")],
+    nextAction: "organization create --name NAME --idempotency-key KEY",
+  },
+  {
+    name: "an unanswered request binds the workspace that was created anyway",
+    cloud: { creation: "unavailable", appearAfter: [NEWCOMER_WORKSPACE] },
+    exitCode: 0,
+    document: { organization: { id: NEWCOMER_WORKSPACE.id } },
+    requests: [FIRST_WORKSPACE_REQUEST],
+    saved: [NEWCOMER_AT(NEWCOMER_WORKSPACE.id)],
+  },
+  {
+    name: "an unanswered request with several workspaces asks which one",
+    cloud: { creation: "unavailable", appearAfter: [NEWCOMER_WORKSPACE, ORG_LABS] },
+    exitCode: 0,
+    document: {
+      organization: null,
+      organizations: [{ id: NEWCOMER_WORKSPACE.id }, { id: ORG_LABS.id }],
+    },
+    requests: [FIRST_WORKSPACE_REQUEST],
+    saved: [NEWCOMER_AT("none")],
+    nextAction: "organization use",
+  },
+  {
+    name: "an unanswered request with none saves the login and repeats the identical request",
+    cloud: { creation: "unavailable", source: "hn-launch" },
+    exitCode: 0,
+    document: { organization: null, organizations: [], profile: { name: "account" } },
+    requests: [
+      { ...FIRST_WORKSPACE_REQUEST, body: { name: "My workspace", signup_source: "hn-launch" } },
+    ],
+    saved: [NEWCOMER_AT("none")],
+    nextAction: `${REPEAT} --source hn-launch --profile-name account --json' to repeat the identical request`,
+  },
+  {
+    name: "an unverified account sends nothing",
+    cloud: { verified: false },
+    exitCode: 0,
+    document: { organization: null, organizations: [] },
+    requests: [],
+    saved: [NEWCOMER_AT("none")],
+  },
+  {
+    name: "an account that has a workspace sends nothing",
+    cloud: { organizations: [NEWCOMER_WORKSPACE] },
+    exitCode: 0,
+    document: { organization: { id: NEWCOMER_WORKSPACE.id } },
+    requests: [],
+    saved: [NEWCOMER_AT(NEWCOMER_WORKSPACE.id)],
+  },
+  {
+    name: "a login that names a workspace sends nothing",
+    cloud: {},
+    flags: ["--organization", ORG_LABS.id],
+    exitCode: 2,
+    document: { error: { code: "organization_not_found" } },
+    requests: [],
+    saved: [],
+  },
+  {
+    name: "a signed-in user other than the expected one sends nothing",
+    cloud: {},
+    flags: ["--user", "user_amerged"],
+    exitCode: 4,
+    document: { error: { code: "login_account_mismatch" } },
+    requests: [],
+    saved: [],
+  },
+];
 
 describe("several ohmyho.st accounts on one computer", () => {
   it("adds each account's login, lists them without tokens and never guesses between them", async () => {
@@ -711,7 +842,7 @@ describe("several ohmyho.st accounts on one computer", () => {
         code: "credential_store_unavailable",
         retryable: false,
         suggested_action:
-          "This computer's credential store (for example macOS Keychain or Windows Credential Manager) or the saved-login list in ~/.ohmyhost/profiles could not be read or written; nothing was changed. If the agent runs in a sandbox, run the command with access to them before asking the customer to sign in again. If the store is locked, ask the customer to unlock it, then run the command again. On a server, container or CI runner without a credential store, do not run login: load OHMYHOST_TOKEN from a private env file with a token from the portal's API Tokens page.",
+          "This computer's credential store (the macOS Keychain, the Windows Credential Manager) or the saved-login files in ~/.ohmyhost/profiles could not be read or written. Nothing was changed. If the agent runs in a sandbox, run the command with access to them before asking the customer to sign in again. If a desktop store is locked, ask the customer to unlock it. Then run the command again.",
       });
       expect(await interrupted.registry.legacy().read()).toEqual(legacy);
       expect(await interrupted.credential(AMERGED)).toBeUndefined();
@@ -739,5 +870,46 @@ describe("several ohmyho.st accounts on one computer", () => {
     );
     expect(await refused.registry.legacy().read()).toEqual(unverifiable);
     expect(await refused.registry.list()).toEqual([]);
+  });
+
+  it("proves that a login can be saved before it asks anyone to sign in", async () => {
+    const cloud = new FakeCloud();
+    // A locked store answers every write with an error, as a refused Keychain does.
+    const locked = new NativeKeyringProfileRegistry(
+      async () => ({
+        setPassword: async () => {
+          throw new CredentialStoreUnavailableError();
+        },
+        getPassword: async () => undefined,
+        deleteCredential: async () => false,
+      }),
+      "ohmyhost",
+      await mkdtemp(join(tmpdir(), "ohmyhost-locked-")),
+    );
+
+    const result = await cliFor(cloud, locked)(["login"]);
+
+    expect([result.exitCode, result.document.error?.code]).toEqual([
+      3,
+      "credential_store_unavailable",
+    ]);
+    // No device authorization was requested: nobody was asked to approve a login that is lost.
+    expect(cloud.calls).toEqual([]);
+  });
+
+  it.each(firstWorkspaceRows)("first workspace: $name", async (row) => {
+    const cloud = new FakeCloud();
+    cloud.browser = "newcomer";
+    Object.assign(cloud.newcomer, row.cloud);
+    const saved = await memoryProfiles();
+
+    const result = await cliFor(cloud, saved.registry)(["login", ...(row.flags ?? [])]);
+
+    expect(result.exitCode).toBe(row.exitCode);
+    expect(result.document).toMatchObject(row.document);
+    expect(cloud.organizationRequests).toEqual(row.requests);
+    expect((await saved.registry.list()).map(accountLabel)).toEqual(row.saved);
+    if (row.nextAction !== undefined)
+      expect(String(result.document["next_action"])).toContain(row.nextAction);
   });
 });

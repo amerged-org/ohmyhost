@@ -16,6 +16,7 @@ vi.mock("cloudflare:workers", () => ({
 import { DeploymentWorkflowRuntime } from "../../src/worker-main.js";
 import { createTestControl } from "../support/control-d1.js";
 import { workflowFixture } from "./workflow-fixture.js";
+import { openMigrationJob } from "../support/migration-job-fixture.js";
 import { claimProductProviderMutation } from "../../src/catalog/provisioning/provider-claim.js";
 import { SharedCoreRouter } from "../../src/router.js";
 import { beforeFirstWrite, losingWriteResponses } from "../support/platform-fixtures.js";
@@ -64,6 +65,16 @@ it("atomically claims the original run and starts its operation/deployment, repl
       claimProductProviderMutation(context(c.core), { ...r.input, claimId: newUlid() }),
     ).rejects.toThrow("Another product provider mutation");
     const fresh = await workflowFixture(c);
+    // A queued deployment that has no claim yet waits for an unfinished database migration job of its project.
+    const endJob = await openMigrationJob(c.core, {
+      organizationId: fresh.input.organizationId,
+      projectId: fresh.input.projectId,
+      billingEpochId: fresh.p.billingEpochId,
+    });
+    await expect(claimProductProviderMutation(context(c.core), fresh.input)).rejects.toThrow(
+      "database migration job",
+    );
+    await endJob();
     const runtime = new DeploymentWorkflowRuntime({}, c.bindings);
     const port = createCoreDeploymentReaderPort(
       runtime as unknown as DeploymentWorkflowRuntimeBinding,

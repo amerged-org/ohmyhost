@@ -59,7 +59,10 @@ it("carries a restricted secret handoff through the real Worker and fences disco
       ...f.bindings,
       CONTROL_RUNTIME: core,
       PRODUCT_API_RUNTIME: f.store.productApi,
-      SOURCE_INSPECTOR: {},
+      SOURCE_INSPECTOR: {
+        managedGit: async () => null,
+        managedBlob: async () => null,
+      },
       BROWSER_LOGIN_ENABLED: "true",
       PORTAL_SESSION_PASSWORD: password,
       ENVIRONMENT_SECRET_KEY_BASE64: Buffer.alloc(32, 0x63).toString("base64"),
@@ -252,7 +255,10 @@ it("keeps the portal session through a WorkOS outage, and keeps the rotated refr
     const bindings = {
       ...f.bindings,
       PRODUCT_API_RUNTIME: f.store.productApi,
-      SOURCE_INSPECTOR: {},
+      SOURCE_INSPECTOR: {
+        managedGit: async () => null,
+        managedBlob: async () => null,
+      },
       BROWSER_LOGIN_ENABLED: "true",
       PORTAL_SESSION_PASSWORD: password,
       ENVIRONMENT_SECRET_KEY_BASE64: Buffer.alloc(32, 0x63).toString("base64"),
@@ -310,7 +316,10 @@ it("limits a connected mail-domain mutation to its selected sender and current o
     const bindings = {
       ...f.bindings,
       PRODUCT_API_RUNTIME: f.store.productApi,
-      SOURCE_INSPECTOR: {},
+      SOURCE_INSPECTOR: {
+        managedGit: async () => null,
+        managedBlob: async () => null,
+      },
       SHARED_MAIL_RUNTIME: new SharedMailRuntime({} as never, control.bindings as never),
       MAIL_DOMAIN_OBSERVER: {
         ensureWorkspaceMailDomain: async () => ({}),
@@ -528,17 +537,26 @@ it("issues one link for three named fields and lets just one valid competing Sav
       token = await portalToken(f);
     const target = { project_id: f.project.projectId, environment: "dev" };
     const maximum = Array.from({ length: 10 }, (_, index) => `PORTAL_LIMIT_${index}`);
-    for (const invalid of [
-      {},
-      { names: [] },
-      { names: [...maximum, "PORTAL_LIMIT_EXTRA"] },
-      { names: ["PORTAL_DUPLICATE", "PORTAL_DUPLICATE"] },
-      { names: ["DATABASE_URL"] },
-      { names: ["PORTAL_GROUPED"], name: "PORTAL_LEGACY" },
-    ]) {
-      expect(
-        await links.call<string>(token, "secret_input_request", { ...target, ...invalid }, true),
-      ).toContain("validation");
+    for (const [invalid, argument] of [
+      [{}, "name"],
+      [{ names: [] }, "names"],
+      [{ names: [...maximum, "PORTAL_LIMIT_EXTRA"] }, "names"],
+      [{ names: ["PORTAL_DUPLICATE", "PORTAL_DUPLICATE"] }, "names"],
+      [{ names: ["DATABASE_URL"] }, "names"],
+      [{ names: ["PORTAL_GROUPED"], name: "PORTAL_LEGACY" }, "name"],
+    ] as const) {
+      const error = await links.call<string>(
+        token,
+        "secret_input_request",
+        { ...target, ...invalid },
+        true,
+      );
+      expect(JSON.parse(error)).toMatchObject({
+        code: "invalid_request",
+        status: 400,
+        retryable: false,
+        issues: [{ argument, reason: expect.any(String) }],
+      });
     }
     const names = ["PORTAL_RACED_FIRST", "PORTAL_RACED_SECOND", "PORTAL_RACED_THIRD"];
     const values = ["fixture-first-value", "fixture-second-value", "fixture-third-value"];
@@ -707,6 +725,21 @@ it("carries Connect and API-key origin through the real Control Worker and prote
       password = "portal-session-password-0123456789abcdef",
       csrf = "c".repeat(43);
     const seen: unknown[] = [];
+    const credentialRequestId = "d".repeat(64);
+    const credentialLink =
+      "https://we.make.com/1219/credentials-requests/inbox?requestId=00000000-0000-4000-8000-000000000001";
+    const createCredentialRequest = vi.fn<(input: unknown) => Promise<unknown>>(async () => ({
+      state: "created",
+      requestId: credentialRequestId,
+      providerStatus: "pending",
+      authorizationUrl: credentialLink,
+    }));
+    const getCredentialRequest = vi.fn<(input: unknown) => Promise<unknown>>(async () => ({
+      state: "created",
+      requestId: credentialRequestId,
+      providerStatus: "authorized",
+      authorizationUrl: credentialLink,
+    }));
     const broker = {
       async providerReadiness() {
         return { state: "available" };
@@ -734,14 +767,20 @@ it("carries Connect and API-key origin through the real Control Worker and prote
       async disconnectConnectionGrant() {
         return { state: "disconnected" };
       },
+      createMakeCredentialRequest: createCredentialRequest,
+      getMakeCredentialRequest: getCredentialRequest,
     };
     const originalAuth = f.bindings.AUTH_STATUS;
+    const listConnectionGrantMetadata = vi.fn(f.store.connections.listConnectionGrantMetadata);
     const bindings = {
       ...f.bindings,
-      SOURCE_INSPECTOR: {},
+      SOURCE_INSPECTOR: {
+        managedGit: async () => null,
+        managedBlob: async () => null,
+      },
       BROWSER_LOGIN_ENABLED: "true",
       PORTAL_SESSION_PASSWORD: password,
-      CONNECTION_CONTROL: f.store.connections,
+      CONNECTION_CONTROL: { ...f.store.connections, listConnectionGrantMetadata },
       CONNECTION_BROKER: broker,
       AUTH_STATUS: {
         async fetch(req: Request) {
@@ -766,36 +805,29 @@ it("carries Connect and API-key origin through the real Control Worker and prote
       f.worker.fetch(req, bindings as never, { waitUntil: () => undefined });
     const token = await f.connectToken({
       ohmyhost_authorization: {
-        actions: ["integrations:manage"],
+        actions: ["integrations:read", "integrations:manage"],
         organizationIds: [f.project.organizationId],
       },
     });
-    const response = await fetch(
-      new Request(`${connect.origin}/mcp`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: {
-            name: "integration_connection_begin",
-            arguments: {
-              organization_id: f.project.organizationId,
-              project_id: f.project.projectId,
-              environment_id: f.project.devEnvironmentId,
-              idempotency_key: "connect-once",
-            },
+    const callMcp = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
+      const response = await fetch(
+        new Request(`${connect.origin}/mcp`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
           },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
         }),
-      }),
-    );
-    const wire = await response.text(),
-      message = JSON.parse(
+      );
+      const wire = await response.text();
+      const message = JSON.parse(
         wire.includes("data: ")
           ? (wire
               .split("\n")
@@ -803,8 +835,15 @@ it("carries Connect and API-key origin through the real Control Worker and prote
               ?.slice(6) ?? "{}")
           : wire,
       );
-    expect(message.result?.isError, wire).not.toBe(true);
-    const link = JSON.parse(message.result.content[0].text) as { url: string };
+      expect(message.result?.isError, wire).not.toBe(true);
+      return JSON.parse(message.result.content[0].text) as unknown;
+    };
+    const link = (await callMcp("integration_connection_begin", {
+      organization_id: f.project.organizationId,
+      project_id: f.project.projectId,
+      environment_id: f.project.devEnvironmentId,
+      idempotency_key: "connect-once",
+    })) as { url: string };
     const cookie =
       (
         await closeBrowserSession(
@@ -862,24 +901,25 @@ it("carries Connect and API-key origin through the real Control Worker and prote
     );
     expect(provider.status).toBe(200);
     expect(await provider.json()).toMatchObject({ catalog_available: true });
-    const begin = await fetch(
-      new Request(
-        `${connect.origin}/v1/organizations/${f.project.organizationId}/connections/begin`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${key}`,
-            "content-type": "application/json",
-            "idempotency-key": "api-key-once",
+    const beginMake = (idempotencyKey: string, target: Record<string, string> = {}) =>
+      fetch(
+        new Request(
+          `${connect.origin}/v1/organizations/${f.project.organizationId}/connections/begin`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${key}`,
+              "content-type": "application/json",
+              "idempotency-key": idempotencyKey,
+            },
+            body: JSON.stringify({ provider: "make", ...target }),
           },
-          body: JSON.stringify({
-            provider: "make",
-            project_id: f.project.projectId,
-            environment_id: f.project.devEnvironmentId,
-          }),
-        },
-      ),
-    );
+        ),
+      );
+    const begin = await beginMake("api-key-once", {
+      project_id: f.project.projectId,
+      environment_id: f.project.devEnvironmentId,
+    });
     expect(begin.status).toBe(201);
     const keyLink = (await begin.json()) as { url: string };
     const keyStarted = await fetch(
@@ -901,6 +941,144 @@ it("carries Connect and API-key origin through the real Control Worker and prote
         workosOrganizationId: f.workosOrganizationId,
       },
     });
+    expect(listConnectionGrantMetadata).not.toHaveBeenCalled();
+
+    const workspaceBegin = await beginMake("api-key-workspace");
+    expect(workspaceBegin.status).toBe(201);
+    const workspaceLink = (await workspaceBegin.json()) as { url: string };
+    const grant = {
+      grantId: f.project.projectId,
+      provider: "make" as const,
+      createdAt: new Date().toISOString(),
+    };
+    listConnectionGrantMetadata
+      .mockResolvedValueOnce([{ ...grant, state: "disconnected" }])
+      .mockResolvedValueOnce([{ ...grant, state: "active" }]);
+    expect((await fetch(new Request(workspaceLink.url, { headers: { cookie } }))).status).toBe(200);
+    const occupied = await fetch(
+      form(
+        "/connections/authorize",
+        "request",
+        new URL(workspaceLink.url).searchParams.get("request") ?? "",
+      ),
+    );
+    expect(occupied.status).toBe(409);
+    expect(await occupied.text()).toContain("Existing Make authorization");
+    const workspace = {
+      organizationId: f.project.organizationId,
+      principalId: `user:${f.userId}`,
+      workspaceOnly: true,
+    };
+    expect(listConnectionGrantMetadata.mock.calls).toEqual([[workspace], [workspace]]);
+    expect(seen).toHaveLength(3);
+
+    const grantScope = { organization_id: f.project.organizationId, grant_id: f.project.projectId };
+    expect(
+      await callMcp("integration_credential_request_create", {
+        ...grantScope,
+        provider_organization_id: 658317,
+        team_id: 1219,
+        selections: [{ app_name: "google-sheets", app_version: 2, endpoint_names: ["getValues"] }],
+        idempotency_key: "sheets-credential-once",
+      }),
+    ).toEqual({
+      state: "created",
+      request_id: credentialRequestId,
+      provider_status: "pending",
+      authorization_url: credentialLink,
+    });
+    expect(createCredentialRequest).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        organizationId: f.project.organizationId,
+        principalId: `user:${f.userId}`,
+        grantId: f.project.projectId,
+        providerOrganizationId: 658317,
+        teamId: 1219,
+        selections: [{ appName: "google-sheets", appVersion: 2, endpointNames: ["getValues"] }],
+        idempotencyKey: "sheets-credential-once",
+        mutationAuthority: expect.objectContaining({
+          kind: "mcp",
+          clientId: connect.clientId,
+          consentHash: f.identity.consentHash,
+          action: "integrations:manage",
+        }),
+      }),
+    );
+    expect(
+      await callMcp("integration_credential_request_status", {
+        ...grantScope,
+        request_id: credentialRequestId,
+      }),
+    ).toEqual({
+      state: "created",
+      request_id: credentialRequestId,
+      provider_status: "authorized",
+    });
+    expect(getCredentialRequest).toHaveBeenCalledExactlyOnceWith({
+      organizationId: f.project.organizationId,
+      principalId: `user:${f.userId}`,
+      grantId: f.project.projectId,
+      requestId: credentialRequestId,
+    });
+  } finally {
+    await control.dispose();
+  }
+}, 120_000);
+
+it("routes /claim/:token through the real Worker for login resume and authenticated claim confirmation", async () => {
+  const control = await createTestControl();
+  try {
+    const f = await remoteMcpFixture(control);
+    const { createHash } = await import("node:crypto");
+    const sha = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+    const claimToken = "W".repeat(43);
+    await f.store.previews.createGuestDraft({
+      name: "Worker Claim Draft",
+      editTokenHash: sha("E".repeat(43)),
+      claimTokenHash: sha(claimToken),
+      claimTokenPublic: claimToken,
+      subjectHash: sha("ip:203.0.113.10"),
+    });
+    const password = "portal-session-password-0123456789abcdef";
+    const bindings = {
+      ...f.bindings,
+      PRODUCT_API_RUNTIME: f.store.productApi,
+      PREVIEW_API_RUNTIME: f.store.previews,
+      PREVIEW_EXECUTION: { fetch: async () => new Response(null, { status: 204 }) },
+      MANAGED_SOURCE_RUNTIME: f.store.managedSource,
+      MANAGED_ARTIFACTS_NAMESPACE_US: "us-test",
+      MANAGED_ARTIFACTS_NAMESPACE_EU: "eu-test",
+      SOURCE_INSPECTOR: {
+        managedGit: async () => null,
+        managedBlob: async () => null,
+      },
+      BROWSER_LOGIN_ENABLED: "true",
+      PORTAL_SESSION_PASSWORD: password,
+      ENVIRONMENT_SECRET_KEY_BASE64: Buffer.alloc(32, 0x63).toString("base64"),
+      ENVIRONMENT_SECRET_KEY_VERSION: "1",
+    };
+    const fetch = (request: Request) =>
+      f.worker.fetch(request, bindings as never, { waitUntil: () => undefined });
+    const unauth = await fetch(new Request(`${connect.origin}/claim/${claimToken}`));
+    expect(unauth.status).toBe(303);
+    expect(unauth.headers.get("location")).toMatch(/^\/login\?resume=/u);
+
+    const cookie = await closeBrowserSession(
+      {
+        accessToken: await f.sessionToken(),
+        refreshToken: "refresh-token",
+        csrf: "C".repeat(43),
+        origin: connect.origin,
+        createdAt: Date.now(),
+        organizationId: f.project.organizationId,
+      },
+      password,
+    );
+    const auth = await fetch(
+      new Request(`${connect.origin}/claim/${claimToken}`, { headers: { cookie } }),
+    );
+    expect(auth.status).toBe(200);
+    expect(await auth.text()).toContain("Worker Claim Draft");
   } finally {
     await control.dispose();
   }

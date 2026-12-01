@@ -13,6 +13,11 @@ const org = "0".repeat(26),
 describe("Core customer reads", () => {
   it("maps runs to the public shape and round-trips the diagnostic cursor in its original form", async () => {
     const calls: unknown[] = [];
+    let diagnostic: { code: string; catalogMessage: string; sourceFile: string | null } = {
+      code: "DEPLOYMENT_FAILED",
+      catalogMessage: "DEPLOYMENT_FAILED_SEE_OPERATION_ERROR",
+      sourceFile: null,
+    };
     const runtime = {
       readEnvironmentFunctionRuns: async () => [
         {
@@ -34,10 +39,8 @@ describe("Core customer reads", () => {
             {
               id,
               source: "control",
-              code: "DEPLOYMENT_FAILED",
-              catalogMessage: "DEPLOYMENT_FAILED_SEE_OPERATION_ERROR",
+              ...diagnostic,
               exceptionClass: null,
-              sourceFile: null,
               sourceLine: null,
               sourceColumn: null,
               routeTemplate: null,
@@ -119,5 +122,27 @@ describe("Core customer reads", () => {
         cursor: "e30",
       } as never),
     ).rejects.toThrow("Invalid diagnostic cursor");
+
+    diagnostic = {
+      code: "DATABASE_MIGRATION_FAILED",
+      catalogMessage: "MIGRATION_CHANGED_EXISTING_SCHEMA",
+      sourceFile: "migrations/20261125000000_schema.sql",
+    };
+    const migration = await port.list({
+      organizationId: org,
+      projectId: project,
+      deploymentId: deployment,
+      limit: 1,
+    } as never);
+    expect(migration.items).toEqual([
+      {
+        id,
+        source: "control",
+        code: diagnostic.code,
+        message: diagnostic.catalogMessage,
+        file: diagnostic.sourceFile,
+        occurred_at: "2026-10-28T10:59:00.123Z",
+      },
+    ]);
   });
 });

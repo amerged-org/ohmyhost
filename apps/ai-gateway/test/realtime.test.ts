@@ -495,6 +495,32 @@ describe("messages", () => {
     expect(h.core.settleCalls).toHaveLength(1);
   });
 
+  it("closes and settles sessions when a frame or the session message rate exceeds its limit", async () => {
+    vi.useFakeTimers();
+    for (const limit of ["binary frame", "text frame", "rate"]) {
+      const h = harness();
+      acceptUpgrade(h);
+      await h.send(realtimeRequest());
+      const { server } = pairOf();
+      if (limit === "binary frame") server.deliver(new ArrayBuffer(256 * 1024 + 1));
+      else if (limit === "text frame") upstream.deliver("é".repeat(128 * 1024 + 1));
+      else {
+        for (let i = 0; i < 120; i++) server.deliver("sample");
+        await vi.advanceTimersByTimeAsync(10);
+        server.deliver("one replenished message");
+        expect(upstream.sent).toHaveLength(121);
+        server.deliver("above the rate");
+      }
+      expect(server.closes).toEqual([
+        limit === "rate"
+          ? { code: 1008, reason: "message rate limit" }
+          : { code: 1009, reason: "frame too large" },
+      ]);
+      await settled(h);
+      expect(h.core.settleCalls).toHaveLength(1);
+    }
+  });
+
   it("drops a message that arrives after the session has ended, without sending it", async () => {
     const h = harness();
     acceptUpgrade(h);

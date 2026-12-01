@@ -1,10 +1,77 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { startTestPostgres } from "../../control-api/test/postgres.js";
 import { createNativePasswordHandler } from "../src/password-handler.js";
-import { createNativePasswordRateLimiter, nativeSessionRateIdentity } from "../src/rate-limit.js";
+import {
+  createNativePasswordRateLimiter,
+  nativeSessionRateAddress,
+  nativeSessionRateIdentity,
+} from "../src/rate-limit.js";
+
+it("keys private session checks to the decoded session cookie and ignores siblings", () => {
+  const session = "__Host-omh_native.session_token=fixture.signature%3D"; // gitleaks:allow -- disposable local test cookie
+  const otherCookies = `__Secure-omh_native.session_token=sibling; analytics=changed; ${session}; theme=dark`;
+  const toRequest = (cookie: string) =>
+    new Request("https://native-auth.example.test", { headers: { cookie } });
+  expect(nativeSessionRateIdentity(toRequest(otherCookies))).toBe(
+    nativeSessionRateIdentity(toRequest(session)),
+  );
+  expect(nativeSessionRateAddress(otherCookies)).toBe(nativeSessionRateAddress(session));
+  expect(nativeSessionRateAddress(session.replace("%3D", "="))).toBe(
+    nativeSessionRateAddress(session),
+  );
+  expect(nativeSessionRateAddress(session.replace("fixture", "different"))).not.toBe(
+    nativeSessionRateAddress(session),
+  );
+  for (const alias of ["__Secure-omh_native", "omh_native"])
+    expect(nativeSessionRateAddress(session.replace("__Host-omh_native", alias))).toBe(
+      nativeSessionRateAddress(session),
+    );
+});
+
+it("rejects unsigned and invalid session cookies before limiter or pool access", async () => {
+  const pool = new Pool();
+  const connect = vi.spyOn(pool, "connect").mockImplementation(() => {
+    throw new Error("unexpected_database_access");
+  });
+  const admitAttempt = vi.fn(async () => false);
+  const fixtureKey = "a".repeat(32);
+  const handler = createNativePasswordHandler({
+    pool,
+    canonicalOrigin: "https://native-auth.example.test",
+    applicationName: "Test",
+    secret: fixtureKey,
+    ports: {
+      admitAttempt,
+      deliverMail: async () => {},
+      currentAuthority: async () => null,
+      sealMail: async () => new Uint8Array([1]),
+    },
+  });
+  for (const value of [
+    "unsigned",
+    "malformed.%ZZ",
+    `invalid.${Buffer.alloc(32).toString("base64")}`,
+  ])
+    await expect(
+      handler.validateSession(`__Host-omh_native.session_token=${value}; theme=blue`),
+    ).resolves.toBeNull();
+  expect(admitAttempt).not.toHaveBeenCalled();
+  expect(connect).not.toHaveBeenCalled();
+
+  const sessionId = "signed-session-fixture";
+  const signature = createHmac("sha256", fixtureKey).update(sessionId).digest("base64");
+  admitAttempt.mockResolvedValue(true);
+  await expect(
+    handler.validateSession(
+      `__Host-omh_native.session_token=${encodeURIComponent(`${sessionId}.${signature}`)}; theme=green`,
+    ),
+  ).rejects.toThrow("unexpected_database_access");
+  expect(admitAttempt).toHaveBeenCalledOnce();
+  expect(connect).toHaveBeenCalledOnce();
+});
 
 it("keeps private session checks of one realm from sharing one rate-limit identity", async () => {
   const db = await startTestPostgres();
@@ -28,11 +95,12 @@ it("keeps private session checks of one realm from sharing one rate-limit identi
       // Each private session check is charged to the cookie it presents, as in production.
       trustedClientIdentity: async (request) => nativeSessionRateIdentity(request),
     });
+    const fixtureKey = "a".repeat(32);
     const handler = createNativePasswordHandler({
       pool,
       canonicalOrigin: origin,
       applicationName: "Test",
-      secret: "test-secret-at-least-32-characters-long",
+      secret: fixtureKey,
       ports: {
         admitAttempt: (request) => limiter.admitAttempt(request),
         isProviderUsable: async () => true,
@@ -46,10 +114,14 @@ it("keeps private session checks of one realm from sharing one rate-limit identi
         sealMail: async () => new Uint8Array([1]),
       },
     });
-    // A hundred and fifty distinct session checks, each with its own cookie: none is a flood of one client.
+    // Simulate signatures from already-expired sessions without provisioning 150 accounts.
     for (let check = 0; check < 150; check++) {
+      const sessionId = randomUUID();
+      const signature = createHmac("sha256", fixtureKey).update(sessionId).digest("base64");
       expect(
-        await handler.validateSession(`omh_native.session_token=unknown-${check}-${randomUUID()}`),
+        await handler.validateSession(
+          `__Host-omh_native.session_token=${encodeURIComponent(`${sessionId}.${signature}`)}`,
+        ),
       ).toBeNull();
     }
   } finally {

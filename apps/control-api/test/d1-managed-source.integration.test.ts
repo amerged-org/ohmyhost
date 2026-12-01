@@ -5,8 +5,10 @@ import {
   ManagedSourceInitializationError,
   ManagedSourceReservationError,
 } from "@ohmyhost/database";
-import { createUlidFactory, parseUlid, SystemEntropy } from "@ohmyhost/platform";
+import { createUlidFactory, parseUlid, SystemClock, SystemEntropy } from "@ohmyhost/platform";
 import { createControlStore } from "../../control-store/src/store.js";
+import { createCoreScheduledPublisher } from "../../project-provisioning-worker/src/core-composition.js";
+import type { ProjectDispatchRuntimeBinding } from "../../project-provisioning-worker/src/core-persistence.js";
 import { newUlid } from "../../control-store/src/catalog/common.js";
 import {
   createTestControl,
@@ -56,13 +58,13 @@ let seq = 0;
  * A project admitted through the real admission command with a managed `empty` template whose provisioning finished:
  * the parent operation succeeded and the recipe is queued, which is the state the initialization consumer starts from.
  */
-async function managedProject() {
+async function managedProject(customerStore = store, db = control.core) {
   seq += 1;
   const organizationId = newUlid(),
     userId = `user_managed${seq}`,
     principalId = `user:${userId}`,
     sourceConnectionId = newUlid();
-  await store.identity.applyOrganizationSnapshot({
+  await customerStore.identity.applyOrganizationSnapshot({
     organizationId,
     workosOrganizationId: `org_managed${seq}`,
     state: "active",
@@ -75,14 +77,14 @@ async function managedProject() {
       { workosUserId: userId, role: "admin", status: "active", digest: digest(50 + seq) },
     ],
   });
-  await control.core
+  await db
     .prepare(
       "UPDATE organizations SET beta_admitted_at='2026-10-28T12:00:00.000000Z' WHERE organization_id=?",
     )
     .bind(organizationId)
     .run();
   const project = projectInput(organizationId, `managed-${seq}`);
-  await store.projects.admitCustomerProject({
+  await customerStore.projects.admitCustomerProject({
     platform: "production",
     operationCreatedAt: project.createdAt,
     request: {
@@ -101,11 +103,11 @@ async function managedProject() {
     source: { template: "empty", sourceConnectionId, initializationEventId: newUlid() },
   });
   const stored = "2026-10-29T13:00:00.000000Z";
-  await control.core.batch([
-    control.core
+  await db.batch([
+    db
       .prepare("UPDATE operations SET state='succeeded',updated_at=?2 WHERE operation_id=?1")
       .bind(project.operation.operationId, stored),
-    control.core
+    db
       .prepare(
         "UPDATE managed_source_initializations SET state='queued',updated_at=?2 WHERE parent_operation_id=?1",
       )
@@ -179,6 +181,7 @@ function memoryProvider() {
         prepared?: { commitSha: string };
       };
       if (method === "head") return head;
+      if (method === "containsCommit") return false;
       if (method === "prepare")
         return {
           commitSha: COMMIT,
@@ -397,7 +400,6 @@ describe("D1 managed source processor over the real Core", () => {
       ids: ids(),
       binding: provider,
       namespaces,
-      wake: async () => undefined,
       delegations: noDelegation,
     }),
   });
@@ -417,7 +419,6 @@ describe("D1 managed source processor over the real Core", () => {
         ids: ids(),
         binding: provider,
         namespaces,
-        wake: async () => undefined,
         delegations: noDelegation,
       }),
     ).toThrow("managed_source_processor_core_binding_required");
@@ -484,52 +485,198 @@ describe("D1 managed source processor over the real Core", () => {
     );
   });
 
-  it("runs the Worker's processor service over the Core and wakes the publisher through its RPC binding", async () => {
-    const p = await managedProject(),
-      parent = {
-        organizationId: p.organizationId,
-        projectId: p.projectId,
-        operationId: p.parentOperationId,
-      },
-      provider = memoryProvider(),
-      entry = await import("../../control-store/src/worker-main.js"),
-      { ManagedSourceProcessor } = await import("../src/worker-main.js");
-    let wakes = 0;
-    const publisher = {
-        // A copy bound to another receiver would not reach the publisher: the binding needs its own `this`.
-        wake: async function (this: unknown) {
-          if (this !== publisher) throw new Error("wake needs the publisher binding");
-          wakes += 1;
+  describe("initial child publication", () => {
+    let isolated: TestControl;
+    let local: ReturnType<typeof createControlStore>;
+    let p: Awaited<ReturnType<typeof managedProject>>;
+    let entry: typeof import("../../control-store/src/worker-main.js");
+    let ManagedSourceProcessor: typeof import("../src/worker-main.js").ManagedSourceProcessor;
+    beforeAll(async () => {
+      isolated = await createTestControl();
+      local = createControlStore(isolated.bindings);
+      p = await managedProject(local, isolated.core);
+      entry = await import("../../control-store/src/worker-main.js");
+      ({ ManagedSourceProcessor } = await import("../src/worker-main.js"));
+    }, 60_000);
+    afterAll(async () => isolated?.dispose(), 60_000);
+
+    it("seals the initial child before the next publisher claim without recursively waking the publisher", async () => {
+      const parent = {
+          organizationId: p.organizationId,
+          projectId: p.projectId,
+          operationId: p.parentOperationId,
         },
-      },
-      service = new ManagedSourceProcessor(
-        {} as never,
+        git = memoryProvider(),
+        provider = {
+          ...git,
+          async managedGit(method: string, input: unknown) {
+            const result = await git.managedGit(method, input);
+            if (
+              !recover &&
+              (method === "push" || (method === "head" && git.calls.includes("push")))
+            )
+              throw new Error("lost Git result");
+            return result;
+          },
+        };
+      const lostPreviewNotification = vi.fn(async () => {
+        throw new Error("lost preview notification");
+      });
+      let wakes = 0,
+        recover = false;
+      const publisher = {
+          // A copy bound to another receiver would not reach the publisher: the binding needs its own `this`.
+          wake: async function (this: unknown) {
+            if (this !== publisher) throw new Error("wake needs the publisher binding");
+            wakes += 1;
+          },
+        },
+        service = new ManagedSourceProcessor(
+          {} as never,
+          {
+            MANAGED_SOURCE_RUNTIME: {
+              ...local.managedSource,
+              attachProcessorManagedSourceInitializationChild: vi
+                .fn()
+                .mockRejectedValueOnce(new Error("Lost initializer reply after seal")),
+            },
+            CONTROL_RUNTIME: new (entry.ControlRuntime as unknown as new (
+              context: unknown,
+              environment: unknown,
+            ) => object)({}, isolated.bindings),
+            MANAGED_ARTIFACTS_NAMESPACE_US: namespaces.us,
+            MANAGED_ARTIFACTS_NAMESPACE_EU: namespaces.eu,
+            SOURCE_INSPECTOR: provider,
+            OPERATION_PUBLISHER: publisher,
+            PREVIEW_API_RUNTIME: { listProjectPendingSources: lostPreviewNotification },
+            PREVIEW_EXECUTION: { sourceChanged: async () => {} },
+          } as never,
+        );
+
+      await expect(service.initialize(parent)).rejects.toThrow("Lost initializer reply after seal");
+      expect(
+        await isolated.core
+          .prepare(
+            "SELECT state,child_operation_id FROM managed_source_initializations WHERE parent_operation_id=?",
+          )
+          .bind(parent.operationId)
+          .first(),
+      ).toMatchObject({ state: "initializing", child_operation_id: expect.any(String) });
+      const started = (await service.initialize(parent)) as {
+        state: string;
+        childOperationId: string;
+      };
+      expect(started.state).toBe("pending");
+      expect(wakes).toBe(0);
+      const dispatch = local.projectDispatch.managedSource;
+      const start = Date.now() + 500;
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const now = new Date(start + attempt * 6000).toISOString();
+        const claim = await dispatch.claim({ now, attemptId: newUlid() });
+        expect(claim?.operationId).toBe(started.childOperationId);
+        if (!claim) throw new Error("missing original claim");
+        await expect(
+          service.process({ ...parent, operationId: started.childOperationId }),
+        ).rejects.toThrow("lost Git result");
+        await dispatch.fail({
+          eventId: claim.eventId,
+          attemptId: claim.attemptId,
+          errorCode: "MANAGED_SOURCE_PROCESSOR_UNCERTAIN",
+          failedAt: now,
+          auditEventId: newUlid(),
+        });
+      }
+      const now = new Date(start + 60_000).toISOString();
+      const observation = await dispatch.sweep({ now, observeCandidate: true });
+      expect(observation).toMatchObject({
+        operationId: started.childOperationId,
+        projectId: p.projectId,
+        eventType: "ManagedSourcePublicationRequestedV1",
+      });
+      if (!observation || typeof observation !== "object")
+        throw new Error("missing candidate observation");
+      expect(await dispatch.sweep({ now, observeCandidate: true })).toBe(false);
+      recover = true;
+      const running = { status: async () => ({ status: "running" }) };
+      const workflow = { create: async () => running, get: async () => running };
+      const publisherTick = createCoreScheduledPublisher(
         {
-          MANAGED_SOURCE_RUNTIME: store.managedSource,
-          CONTROL_RUNTIME: new (entry.ControlRuntime as unknown as new (
+          RUNTIME_CONFIGURATION_STATE: "configured",
+          PROJECT_DISPATCH_RUNTIME: new (entry.ProjectDispatchRuntime as unknown as new (
             context: unknown,
             environment: unknown,
-          ) => object)({}, control.bindings),
-          MANAGED_ARTIFACTS_NAMESPACE_US: namespaces.us,
-          MANAGED_ARTIFACTS_NAMESPACE_EU: namespaces.eu,
-          SOURCE_INSPECTOR: provider,
-          OPERATION_PUBLISHER: publisher,
-        } as never,
+          ) => ProjectDispatchRuntimeBinding)({}, isolated.bindings),
+          MANAGED_SOURCE_PROCESSOR: service,
+          PROJECT_PROVISIONING_WORKFLOW: workflow,
+          DEPLOYMENT_WORKFLOW: workflow,
+        },
+        1,
       );
+      // The private publisher can pick this exact journal again once the durable cooldown elapsed.
+      const clock = vi
+        .spyOn(SystemClock.prototype, "now")
+        .mockReturnValue(new Date(Date.parse(now) + 300_001));
+      try {
+        await publisherTick.publishOne();
+      } finally {
+        clock.mockRestore();
+      }
+      expect(lostPreviewNotification).toHaveBeenCalledTimes(1);
+      expect(git.calls.filter((method) => method === "push")).toHaveLength(1);
+      expect(
+        await isolated.core
+          .prepare(
+            "SELECT sequence,commit_sha FROM project_preview_source_heads WHERE organization_id=? AND project_id=?",
+          )
+          .bind(p.organizationId, p.projectId)
+          .first(),
+      ).toEqual({ sequence: 1, commit_sha: COMMIT });
+      expect(await service.initialize(parent)).toEqual({
+        state: "initialized",
+        childOperationId: started.childOperationId,
+      });
 
-    const started = (await service.initialize(parent)) as {
-      state: string;
-      childOperationId: string;
-    };
-    expect(started.state).toBe("pending");
-    expect(wakes).toBe(1);
-    expect(await service.process({ ...parent, operationId: started.childOperationId })).toEqual({
-      state: "committed",
-    });
-    expect(provider.calls).toEqual(["ensureRepository", "head", "prepare", "push", "head"]);
-    expect(await service.initialize(parent)).toEqual({
-      state: "initialized",
-      childOperationId: started.childOperationId,
+      // An unapplied ordinary candidate uses the original processor's expiry disposition.
+      const writeAt = new Date().toISOString();
+      const adapter = createD1ManagedSourceStore({
+        runtime: local.managedSource,
+        clock: clockAt(writeAt),
+      });
+      const repo = await adapter.binding(scopeOf(p));
+      if (!repo || repo.provider !== "managed")
+        throw new Error("expected completed managed source");
+      const expired = beginInput(p, "commit", 77, repo, writeAt);
+      const write = { ...scopeOf(p), operationId: expired.operationId, now: writeAt };
+      await adapter.begin(expired);
+      await adapter.seal({
+        ...write,
+        files: [],
+        manifestSha256: createHash("sha256").update("[]").digest("hex"),
+      });
+      await adapter.prepared({
+        ...write,
+        commitSha: "c".repeat(40),
+        treeSha: TREE,
+        parentSha: COMMIT,
+      });
+      const expiredProcessor = createD1ManagedSourceProcessor({
+        runtime: local.managedSource,
+        clock: clockAt(new Date(Date.parse(expired.expiresAt) + 1).toISOString()),
+        ids: ids(),
+        binding: provider,
+        namespaces,
+        delegations: noDelegation,
+      });
+      await expect(
+        expiredProcessor.process({ ...parent, operationId: expired.operationId }),
+      ).resolves.toEqual({ state: "failed" });
+      expect(
+        await isolated.core
+          .prepare("SELECT state,error_code FROM managed_source_publications WHERE operation_id=?")
+          .bind(expired.operationId)
+          .first(),
+      ).toEqual({ state: "failed", error_code: "SOURCE_UPLOAD_EXPIRED" });
+      expect(git.calls.filter((method) => method === "push")).toHaveLength(1);
     });
   });
 

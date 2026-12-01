@@ -31,6 +31,17 @@ export interface Ciphertext {
   nonce: string;
   ciphertext: string;
 }
+export interface MakeCredentialLinkIdentity {
+  environment: "development" | "production";
+  organizationId: string;
+  principalId: string;
+  grantId: string;
+  requestId: string;
+  providerOrganizationId: number;
+  teamId: number;
+  zone: string;
+  providerRequestId: string;
+}
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 function encode(bytes: Uint8Array): string {
@@ -196,4 +207,46 @@ export async function openAttemptSecrets(
   )
     throw new Error("invalid_attempt_secrets");
   return result as AttemptSecrets;
+}
+
+function makeCredentialLinkAad(identity: MakeCredentialLinkIdentity): Uint8Array {
+  return encoder.encode(
+    JSON.stringify([
+      "ohmyhost-make-credential-link-v1",
+      identity.environment,
+      identity.organizationId,
+      identity.principalId,
+      identity.grantId,
+      identity.requestId,
+      identity.providerOrganizationId,
+      identity.teamId,
+      identity.zone,
+      identity.providerRequestId,
+    ]),
+  );
+}
+
+const toBase64Url = (value: string) =>
+  value.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+const fromBase64Url = (value: string) => value.replaceAll("-", "+").replaceAll("_", "/");
+
+export async function sealMakeCredentialLink(
+  identity: MakeCredentialLinkIdentity,
+  payload: { authorizationUrl: string; providerStatus: string; expiresAt?: string | null },
+  key: Uint8Array,
+): Promise<Ciphertext> {
+  const { nonce, ciphertext } = await seal(payload, makeCredentialLinkAad(identity), key);
+  return { nonce: toBase64Url(nonce), ciphertext: toBase64Url(ciphertext) };
+}
+
+export function openMakeCredentialLink(
+  identity: MakeCredentialLinkIdentity,
+  value: Ciphertext,
+  key: Uint8Array,
+): Promise<unknown> {
+  return open(
+    { nonce: fromBase64Url(value.nonce), ciphertext: fromBase64Url(value.ciphertext) },
+    makeCredentialLinkAad(identity),
+    key,
+  );
 }

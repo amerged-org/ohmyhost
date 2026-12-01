@@ -102,7 +102,7 @@ describe("productApi planning commands", () => {
     );
     await expect(
       api.createApiDeploymentPlan({ ...planRequest(rig, sourceConnectionId), sourceGeneration: 2 }),
-    ).rejects.toThrow("deployment_persistence_conflict");
+    ).rejects.toThrow("deployment_source_changed");
 
     // A Mail plan needs a configured Mail domain, Paid access and credit.
     const mail = () =>

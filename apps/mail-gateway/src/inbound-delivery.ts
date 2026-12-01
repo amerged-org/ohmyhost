@@ -184,6 +184,7 @@ export function createInboundMailDelivery(input: {
     }));
     if (!claim) return { attempted: false };
     let status: number | null = null;
+    let started = false;
     try {
       const current = await read(scope);
       if (
@@ -203,7 +204,7 @@ export function createInboundMailDelivery(input: {
         environment_id: scope.environmentId,
         data: message,
       });
-      const response = await fetcher(url.href, {
+      const request: RequestInit = {
         method: "POST",
         redirect: "manual",
         headers: mailWebhookHeaders(
@@ -216,20 +217,25 @@ export function createInboundMailDelivery(input: {
         signal: AbortSignal.timeout(
           Math.max(1, Math.min(15000, claim.expires_at.getTime() - input.now().getTime())),
         ),
-      });
+      };
+      started = true;
+      const response = await fetcher(url.href, request);
       status = response.status;
       await response.body?.cancel();
     } catch {
       status = null;
     } finally {
-      await persistence.complete(() => ({
-        messageId: parseUlid(scope.messageId),
-        attempt: claim.attempts,
-        now: input.now().toISOString(),
-        status,
-      }));
+      if (started)
+        await persistence.complete(() => ({
+          messageId: parseUlid(scope.messageId),
+          attempt: claim.attempts,
+          now: input.now().toISOString(),
+          status,
+        }));
     }
-    return { attempted: true, delivered: status !== null && status >= 200 && status < 300 };
+    return started
+      ? { attempted: true, delivered: status !== null && status >= 200 && status < 300 }
+      : { attempted: false };
   }
 
   return {

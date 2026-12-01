@@ -236,6 +236,9 @@ export function createWfpActionRunner(dependencies: WfpActionDependencies) {
         WFP_ACCOUNT_ID: configuration.accountId,
         WFP_DISPATCH_NAMESPACE: configuration.namespace,
         WFP_API_TOKEN: configuration.apiToken,
+        ...(configuration.jobAppTokenSecret === undefined
+          ? {}
+          : { JOB_APP_TOKEN_SECRET: configuration.jobAppTokenSecret }),
         WFP_WORKERS_DEV_SUBDOMAIN: configuration.workersDevSubdomain,
         DATABASE_SERVICE_US: configuration.databaseServiceUs,
         DATABASE_SERVICE_EU: configuration.databaseServiceEu,

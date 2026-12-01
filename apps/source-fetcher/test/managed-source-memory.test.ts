@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import {
   observeManagedSourceOperation,
-  withManagedSourceMemoryBudget,
+  withSourceArchiveMemoryBudget,
 } from "../src/managed-git-rpc.js";
 
 it("queues a second preview archive until the first provider operation really settles", async () => {
@@ -9,11 +9,11 @@ it("queues a second preview archive until the first provider operation really se
   const underlying = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  await withManagedSourceMemoryBudget(async () => {
+  await withSourceArchiveMemoryBudget(async () => {
     observeManagedSourceOperation(underlying);
   });
   let secondStarted = false;
-  const second = withManagedSourceMemoryBudget(async () => {
+  const second = withSourceArchiveMemoryBudget(async () => {
     secondStarted = true;
     return "next";
   });
@@ -28,15 +28,15 @@ it("queues a second preview archive until the first provider operation really se
     const provider = new Promise<void>((resolve) => {
       completeProvider = resolve;
     });
-    const first = withManagedSourceMemoryBudget(() => provider);
+    const first = withSourceArchiveMemoryBudget(() => provider);
     await Promise.resolve();
-    const abandoned = withManagedSourceMemoryBudget(async () => "must not start");
+    const abandoned = withSourceArchiveMemoryBudget(async () => "must not start");
     const refused = expect(abandoned).rejects.toMatchObject({ code: "managed_source_unavailable" });
     await vi.advanceTimersByTimeAsync(20_000);
     await refused;
     completeProvider();
     await first;
-    await expect(withManagedSourceMemoryBudget(async () => "recovered")).resolves.toBe("recovered");
+    await expect(withSourceArchiveMemoryBudget(async () => "recovered")).resolves.toBe("recovered");
   } finally {
     vi.useRealTimers();
   }

@@ -351,7 +351,7 @@ const INTENTIONALLY_CHANGED_OBJECTS: string[] = [
   "dev_share_links",
   "environments", //0201 original migration 013: removing the deployments keeps head_version and clears both pointers
   "environments_identity_immutable", //0627 permits the exact Paid Dev restoration identity boundary
-  "cloudflare_project_domains", //0232 original migration 065: the PoC zone aixyte.com of the first Development domains is retained history
+  "cloudflare_project_domains", //0232 original migration 065: the PoC zone installation.example.test of the first Development domains is retained history
   "github_push_deployments_by_operation", //0495 original auto-deploy push identity
   "mail_received_messages_due", //0470 original received-message order and exact72h
   "mail_received_messages_purge",
@@ -370,6 +370,46 @@ const INTENTIONALLY_CHANGED_OBJECTS: string[] = [
 ];
 /** Objects only the core has: the layout record, its replacements of the lineage objects and the history identities. */
 const CORE_ADDITIONS: string[] = [
+  // 0977: WorkOS sign-in event cursor and retries.
+  "workos_signup_sweep",
+  "workos_signup_retries",
+  "workos_signup_retries_due",
+  // 0976: authenticated conversion receipts, retention and account-deletion cleanup.
+  "paid_checkout_conversions",
+  "first_paid_conversion_per_organization",
+  "conversion_checkout_membership",
+  "signup_conversion_claims",
+  "conversion_checkout_expiry",
+  "conversion_signup_expiry",
+  "conversion_checkout_retention",
+  "conversion_signup_retention",
+  "conversion_deleted_workspace",
+  "conversion_signup_workspace",
+  "conversion_revoked_membership",
+  "conversion_checkout_user",
+  "conversion_deleted_user_signup",
+  // W56 Core-only identities, credit holds, work queues, temporary file grants and retirement indices.
+  "container_job_versions",
+  "container_job_quotes",
+  "container_job_runs",
+  "container_job_runs_open",
+  "container_job_versions_open",
+  "container_job_acceptances",
+  "container_job_build_rates",
+  "container_job_outbox",
+  "container_job_outbox_work_due",
+  "container_job_outbox_stops_due",
+  "container_job_outbox_queue_expiry",
+  "container_job_files",
+  "container_job_files_scope",
+  "container_job_files_expiry",
+  "container_job_transfer_grants",
+  "container_job_grants_by_file",
+  "container_job_grants_expiry",
+  "container_job_retirement_due",
+  "container_job_versions_by_name",
+  "container_job_quotes_for_version",
+
   // 0760: independent workspace-scoped lifecycle and imported references.
   "workspace_connection_handoffs",
   "workspace_connection_attempts",
@@ -399,6 +439,9 @@ const CORE_ADDITIONS: string[] = [
   "project_previews_active_environment",
   "project_previews_active_token",
   "project_previews_identity_immutable",
+  // 0962: the immutable 24-hour preview deadline.
+  "project_previews_expiry_default",
+  "project_previews_expiry_immutable",
   "project_preview_source_events",
   "project_preview_source_heads",
   "project_preview_source_pending",
@@ -638,7 +681,8 @@ const CORE_ADDITIONS: string[] = [
   "native_auth_user_acceptance_no_delete",
   "native_auth_user_acceptance_no_update",
   "native_auth_user_mutation_acceptances",
-  //0608–0610: connection proof, conversion, and bounded provider-use fencing.
+  // 0608–0610: connection proof, conversion, and bounded provider-use fencing.
+  // 0966 drops the workspace revocation insert trigger so revocation can commit during recovery.
   "compute_connection_provider_uses",
   "github_connection_provider_uses",
   "github_connection_provider_uses_consent",
@@ -648,7 +692,6 @@ const CORE_ADDITIONS: string[] = [
   "mcp_connection_revocations",
   "mcp_dns_authority_conversion",
   "mcp_portal_handoff_authority_immutable",
-  "mcp_workspace_revocations_active_recovery",
   "scoped_customer_dns_authorizations_current_insert",
   "scoped_customer_dns_grants_current_insert",
   "scoped_customer_dns_grants_authority_insert",
@@ -755,6 +798,10 @@ const CORE_ADDITIONS: string[] = [
   "pgcf_database_compute_changes",
   "pgcf_database_compute_changes_history",
   "pgcf_database_compute_changes_unfinished",
+  "pgcf_database_migrations",
+  "pgcf_database_migrations_due",
+  "pgcf_database_migrations_files",
+  "pgcf_database_migrations_unfinished",
   "project_database_access",
   "project_database_access_active_idx",
   "project_database_access_environment_idx",
@@ -1179,8 +1226,19 @@ const CORE_ADDITIONS: string[] = [
   "make_action_bindings",
   "make_action_binding_immutable",
   "make_action_executions",
+  "make_credential_requests",
   // 0950: storage gateway key lookups by project, environment and digest, served without a scan of storage_gateway_keys.
   "storage_gateway_keys_project_digest",
+  // 0963: protected secret forms of a signed-in CLI or user API token, with the caller's own credential as origin.
+  "secret_input_requests",
+  "secret_input_requests_expiry",
+  "secret_input_request_identity_immutable",
+  // 0973: loginless guest preview drafts with 24h live preview, 30d R2 claim archive, unclaimed DB tracking, and resource cleanup.
+  "guest_drafts",
+  "guest_drafts_subject_active",
+  "guest_drafts_expires_active",
+  "guest_drafts_archive_expires",
+  "guest_drafts_cleanup_pending",
 ];
 /** Lineage objects the core drops or replaces by another definition, each with a dedicated test. */
 const INTENTIONALLY_REPLACED_OBJECTS: string[] = [

@@ -191,6 +191,8 @@ export async function pgcfFixture(legacy = true, sourceRegion: "us" | "eu" = "us
     loseCreateResponse: false,
     loseDeleteResponse: false,
     rejectRoleLogin: "",
+    /** Database reads before the node has applied a created role: its generation is observed late and no login works until then. */
+    roleApplyLagReads: 0,
     loseRoleResponseName: "",
   };
   const db = () => ({
@@ -361,6 +363,7 @@ export async function pgcfFixture(legacy = true, sourceRegion: "us" | "eu" = "us
         ...(body.membership_options ? { membership_options: body.membership_options } : {}),
       };
       roles.set(body.name, role);
+      if (state.roleApplyLagReads > 0) state.generation++;
       if (state.rejectRoleLogin === body.name)
         await control.pool.query(`ALTER ROLE ${body.name} NOLOGIN`);
       if (state.loseRoleResponseName === body.name) {
@@ -469,6 +472,12 @@ export async function pgcfFixture(legacy = true, sourceRegion: "us" | "eu" = "us
     }
     if (parsed.pathname === `/v1/databases/${databaseId}` && state.databaseHttpStatus !== 200)
       return new Response(null, { status: state.databaseHttpStatus });
+    if (
+      parsed.pathname === `/v1/databases/${databaseId}` &&
+      state.roleApplyLagReads > 0 &&
+      --state.roleApplyLagReads === 0
+    )
+      state.observedGeneration = state.generation;
     return parsed.pathname.includes("/operations/") ? Response.json(op()) : Response.json(db());
   }) as typeof fetch;
   // Records the wait without spending real time, so tests can assert the exact schedule.
@@ -485,6 +494,8 @@ export async function pgcfFixture(legacy = true, sourceRegion: "us" | "eu" = "us
   const connect: Parameters<typeof createPgcfManagement>[0]["connect"] = async (uri, target) => {
     expect(new URL(uri).hostname).toBe(target.host);
     stats.sqlConnections++;
+    if (state.observedGeneration !== state.generation && state.desiredState === "running")
+      throw new Error("role is not applied on the node yet");
     if (state.desiredState === "suspended") {
       if (state.suspensionReason !== "idle")
         throw new Error("manually suspended database cannot wake");

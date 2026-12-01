@@ -108,6 +108,14 @@ export const purgeMcpHandoffs = shardPurge({
   order: "expires_at",
 });
 
+/** Protected secret forms that expired or were spent before the cutoff; their results stay readable until then. */
+export const purgeSecretInputRequests = shardPurge({
+  table: "secret_input_requests",
+  key: ["organization_id", "request_hash"],
+  where: "expires_at <= ?1 OR (consumed_at IS NOT NULL AND consumed_at <= ?1)",
+  order: "expires_at",
+});
+
 const commandLogPurgeInput = z.strictObject({
   /** A shard id, or `directory` for the global database's own log. */
   target: z.union([z.number().int().min(0).max(1023), z.literal("directory")]),

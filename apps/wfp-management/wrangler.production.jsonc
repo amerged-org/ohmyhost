@@ -67,5 +67,6 @@
     },
   ],
   // WFP_API_TOKEN is a Worker secret: the Workers for Platforms API token of this namespace.
+  // JOB_APP_TOKEN_SECRET is a Worker secret: HMAC key for deployment-scoped jobs gateway tokens.
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 }

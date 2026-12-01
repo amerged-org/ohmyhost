@@ -103,6 +103,75 @@ export async function observeIntegrationApiKey(
     throw new Error("integration_origin_denied");
 }
 
+const credentialObservation = z.strictObject({
+  origin: z.discriminatedUnion("kind", [keyAuthority, sessionAuthority]),
+  organizationId: identifier.transform(parseUlid),
+  principalId: z.string().regex(/^user:user_[A-Za-z0-9_]{1,123}$/u),
+  projectId: identifier.transform(parseUlid),
+  environmentId: identifier.transform(parseUlid),
+  action: z.enum(AUTHORIZATION_ACTIONS),
+});
+
+/**
+ * Asks the provider whether the caller's own credential, captured when a protected form was requested, still qualifies for
+ * one action on one project environment: the user API key still exists, belongs to that user and workspace, has not
+ * expired and carries the action; or the session is still active. A false answer is final for that link.
+ * When the provider cannot be asked, the call throws and the caller must leave the link unspent.
+ */
+export async function observeCredentialOrigin(
+  raw: unknown,
+  dependencies: {
+    readonly sessionStatus: WorkosSessionStatusPort;
+    readonly apiKeyStatus: WorkosUserApiKeyStatusPort;
+    readonly resolveOrganization: (workosOrganizationId: string) => Promise<string | null>;
+    readonly now: () => Date;
+  },
+): Promise<boolean> {
+  const input = credentialObservation.parse(raw),
+    origin = input.origin;
+  if (
+    input.principalId !== `user:${origin.userId}` ||
+    !restrictionAllows(
+      origin.authorizationRestriction,
+      {
+        kind: "project",
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+      },
+      input.action,
+    )
+  )
+    return false;
+  // The link is spent on this answer, so the provider is asked again: a cached positive answer from the sign-in that
+  // created the link must not outlive a session that has ended since.
+  if (origin.kind === "session")
+    return dependencies.sessionStatus.isActive({
+      sessionId: origin.sessionId,
+      userId: origin.userId,
+      organizationId: origin.workosOrganizationId,
+      tokenExpiresAt: origin.tokenExpiresAt,
+      fresh: true,
+    });
+  if (
+    (await dependencies.resolveOrganization(origin.workosOrganizationId)) !== input.organizationId
+  )
+    return false;
+  const current = await dependencies.apiKeyStatus.observe({
+    keyId: origin.keyId,
+    userId: origin.userId,
+    organizationId: origin.workosOrganizationId,
+  });
+  return (
+    current !== null &&
+    current.id === origin.keyId &&
+    current.userId === origin.userId &&
+    current.organizationId === origin.workosOrganizationId &&
+    current.permissions.includes(input.action) &&
+    (current.expiresAt === null || Date.parse(current.expiresAt) > dependencies.now().getTime())
+  );
+}
+
 export type IntegrationMutationObservation = z.input<typeof mutation>;
 const origin = z
   .strictObject({

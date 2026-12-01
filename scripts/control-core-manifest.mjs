@@ -43,6 +43,7 @@ const CONNECTION_BOOTSTRAP_CONFIGS = new Set([
 export function isManualCoreProfile(config, environment) {
   return (
     CONNECTION_BOOTSTRAP_CONFIGS.has(config) ||
+    config === `apps/job-executor/wrangler.${environment}.jsonc` ||
     (environment === "production" &&
       [PGCF_PRODUCTION_CONFIG, DOMAIN_KEYRING_PRODUCTION_CONFIG].includes(config))
   );
@@ -89,7 +90,8 @@ export function providerWorkerExists({ accountId, token, fetcher = fetch }) {
 /**
  * The ordered release-train manifest of one environment's cutover: the Core Worker first, then every checked-in
  * Worker profile of that environment that serves the D1 Control, each after the Core and after every other train
- * Worker it calls through a service binding. Nothing here is secret: the Core resource comes from the operator's
+ * Worker it calls through a service binding. The Diagnostic Tail also joins, after the Queue consumer and Control API
+ * and before Shared Gateway. Nothing here is secret: the Core resource comes from the operator's
  * provider observation and is written only into the private manifest the caller names.
  *
  * The bounded PGCF and Domain-keyring Production profiles stay discoverable for inventory, but are
@@ -118,6 +120,7 @@ export async function buildCoreTrainManifest({
   developmentReference,
   nativeAuthLaunchPolicy,
   previewSecretsFile,
+  jobPublisherSecretsFile,
 }) {
   const root = resolve(repositoryRoot);
   const coreName = CONTROL_CORE_WORKER_PROFILES[environment];
@@ -129,6 +132,8 @@ export async function buildCoreTrainManifest({
   if (exclude.includes(CONTROL_CORE_CONFIG))
     throw new Error("The Core cannot be excluded from its train");
   const configs = new Set(environmentProfiles.map(({ config }) => config));
+  if ([...also, ...exclude].includes(`apps/job-executor/wrangler.${environment}.jsonc`))
+    throw new Error("A per-version Job Executor template is published only with a project version");
   if ([...also, ...exclude].some((config) => CONNECTION_BOOTSTRAP_CONFIGS.has(config)))
     throw new Error("Connection bootstrap profiles require the explicit staged activation train");
   if (environment === "production" && configs.has(PGCF_PRODUCTION_CONFIG)) {
@@ -233,6 +238,7 @@ export async function buildCoreTrainManifest({
     excluded.add(config);
   }
   const found = [];
+  const diagnosticTailConfig = `apps/diagnostic-ingestion/wrangler.${environment}.tail.jsonc`;
   for (const entry of environmentProfiles) {
     if (
       entry.config === CONTROL_CORE_CONFIG ||
@@ -245,9 +251,21 @@ export async function buildCoreTrainManifest({
       environment,
       entrypoints,
     }).mode;
-    if (mode === "d1" || profileOf(entry) !== undefined || also.includes(entry.config))
+    if (
+      mode === "d1" ||
+      entry.config === diagnosticTailConfig ||
+      profileOf(entry) !== undefined ||
+      also.includes(entry.config)
+    )
       found.push(entry);
   }
+  const publisher = found.find(
+    (entry) => entry.config === `apps/job-publisher/wrangler.${environment}.jsonc`,
+  );
+  if (jobPublisherSecretsFile !== undefined && (!publisher || !isAbsolute(jobPublisherSecretsFile)))
+    throw new Error(
+      "Job Publisher secret input requires its included profile and a private absolute path",
+    );
   const previewProfile = PREVIEW_RUNTIME_PROFILES[environment],
     preview = found.find((entry) => entry.configuration.name === previewProfile.name),
     required = new Map();
@@ -284,6 +302,36 @@ export async function buildCoreTrainManifest({
     required.set(control, [preview.configuration.name]);
     required.set(gateway, [preview.configuration.name, control]);
   }
+  if (publisher) {
+    const suffix = environment === "development" ? "poc-private-fullstack" : "production";
+    const control = "ohmyho-control-api-" + suffix;
+    const wfpManagement = "ohmyho-wfp-management-" + suffix;
+    const wfpManagementEntry = environmentProfiles.find(
+      (entry) => entry.configuration.name === wfpManagement,
+    );
+    if (!wfpManagementEntry || excluded.has(wfpManagementEntry.config))
+      throw new Error("Job Publisher requires the WFP management profile");
+    if (!found.includes(wfpManagementEntry)) found.push(wfpManagementEntry);
+    const mandatory = (name, targets) =>
+      required.set(name, [...new Set([...(required.get(name) ?? []), ...targets])]);
+    mandatory(publisher.configuration.name, [
+      "ohmyho-source-fetcher-" + suffix,
+      "ohmyho-storage-gateway-" + suffix,
+    ]);
+    mandatory(control, [publisher.configuration.name]);
+    mandatory(wfpManagement, [publisher.configuration.name]);
+  }
+  const diagnosticTail = found.find((entry) => entry.config === diagnosticTailConfig);
+  if (diagnosticTail) {
+    const suffix = SUFFIX[environment];
+    const gateway = `ohmyho-gateway${suffix}`;
+    // Both the Queue consumer and the Control API must accept the excerpt before the Tail emits it.
+    required.set(diagnosticTail.configuration.name, [
+      `ohmyho-diagnostic-consumer${suffix}`,
+      `ohmyho-control-api${suffix}`,
+    ]);
+    required.set(gateway, [...(required.get(gateway) ?? []), diagnosticTail.configuration.name]);
+  }
   const creations = new Map();
   for (const entry of found) {
     const profile = profileOf(entry);
@@ -315,8 +363,8 @@ export async function buildCoreTrainManifest({
   const ids = new Map([[coreName, "core"]]);
   const pending = [...found];
   while (pending.length > 0) {
-    // Existing service cycles can use already-live targets, but cannot bypass Preview's
-    // provider/consumer order. Prefer callees and then Native within the eligible steps.
+    // Existing service cycles can use already-live targets, but cannot bypass required release
+    // order. Prefer callees and then Native within the eligible steps.
     const eligible = (entry) => mandatory(entry).every((service) => ids.has(service));
     const ready = pending.findIndex(
       (entry) => eligible(entry) && wanted(entry).every((service) => ids.has(service)),
@@ -327,7 +375,7 @@ export async function buildCoreTrainManifest({
         /^ohmyho-native-auth-(?:development|production)-(?:us|eu)$/u.test(entry.configuration.name),
     );
     const next = ready >= 0 ? ready : nativeCycle >= 0 ? nativeCycle : pending.findIndex(eligible);
-    if (next < 0) throw new Error("Preview Runtime cohort release order cannot be satisfied");
+    if (next < 0) throw new Error("Required Core train release order cannot be satisfied");
     const entry = pending.splice(next, 1)[0];
     const id = stepId(entry.config);
     ids.set(entry.configuration.name, id);
@@ -348,7 +396,15 @@ export async function buildCoreTrainManifest({
       ],
       ...(entry.configuration.containers === undefined
         ? {}
-        : { containerImages: join(requireImagesDirectory(imagesDirectory), `${id}.json`) }),
+        : {
+            containerImages: join(
+              requireImagesDirectory(imagesDirectory),
+              entry === publisher ? "job-publisher.json" : `${id}.json`,
+            ),
+          }),
+      ...(entry === publisher && jobPublisherSecretsFile !== undefined
+        ? { secretsFile: jobPublisherSecretsFile }
+        : {}),
       ...(entry === preview && previewSecretsFile !== undefined
         ? { secretsFile: previewSecretsFile }
         : {}),
@@ -389,9 +445,10 @@ const MANIFEST_FLAGS = new Set([
   "--development-state",
   "--native-auth-launch-policy",
   "--preview-secrets",
+  "--job-publisher-secrets",
 ]);
 const MANIFEST_USAGE =
-  "Usage: control-core-manifest.mjs --environment <name> --output <file> --rehearsal <file> [--images <dir>] [--also <configs>] [--exclude <configs>] [--development-manifest <file> --development-state <file>] [--native-auth-launch-policy <private-json>] [--preview-secrets <private-file>]";
+  "Usage: control-core-manifest.mjs --environment <name> --output <file> --rehearsal <file> [--images <dir>] [--also <configs>] [--exclude <configs>] [--development-manifest <file> --development-state <file>] [--native-auth-launch-policy <private-json>] [--preview-secrets <private-file>] [--job-publisher-secrets <private-file>]";
 
 /** The command-line flags as a map: pairs of a known flag and its value, no flag twice, no value that is a flag. */
 export function parseManifestArguments(argv) {
@@ -436,6 +493,9 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
         flags.get("--images") === undefined ? undefined : resolve(flags.get("--images")),
       also: (flags.get("--also") ?? "").split(",").filter(Boolean),
       exclude,
+      ...(flags.get("--job-publisher-secrets") === undefined
+        ? {}
+        : { jobPublisherSecretsFile: resolve(flags.get("--job-publisher-secrets")) }),
       ...(flags.get("--preview-secrets") === undefined
         ? {}
         : { previewSecretsFile: resolve(flags.get("--preview-secrets")) }),

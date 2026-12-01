@@ -1,7 +1,23 @@
 import { Buffer } from "node:buffer";
-import { readFile, readdir, mkdir, lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants as fsConstants,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { readFile, readdir, mkdir, lstat, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { execFileSync } from "node:child_process";
+import process from "node:process";
 import { URL, fileURLToPath } from "node:url";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { canonical, fail, integerText, quoteIdentifier, sha256 } from "./control-d1-codec.mjs";
@@ -113,6 +129,154 @@ export async function targetPin(repositoryRoot) {
   return (await migrationSnapshot(repositoryRoot)).pin;
 }
 
+const localTargetTemplates = new Map();
+const sweptLocalTargetRoots = new Set();
+const activeLocalTargetRunDirs = new Set();
+let localTargetExitCleanupRegistered = false;
+
+function registerLocalTargetExitCleanup() {
+  if (localTargetExitCleanupRegistered) return;
+  localTargetExitCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const dir of activeLocalTargetRunDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of per-call local D1 target directories on abnormal exit.
+      }
+    }
+    activeLocalTargetRunDirs.clear();
+  });
+}
+
+function localTargetFixtureRoot() {
+  const override = process.env.OHMYHOST_D1_TMPDIR;
+  if (typeof override === "string" && override.trim() !== "") {
+    return join(override.trim(), "control-d1-target");
+  }
+  if (process.platform === "linux") {
+    try {
+      accessSync("/dev/shm", fsConstants.W_OK);
+      return "/dev/shm/ohmyho-d1-target-fixtures";
+    } catch {
+      // Fall back to os.tmpdir() when /dev/shm is unavailable.
+    }
+  }
+  return join(tmpdir(), "ohmyho-d1-target-fixtures");
+}
+
+function evictStaleLocalTargetEntries(root, keepName) {
+  const templateCutoffMs = Date.now() - 30 * 60 * 1000;
+  const orphanCutoffMs = Date.now() - 60 * 60 * 1000;
+  try {
+    const templates = [];
+    for (const name of readdirSync(root)) {
+      if (name === keepName) continue;
+      const full = join(root, name);
+      let mtimeMs;
+      try {
+        mtimeMs = statSync(full).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (name.startsWith("tpl-")) {
+        templates.push({ full, mtimeMs });
+      } else if (
+        (name.startsWith("staging-") || name.startsWith("run-")) &&
+        mtimeMs < orphanCutoffMs
+      ) {
+        rmSync(full, { recursive: true, force: true });
+      }
+    }
+    templates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const entry of templates.slice(2)) {
+      if (entry.mtimeMs < templateCutoffMs) rmSync(entry.full, { recursive: true, force: true });
+    }
+  } catch {
+    // Best-effort cleanup of stale local target templates and abandoned run directories.
+  }
+}
+
+function touchLocalTargetTemplateDir(dir) {
+  try {
+    const now = new Date();
+    utimesSync(dir, now, now);
+  } catch {
+    // Best-effort mtime refresh so active templates stay protected from eviction.
+  }
+}
+
+async function ensureLocalTargetTemplateDir(repositoryRoot) {
+  const { pin } = await migrationSnapshot(repositoryRoot);
+  const digest = sha256(Buffer.from(canonical(pin))).slice(0, 24);
+  const root = localTargetFixtureRoot();
+  const templateDir = join(root, `tpl-${digest}`);
+  const readyMarker = join(templateDir, ".ready");
+  if (!sweptLocalTargetRoots.has(root)) {
+    sweptLocalTargetRoots.add(root);
+    evictStaleLocalTargetEntries(root, basename(templateDir));
+  }
+  if (existsSync(readyMarker)) {
+    touchLocalTargetTemplateDir(templateDir);
+    return templateDir;
+  }
+
+  const inflight = localTargetTemplates.get(templateDir);
+  if (inflight !== undefined) return inflight;
+
+  const build = (async () => {
+    mkdirSync(root, { recursive: true });
+    if (existsSync(readyMarker)) {
+      touchLocalTargetTemplateDir(templateDir);
+      return templateDir;
+    }
+
+    const stagingDir = join(root, `staging-${digest}-${String(process.pid)}-${randomUUID()}`);
+    mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    const runtime = new Miniflare({
+      ...convertV4MiniflareOptions({
+        modules: true,
+        compatibilityDate: "2026-08-24",
+        script:
+          "export default {fetch(){return new Response('unserved migration target',{status:503})}}",
+        d1Databases: { CONTROL_CORE: "migration-core" },
+      }),
+      resourcePersistencePath: stagingDir,
+    });
+    let disposed = false;
+    try {
+      const db = await runtime.getD1Database("CONTROL_CORE");
+      await initializeUnservedTargetSchema(db, repositoryRoot);
+      await runtime.dispose();
+      disposed = true;
+    } catch (error) {
+      if (!disposed) await runtime.dispose().catch(() => {});
+      rmSync(stagingDir, { recursive: true, force: true });
+      throw error;
+    }
+
+    writeFileSync(join(stagingDir, ".ready"), "ok\n");
+    try {
+      renameSync(stagingDir, templateDir);
+      evictStaleLocalTargetEntries(root, basename(templateDir));
+    } catch {
+      rmSync(stagingDir, { recursive: true, force: true });
+      if (!existsSync(readyMarker)) {
+        throw new Error(`Local D1 target template publish failed for ${templateDir}`);
+      }
+    }
+    touchLocalTargetTemplateDir(templateDir);
+    return templateDir;
+  })();
+
+  localTargetTemplates.set(templateDir, build);
+  try {
+    return await build;
+  } finally {
+    localTargetTemplates.delete(templateDir);
+  }
+}
+
 /** An explicitly local, unserved target. No route, provider resource or consumer binding is created. */
 export async function openLocalTarget({ repositoryRoot, persistence }) {
   if (persistence !== undefined) {
@@ -124,22 +288,55 @@ export async function openLocalTarget({ repositoryRoot, persistence }) {
     const info = await lstat(persistence);
     if (!info.isDirectory() || (info.mode & 0o077) !== 0) fail("TARGET_PERMISSIONS");
   }
-  const runtime = new Miniflare({
-    ...convertV4MiniflareOptions({
-      modules: true,
-      compatibilityDate: "2026-08-24",
-      script:
-        "export default {fetch(){return new Response('unserved migration target',{status:503})}}",
-      d1Databases: { CONTROL_CORE: "migration-core" },
-    }),
-    ...(persistence === undefined ? {} : { resourcePersistencePath: persistence }),
-  });
+  const useTemplate = persistence === undefined && process.env.OHMYHOST_D1_TEMPLATE !== "0";
+  let runDir;
+  let runtime;
   try {
+    if (useTemplate) {
+      const templateDir = await ensureLocalTargetTemplateDir(repositoryRoot);
+      const root = localTargetFixtureRoot();
+      mkdirSync(root, { recursive: true });
+      runDir = join(root, `run-${String(process.pid)}-${randomUUID()}`);
+      registerLocalTargetExitCleanup();
+      activeLocalTargetRunDirs.add(runDir);
+      cpSync(templateDir, runDir, { recursive: true });
+      rmSync(join(runDir, ".ready"), { force: true });
+    }
+    const effectivePersistence = persistence ?? runDir;
+    runtime = new Miniflare({
+      ...convertV4MiniflareOptions({
+        modules: true,
+        compatibilityDate: "2026-08-24",
+        script:
+          "export default {fetch(){return new Response('unserved migration target',{status:503})}}",
+        d1Databases: { CONTROL_CORE: "migration-core" },
+      }),
+      ...(effectivePersistence === undefined
+        ? {}
+        : { resourcePersistencePath: effectivePersistence }),
+    });
     const db = await runtime.getD1Database("CONTROL_CORE");
     await initializeUnservedTargetSchema(db, repositoryRoot);
-    return { db, dispose: () => runtime.dispose() };
+    const activeRuntime = runtime;
+    return {
+      db,
+      async dispose() {
+        try {
+          await activeRuntime.dispose();
+        } finally {
+          if (runDir !== undefined) {
+            activeLocalTargetRunDirs.delete(runDir);
+            await rm(runDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      },
+    };
   } catch (error) {
-    await runtime.dispose();
+    if (runtime !== undefined) await runtime.dispose().catch(() => {});
+    if (runDir !== undefined) {
+      activeLocalTargetRunDirs.delete(runDir);
+      await rm(runDir, { recursive: true, force: true }).catch(() => {});
+    }
     throw error;
   }
 }

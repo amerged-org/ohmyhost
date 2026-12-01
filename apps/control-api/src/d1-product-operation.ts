@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { parseUlid, parseOperationResult, type Ulid } from "@ohmyhost/platform";
-import { parseOperationFailureDiagnostic } from "@ohmyhost/contracts/operation-failure";
+import {
+  operationReconciliationCauses,
+  parseOperationFailureDiagnostic,
+} from "@ohmyhost/contracts/operation-failure";
+import type { OperationWorkKind } from "@ohmyhost/contracts/chat-guidance";
 import type { ControlApiPersistence, OperationView } from "./contracts.js";
 import { recoveryOperationView } from "./d1-recovery-operation.js";
 /** One complete serving read, with no SQL, clocks, callbacks or mutation authority. */
@@ -38,6 +42,22 @@ const observed = z.strictObject({
   phase: z.enum(["queued", "building", "publishing"]),
   mailRequired: z.boolean(),
 });
+const workKinds = {
+  ProjectProvisioningRequested: "project_create",
+  DevelopmentEnvironmentAdded: "development_environment_add",
+  ProjectHandleChangeRequestedV1: "project_handle_change",
+  DeploymentRequestedV1: "deployment",
+  DeploymentPromotionRequestedV1: "deployment_promotion",
+  DeploymentRollbackRequestedV1: "deployment_rollback",
+  SourceLinkRequestedV1: "source_link",
+  ManagedSourceInitializationRequestedV1: "source_initialize",
+  ManagedSourcePublicationRequestedV1: "source_save",
+  ProjectDeletionRequestedV1: "project_delete",
+  ProjectDataChangeRequestedV1: "project_data_change",
+  ProjectDatabaseComputeChangeRequestedV1: "database_compute_change",
+  ProjectDatabaseMigrationRequestedV1: "database_migration",
+  ProjectRecoveryRequestedV1: "project_recovery",
+} as const satisfies Record<string, OperationWorkKind>;
 const wire = z.strictObject({
   operation: z.strictObject({
     organizationId: id,
@@ -60,6 +80,19 @@ const wire = z.strictObject({
     })
     .nullable(),
   deploymentObservation: observed.nullable(),
+  providerObservationStep: z
+    .enum([
+      "verifying_source",
+      "verifying_build",
+      "verifying_database",
+      "verifying_runtime_secrets",
+      "verifying_storage",
+      "verifying_gateway",
+      "verifying_app_runtime",
+    ])
+    .optional(),
+  kind: z.string().nullable().optional(),
+  recovery: z.strictObject({ code: z.string(), canReconcile: z.boolean() }).nullable().optional(),
 });
 function assertNativeEvent(
   e: z.output<typeof event>,
@@ -123,12 +156,34 @@ export function productOperationView(
     )
       throw new Error("Deployment observation scope is inconsistent");
   }
+  const kind =
+    r.kind && Object.hasOwn(workKinds, r.kind)
+      ? workKinds[r.kind as keyof typeof workKinds]
+      : undefined;
+  const code = r.recovery?.code;
+  const recovery =
+    code !== undefined && Object.hasOwn(operationReconciliationCauses, code)
+      ? operationReconciliationCauses[code as keyof typeof operationReconciliationCauses]
+      : ({ failing_step: "workflow_recovery", cause: "unknown" } as const);
   return {
     ...operation,
+    ...(kind === undefined ? {} : { kind }),
+    ...(r.reconciliation !== null && r.providerObservationStep !== undefined
+      ? { providerObservationStep: r.providerObservationStep }
+      : {}),
     ...(diagnostic === null ? {} : { failureDiagnostic: diagnostic }),
     ...(r.deploymentId === null ? {} : { deploymentId: r.deploymentId }),
     ...(r.blockingOperationId === null ? {} : { blockingOperationId: r.blockingOperationId }),
-    ...(r.reconciliation === null ? {} : { reconciliation: r.reconciliation }),
+    ...(r.reconciliation === null
+      ? {}
+      : {
+          reconciliation: {
+            ...r.reconciliation,
+            ...(r.recovery == null
+              ? {}
+              : { recovery: { ...recovery, can_reconcile: r.recovery.canReconcile } }),
+          },
+        }),
     ...(deployment === null ? {} : { deploymentObservation: deployment }),
   };
 }
@@ -138,7 +193,11 @@ export function createD1ProductOperationReader(
   if (typeof runtime?.readApiProductOperation !== "function")
     throw new Error("product_operation_binding_required");
   return async (organizationId, operationId) => {
-    const raw = await runtime.readApiProductOperation({ organizationId, operationId });
+    const raw = await runtime.readApiProductOperation({
+      organizationId,
+      operationId,
+      includeObservationStep: true,
+    });
     return raw === null ? null : productOperationView(raw, organizationId, operationId);
   };
 }

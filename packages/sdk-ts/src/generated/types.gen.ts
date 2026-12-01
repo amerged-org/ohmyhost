@@ -4,25 +4,263 @@ export type ClientOptions = {
   baseUrl: "https://app.ohmyho.st" | "https://dev.app.ohmyho.st" | (string & {});
 };
 
+export type JobPublishRequest = {
+  source_revision: string;
+  /**
+   * Relative path within the selected source revision.
+   */
+  context_path: string;
+  /**
+   * Relative path within the selected source revision.
+   */
+  dockerfile: string;
+  entrypoint: Array<string>;
+  max_runtime_seconds: number;
+  /**
+   * Integer microcredits. One credit equals 1000000 microcredits.
+   */
+  max_build_credit_micros: string;
+};
+
+export type JobVersionAccepted = {
+  version_id: Ulid;
+  name: string;
+  state: "queued";
+  /**
+   * Integer microcredits. One credit equals 1000000 microcredits.
+   */
+  max_build_credit_micros: string;
+};
+
+export type JobVersionView = {
+  version_id: Ulid;
+  name: string;
+  source_revision: string;
+  max_runtime_seconds: number;
+  region: "eu" | "us";
+  state: "queued" | "building" | "ready" | "failed";
+  charged_micros: string | null;
+};
+
+export type JobQuoteRequest = {
+  version_id: Ulid;
+  input_refs: Array<Ulid>;
+  parameters_ref?: Ulid | null;
+  max_runtime_seconds: number;
+};
+
+export type JobQuoteView = {
+  quote_id: Ulid;
+  version_id: Ulid;
+  rate_card_id: string;
+  /**
+   * Integer microcredits. One credit equals 1000000 microcredits.
+   */
+  max_credit_micros: string;
+  expires_at: string;
+};
+
+export type JobStartRequest = {
+  quote_id: Ulid;
+  /**
+   * Integer microcredits. One credit equals 1000000 microcredits.
+   */
+  max_credit_micros: string;
+};
+
+export type JobRunAccepted = {
+  run_id: Ulid;
+  state: "queued";
+  /**
+   * Integer microcredits. One credit equals 1000000 microcredits.
+   */
+  max_credit_micros: string;
+  status_url: string;
+  next_poll_after_seconds: number;
+};
+
+export type JobRunView = {
+  run_id: Ulid;
+  version_id: Ulid;
+  state:
+    | "queued"
+    | "starting"
+    | "running"
+    | "cancelling"
+    | "succeeded"
+    | "cancelled"
+    | "failed"
+    | "timed_out";
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  cancelled_at: string | null;
+  /**
+   * Integer microcredits. One credit equals 1000000 microcredits.
+   */
+  max_credit_micros: string;
+  charged_micros: string | null;
+  outputs: Array<Ulid>;
+  next_poll_after_seconds: number | null;
+};
+
+export type JobUploadRequest = {
+  kind: "input" | "parameters";
+  size_bytes: number;
+  /**
+   * Lowercase MIME type. Parameters files require application/json and are limited to 65536 bytes.
+   */
+  media_type: string;
+};
+
+export type JobUploadGrant = {
+  file_id: Ulid;
+  url: string;
+  method: "PUT";
+  expires_at: string;
+};
+
+export type JobDownloadGrant = {
+  url: string;
+  method: "GET";
+  expires_at: string;
+};
+
 export type Preview = {
   id: Ulid;
   project_id: Ulid;
   environment: "dev" | "prod";
   status: "cold" | "starting" | "ready" | "sleeping";
   /**
-   * Stable private capability URL without an expiration time.
+   * Private capability URL. It stops working at expires_at; preview_open then creates a new preview with a new URL.
    */
   url: string;
-  source: null | {
-    sequence: number;
-    commit_sha: string;
+  /**
+   * The saved version selected for this preview, or null if there is none.
+   */
+  source: PreviewSource;
+  /**
+   * The version applied to the preview, or null if no version has been applied.
+   */
+  applied_source: PreviewSource;
+  /**
+   * True when the preview is ready and its applied version has the same sequence as the saved version. The database never delays it; the preview shows the app, and saving data works once the app is published.
+   */
+  ready_to_show: boolean;
+  /**
+   * The immutable deadline, 24 hours after the preview was created. Activity, rotation and saves never move it.
+   */
+  expires_at: string;
+  /**
+   * Why the last start attempt failed, or null. A failure of an older saved version is not reported.
+   */
+  failure: PreviewFailure;
+  /**
+   * Seconds before retrying a recoverable start or calling preview_open again while the starter is prepared, or null.
+   */
+  retry_after_seconds: null | number;
+  /**
+   * Retry guidance when the managed starter is still being prepared.
+   */
+  next_step?: string;
+  /**
+   * What the app's database holds, for information only (it never delays ready_to_show), or null until a version has been applied and its database recorded.
+   */
+  data: PreviewData;
+};
+
+export type PreviewData = null | {
+  /**
+   * not_required (the app declares no database), needs_database (declared, the environment has none), migrations_pending (a saved migration file is not applied there, or no finished migration job confirms the applied names and contents) or ready.
+   */
+  state: "not_required" | "needs_database" | "migrations_pending" | "ready";
+  environment: "dev" | "prod";
+  /**
+   * prod when this Dev database is also Prod's, otherwise null.
+   */
+  shares_data_with: null | "prod";
+  /**
+   * The environment sets the user may choose to apply the files in (Dev needs a Paid workspace and a Dev site, otherwise prod only); with more than one environment, call database_migrate once per environment, dev first.
+   */
+  options: Array<Array<"dev" | "prod">>;
+  /**
+   * Saved migration files the environment's database does not hold yet.
+   */
+  pending_files: Array<string>;
+};
+
+export type PreviewFailure = null | {
+  code:
+    | "source_migration_filename_noncanonical"
+    | "source_refused"
+    | "source_configuration_missing"
+    | "source_unavailable"
+    | "admission_credits"
+    | "admission_scope"
+    | "startup_install_failed"
+    | "startup_server_not_ready"
+    | "startup_server_exited"
+    | "startup_failed"
+    | "backup_recovery"
+    | "containment"
+    | "native_auth_launch_unavailable"
+    | "native_preparing"
+    | "paid_plan_required";
+  retryable: boolean;
+  next_step: string;
+  /**
+   * The refused migration files, or the refused rule and file.
+   */
+  detail?: {
+    paths?: Array<string>;
+    rule?: string;
+    path?: string;
   };
+};
+
+export type PreviewSource = null | {
+  sequence: number;
+  commit_sha: string;
 };
 
 export type ConnectionBegin = {
   provider: "make";
   project_id?: Ulid;
   environment_id?: Ulid;
+};
+
+export type MakeCredentialRequestCreate = {
+  provider_organization_id: number;
+  team_id: number;
+  selections: Array<MakeCredentialSelection>;
+};
+
+export type MakeCredentialSelection = unknown & {
+  /**
+   * A Make standard app identifier.
+   */
+  app_name: string;
+  app_version: number;
+  module_ids?: Array<string>;
+  endpoint_names?: Array<string>;
+};
+
+export type MakeCredentialRequestResult = {
+  state: "created" | "running" | "uncertain" | "reconnect_required";
+  request_id?: string;
+  provider_status?: string;
+  /**
+   * Private Make link available only on create or replay.
+   */
+  authorization_url?: string;
+  expires_at?: string | null;
+};
+
+export type MakeCredentialRequestStatus = {
+  state: "created" | "running" | "uncertain" | "reconnect_required";
+  request_id?: string;
+  provider_status?: string;
+  expires_at?: string | null;
 };
 
 export type MakeActionBindingRequest = {
@@ -158,6 +396,24 @@ export type ConnectionDiscovery = {
   organizations: Array<ConnectionDiscoveryItem>;
   teams: Array<ConnectionDiscoveryItem>;
   connections: Array<ConnectionDiscoveryItem>;
+};
+
+export type NativeAuthNotSetUp = {
+  status: "not_set_up";
+  readiness: {
+    plan: "done" | "missing";
+    project_approval: "done" | "missing";
+    sender_domain: "done" | "missing";
+    app_identity: "done" | "missing";
+  };
+};
+
+/**
+ * The caller can view the scope and the requested resource has no configuration yet.
+ */
+export type ResourceNotSetUp = {
+  status: "not_set_up";
+  next_step: string;
 };
 
 export type NativeAuthConfiguration = {
@@ -640,12 +896,16 @@ export type CreateCloudflareDnsAuthorizationRequest = {
 };
 
 /**
- * Short-lived credential-free redirect information for one Cloudflare OAuth authorization.
+ * Private browser link for one Cloudflare OAuth authorization. Project DNS uses an ohmyho.st confirmation link. Application identity and workspace sender DNS use direct Cloudflare links with the initiating portal session.
  */
 export type CloudflareDnsAuthorization = {
   authorization_id: Ulid;
   authorization_url: string;
   expires_at: string;
+  /**
+   * Present for project confirmation links. Tell the DNS admin this code through a channel they trust.
+   */
+  verification_code?: string;
 };
 
 /**
@@ -716,6 +976,38 @@ export type PutEnvironmentSecretRequest = {
    * Write-only plaintext value. It is encrypted before persistence and never returned.
    */
   value: string;
+};
+
+export type CreateSecretInputRequest = {
+  /**
+   * The secret names the form asks for, each with its own masked field.
+   */
+  names: Array<string>;
+};
+
+export type SecretInputRequest = {
+  request_id: string;
+  /**
+   * The protected form link. It is a capability; hand it only to the person who enters the values.
+   */
+  url: string;
+  expires_at: string;
+};
+
+export type SecretInputRequestStatus = {
+  request_id: string;
+  /**
+   * pending: not saved yet, or saving now. expired: the link ran out unused. saved: every name was saved. incomplete: at least one name failed or could not be confirmed.
+   */
+  state: "pending" | "expired" | "saved" | "incomplete";
+  expires_at: string;
+  /**
+   * Present once the form was submitted or expired; a name that was never written is unconfirmed.
+   */
+  secrets?: Array<{
+    name: string;
+    state: "saved" | "failed" | "unconfirmed";
+  }>;
 };
 
 /**
@@ -884,6 +1176,14 @@ export type ProjectSourceResponse =
   | ManagedProjectSource;
 
 export type GithubProjectSource = {
+  /**
+   * Usual preparation time on a pending source read.
+   */
+  usual_duration_seconds?: 60;
+  /**
+   * Pending source guidance on polling the original initialization.
+   */
+  next_step?: string;
   provider: "github";
   installation_id: string;
   repository_full_name: string;
@@ -894,6 +1194,14 @@ export type GithubProjectSource = {
 };
 
 export type GithubSourceBinding = {
+  /**
+   * Usual preparation time on a pending source read.
+   */
+  usual_duration_seconds?: 60;
+  /**
+   * Pending source guidance on polling the original initialization.
+   */
+  next_step?: string;
   source_connection_id: Ulid;
   source_generation: number;
   provider: "github";
@@ -930,6 +1238,14 @@ export type SourceManifestFile = {
 export type SourceManifest = Array<SourceManifestFile>;
 
 export type ManagedProjectSource = {
+  /**
+   * Usual preparation time on a pending source read.
+   */
+  usual_duration_seconds?: 60;
+  /**
+   * Pending source guidance on polling the original initialization.
+   */
+  next_step?: string;
   /**
    * Actual source initialization child operation, when one exists; present only while pending or failed.
    */
@@ -1072,6 +1388,9 @@ export type DeploymentDiagnostic = {
   code: string;
   message: string;
   exception_class?: string;
+  /**
+   * The diagnostic may identify a file without a line or column. Unavailable coordinates are omitted.
+   */
   file?: string;
   line?: number;
   column?: number;
@@ -1080,7 +1399,7 @@ export type DeploymentDiagnostic = {
   trace_id?: string;
   duration_ms?: number;
   /**
-   * The customer's own output with control characters removed before storage: on BUILD_FAILED the tail of the install/build output (newest lines last), on HEALTH_CHECK_FAILED the head of the body the health check was answered with (at most 4096 characters, never a header). A running application holds its environment's secrets and this answer is not scanned for them, so, like a query of the project's database, a HEALTH_CHECK_FAILED excerpt is returned only to an owner of the project; never answer a health check with a secret.
+   * Diagnostic output with control characters removed before storage. On BUILD_FAILED this is the tail of the install/build log (newest lines last), which may include a platform packaging diagnostic. On HEALTH_CHECK_FAILED this is the head of the body the health check was answered with (at most 4096 characters, never a header). A running application holds its environment's secrets and this answer is not scanned for them, so, like a query of the project's database, a HEALTH_CHECK_FAILED excerpt is returned only to an owner of the project; never answer a health check with a secret.
    */
   excerpt?: string;
   /**
@@ -1088,7 +1407,7 @@ export type DeploymentDiagnostic = {
    */
   excerpt_truncated?: boolean;
   /**
-   * The HTTP status the health check was answered with; present only on HEALTH_CHECK_FAILED. The probe is a cookieless GET of route that follows no redirect, so a 3xx is unhealthy too.
+   * The HTTP status returned on HEALTH_CHECK_FAILED (100-599; cookieless GET without redirects, so 3xx is unhealthy too) or on RUNTIME_FAILED / RUNTIME_EXCEPTION (500-599 from the shared customer gateway).
    */
   status_code?: number;
   occurred_at: string;
@@ -1122,6 +1441,9 @@ export type ProjectDatabaseWriteReceipt = {
 
 export type ProjectDatabaseQueryRequest = {
   environment: "dev" | "prod";
+  /**
+   * One SELECT or WITH statement in any letter case, at most 4,096 bytes, without a trailing semicolon, because it runs as a subquery.
+   */
   statement: string;
   parameters: Array<string | number | boolean | null>;
 };
@@ -1624,6 +1946,14 @@ export type DeploymentPlan = {
    * Server-derived project-isolated public deployment URL; clients cannot select its gateway host or target Worker.
    */
   route: string;
+  /**
+   * How to publish the planned live site and verify the returned URL.
+   */
+  next_step?: string;
+  /**
+   * User-facing guidance that includes the planned live site URL.
+   */
+  say_to_user?: string;
   resource_effects: Array<string>;
   limits: Array<string>;
   estimated_cost: CostEstimate;
@@ -1670,6 +2000,14 @@ export type Deployment = {
    * Project-isolated public gateway URL for the observed deployment.
    */
   url?: string;
+  /**
+   * How to verify the active live site at its public URL.
+   */
+  next_step?: string;
+  /**
+   * User-facing guidance that includes the active live site URL.
+   */
+  say_to_user?: string;
   created_at: string;
   updated_at: string;
 };
@@ -1799,14 +2137,17 @@ export type FeedbackUpdate = {
  */
 export type CreateProjectRequest = {
   /**
-   * Set false to create only Prod; Dev can be added later. Omission preserves existing Dev and Prod creation behavior.
+   * Defaults to false on Free and true on Paid. Set false to create only Prod. Explicitly requesting Dev requires Paid.
    */
   include_development_environment?: boolean;
   source?: {
     provider: "managed";
     template: "vite-react" | "empty";
   };
-  organization_id: Ulid;
+  /**
+   * Workspace to create in. Omit when the caller has exactly one visible workspace.
+   */
+  organization_id?: Ulid;
   data_mode?: ProjectDataMode;
   dev_access_mode?: "protected" | "public";
   region?: HostingRegion;
@@ -1879,6 +2220,11 @@ export type OrganizationAccount = {
  * Customer-visible current account and credential organization scope for authenticated agent clients.
  */
 export type CurrentIdentity = {
+  /**
+   * First-app guidance when the caller can read projects and has none in scope.
+   */
+  next_step?: string;
+  say_to_user?: string;
   actor_id: string;
   /**
    * Email of the current user or user API-key owner; null for machine-to-machine credentials.
@@ -1886,7 +2232,7 @@ export type CurrentIdentity = {
   email: string | null;
   organization_ids: Array<Ulid>;
   /**
-   * Current names for exactly the organization_ids scope, in the same order.
+   * Current names for exactly the organization_ids scope, in the same order, plus effective plan and available credits where the caller can read the workspace account.
    */
   organizations: Array<{
     id: Ulid;
@@ -1894,6 +2240,11 @@ export type CurrentIdentity = {
      * Current organization display name without surrounding whitespace or ASCII control characters.
      */
     name: string;
+    plan?: "free" | "paid";
+    /**
+     * Available credits in millionths, after open reservations.
+     */
+    remaining_credits_micros?: string;
   }>;
 };
 
@@ -1908,6 +2259,11 @@ export type Project = {
 };
 
 export type ProjectPage = {
+  /**
+   * First-app guidance on an empty initial page.
+   */
+  next_step?: string;
+  say_to_user?: string;
   items: Array<Project>;
   next_cursor?: string | null;
 };
@@ -1963,6 +2319,14 @@ export type ProjectStatus = {
   head_deployment: Deployment | null;
   dev_url: string | null;
   prod_url: string | null;
+  /**
+   * Deterministic Dev gateway address this project will receive once deployed, or null when the project has no Dev environment.
+   */
+  expected_dev_url?: string | null;
+  /**
+   * Deterministic Prod gateway address this project will receive once deployed.
+   */
+  expected_prod_url?: string | null;
   latest_operation: Operation | null;
   cleanup_state: "not_started" | "pending" | "completed" | "reconciliation_required";
 };
@@ -2002,17 +2366,24 @@ export type ProblemDetails = {
     | "development_environment_exists"
     | "development_environment_missing"
     | "source_generation_conflict"
+    | "source_switch_unsupported"
     | "source_commit_conflict"
     | "source_upload_conflict"
     | "source_upload_expired"
     | "source_scope_unavailable"
     | "source_snapshot_invalid"
     | "source_snapshot_too_large"
+    | "job_request_conflict"
     | "preview_version_conflict"
     | "production_deployment_required"
     | "framework_conversion_required"
+    | "source_syntax_error"
     | "repository_configuration_missing"
     | "migration_filename_noncanonical"
+    | "database_migrate_no_files"
+    | "database_migrate_files_invalid"
+    | "database_migrate_paid_required"
+    | "database_migrate_publication_required"
     | "environment_secret_mutation_blocked"
     | "workers_runtime_incompatible"
     | "project_handle_invalid"
@@ -2043,6 +2414,7 @@ export type ProblemDetails = {
     | "database_watch_conflict"
     | "database_table_conflict"
     | "database_table_limit"
+    | "database_not_set_up"
     | "compute_change_pending"
     | "compute_change_conflict"
     | "billing_purchase_conflict"
@@ -2061,8 +2433,14 @@ export type ProblemDetails = {
     | "api_key_permissions_unavailable"
     | "reconciliation_exhausted"
     | "reconciliation_not_pending"
+    | "reconciliation_required"
     | "service_unavailable"
     | "source_commit_not_found"
+    | "deployment_source_not_ready"
+    | "deployment_source_changed"
+    | "github_source_access_denied"
+    | "source_archive_too_large"
+    | "source_archive_unsupported"
     | "domain_hostname_taken"
     | "domain_ownership_required"
     | "domain_dns_conflict"
@@ -2087,10 +2465,46 @@ export type ProblemDetails = {
   request_id: string;
   retryable: boolean;
   /**
-   * Optional machine-readable retry delay for a rate limit, matching Retry-After.
+   * Retry delay for rate limits and temporary read failures, matching Retry-After.
    */
   retry_after_seconds?: number;
   suggested_action: string;
+  /**
+   * Schema-defined field paths for invalid_request, when validation identifies them.
+   */
+  invalid_fields?: Array<string>;
+  /**
+   * Visible workspace IDs and names when project creation cannot infer organization_id. Empty when none are visible.
+   */
+  workspace_choices?: Array<Organization>;
+  configuration_diagnostic?: RepositoryConfigurationDiagnostic;
+  /**
+   * Complete example ohmyhost.yaml for the detected framework and package manager.
+   */
+  valid_example?: string;
+};
+
+/**
+ * Bounded field facts for a schema-invalid repository-root ohmyhost.yaml.
+ */
+export type RepositoryConfigurationDiagnostic = {
+  code: "repository_configuration_invalid";
+  path: "ohmyhost.yaml";
+  fields: Array<{
+    /**
+     * JSON Pointer to the field or the object containing an unexpected field. "$" refers to the document.
+     */
+    path: string;
+    /**
+     * Expected value, type or constraint from the configuration rules.
+     */
+    expected: string;
+  }>;
+  example: null | {
+    framework: "astro" | "functions" | "nextjs" | "tanstack-start" | "vite-static";
+    package_manager: "bun" | "npm" | "pnpm" | "yarn";
+    runtime: "edge" | "functions" | "static";
+  };
 };
 
 /**
@@ -2102,12 +2516,25 @@ export type ProjectCreateOperation = {
   created_at: string;
   updated_at: string;
   project_id: Ulid;
+  /**
+   * How to show a managed starter with preview_open or continue setting up source.
+   */
+  next_step?: string;
+  say_to_user?: string;
 };
 
 /**
  * Durable record returned for an accepted asynchronous mutation. Optional reconciliation is a current observation for queued/running work, separate from immutable terminal state. A completed reconciliation attempt alone does not mean the operation succeeded.
  */
 export type Operation = {
+  /**
+   * How to verify a successful Prod deployment at its public URL, when applicable.
+   */
+  next_step?: string;
+  /**
+   * User-facing guidance that includes the public URL of a successful Prod deployment.
+   */
+  say_to_user?: string;
   /**
    * The active operation holding this queued operation's project mutation claim.
    */
@@ -2126,6 +2553,38 @@ export type Operation = {
   error?: OperationFailure;
   progress?: OperationDeploymentProgress;
   reconciliation?: OperationReconciliation;
+  work?: OperationWork;
+};
+
+/**
+ * Current work on an operation status read. Usual duration is an estimate in seconds.
+ */
+export type OperationWork = {
+  kind:
+    | "project_create"
+    | "development_environment_add"
+    | "project_handle_change"
+    | "deployment"
+    | "deployment_promotion"
+    | "deployment_rollback"
+    | "source_link"
+    | "source_initialize"
+    | "source_save"
+    | "project_delete"
+    | "project_data_change"
+    | "database_compute_change"
+    | "database_migration"
+    | "database_write"
+    | "project_recovery"
+    | "other";
+  /**
+   * During provider verification the last recorded check can be verifying_source, verifying_build, verifying_database, verifying_runtime_secrets, verifying_storage, verifying_gateway or verifying_app_runtime. Historical work without a recorded phase carries the general recovery step.
+   */
+  step: string;
+  age_seconds: number;
+  usual_duration_seconds: number;
+  wait_reason?: string;
+  next_step?: string;
 };
 
 /**
@@ -2195,6 +2654,13 @@ export type OperationReconciliation = {
   attempt_id: Ulid | null;
   observed_at: string;
   suggested_action: string;
+  code?: "reconciliation_required";
+  failing_step?: "provider_verification" | "workflow_execution" | "dispatch" | "workflow_recovery";
+  cause?: "provider_observation_uncertain" | "workflow_ended" | "delivery_unconfirmed" | "unknown";
+  /**
+   * The recorded recovery budget allows one attempt. This does not guarantee recovery will succeed.
+   */
+  can_reconcile?: boolean;
 };
 
 /**
@@ -2306,10 +2772,14 @@ export type ProjectExportArchive = {
 };
 
 export type OperationFailure = {
+  /**
+   * Safe reason and file metadata for database_migration_failed and database_migrate_failed when recorded.
+   */
   migration?: MigrationFailureDiagnostic;
   code:
     | "operation_failed"
     | "operation_abandoned"
+    | "native_auth_launch_unavailable"
     | "authorization_changed"
     | "source_commit_conflict"
     | "source_snapshot_invalid"
@@ -2330,6 +2800,8 @@ export type OperationFailure = {
     | "database_compute_plan_changed"
     | "database_compute_rejected"
     | "database_migration_failed"
+    | "database_migrate_failed"
+    | "database_migrate_unavailable"
     | "insufficient_organization_credits"
     | "project_budget_exceeded"
     | "paid_plan_required"
@@ -2452,6 +2924,14 @@ export type DeploymentPlanWritable = {
    * Server-derived project-isolated public deployment URL; clients cannot select its gateway host or target Worker.
    */
   route: string;
+  /**
+   * How to publish the planned live site and verify the returned URL.
+   */
+  next_step?: string;
+  /**
+   * User-facing guidance that includes the planned live site URL.
+   */
+  say_to_user?: string;
   resource_effects: Array<string>;
   limits: Array<string>;
   estimated_cost: CostEstimate;
@@ -2621,6 +3101,580 @@ export type ProjectFilter = Ulid;
  * Restricts the page to one visible operation.
  */
 export type OperationFilter = Ulid;
+
+export type PublishContainerJobVersionData = {
+  body: JobPublishRequest;
+  headers: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+    /**
+     * Identifies one mutation and its canonical request payload.
+     */
+    "Idempotency-Key": string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+    name: string;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions";
+};
+
+export type PublishContainerJobVersionErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type PublishContainerJobVersionError =
+  PublishContainerJobVersionErrors[keyof PublishContainerJobVersionErrors];
+
+export type PublishContainerJobVersionResponses = {
+  /**
+   * Publish a finite job version.
+   */
+  202: JobVersionAccepted;
+};
+
+export type PublishContainerJobVersionResponse =
+  PublishContainerJobVersionResponses[keyof PublishContainerJobVersionResponses];
+
+export type GetContainerJobVersionData = {
+  body?: never;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+    name: string;
+    version_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-definitions/{name}/versions/{version_id}";
+};
+
+export type GetContainerJobVersionErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type GetContainerJobVersionError =
+  GetContainerJobVersionErrors[keyof GetContainerJobVersionErrors];
+
+export type GetContainerJobVersionResponses = {
+  /**
+   * Read a finite job version.
+   */
+  200: JobVersionView;
+};
+
+export type GetContainerJobVersionResponse =
+  GetContainerJobVersionResponses[keyof GetContainerJobVersionResponses];
+
+export type QuoteContainerJobRunData = {
+  body: JobQuoteRequest;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-quotes";
+};
+
+export type QuoteContainerJobRunErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type QuoteContainerJobRunError =
+  QuoteContainerJobRunErrors[keyof QuoteContainerJobRunErrors];
+
+export type QuoteContainerJobRunResponses = {
+  /**
+   * Quote a finite job run.
+   */
+  200: JobQuoteView;
+};
+
+export type QuoteContainerJobRunResponse =
+  QuoteContainerJobRunResponses[keyof QuoteContainerJobRunResponses];
+
+export type StartContainerJobRunData = {
+  body: JobStartRequest;
+  headers: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+    /**
+     * Identifies one mutation and its canonical request payload.
+     */
+    "Idempotency-Key": string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs";
+};
+
+export type StartContainerJobRunErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type StartContainerJobRunError =
+  StartContainerJobRunErrors[keyof StartContainerJobRunErrors];
+
+export type StartContainerJobRunResponses = {
+  /**
+   * Start a finite job run.
+   */
+  202: JobRunAccepted;
+};
+
+export type StartContainerJobRunResponse =
+  StartContainerJobRunResponses[keyof StartContainerJobRunResponses];
+
+export type GetContainerJobRunData = {
+  body?: never;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+    run_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}";
+};
+
+export type GetContainerJobRunErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type GetContainerJobRunError = GetContainerJobRunErrors[keyof GetContainerJobRunErrors];
+
+export type GetContainerJobRunResponses = {
+  /**
+   * Read a finite job run.
+   */
+  200: JobRunView;
+};
+
+export type GetContainerJobRunResponse =
+  GetContainerJobRunResponses[keyof GetContainerJobRunResponses];
+
+export type CancelContainerJobRunData = {
+  body?: never;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+    run_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/cancel";
+};
+
+export type CancelContainerJobRunErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type CancelContainerJobRunError =
+  CancelContainerJobRunErrors[keyof CancelContainerJobRunErrors];
+
+export type CancelContainerJobRunResponses = {
+  /**
+   * Cancel a finite job run.
+   */
+  200: JobRunView;
+};
+
+export type CancelContainerJobRunResponse =
+  CancelContainerJobRunResponses[keyof CancelContainerJobRunResponses];
+
+export type CreateContainerJobUploadData = {
+  body: JobUploadRequest;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-inputs";
+};
+
+export type CreateContainerJobUploadErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type CreateContainerJobUploadError =
+  CreateContainerJobUploadErrors[keyof CreateContainerJobUploadErrors];
+
+export type CreateContainerJobUploadResponses = {
+  /**
+   * Request a private job input upload.
+   */
+  201: JobUploadGrant;
+};
+
+export type CreateContainerJobUploadResponse =
+  CreateContainerJobUploadResponses[keyof CreateContainerJobUploadResponses];
+
+export type CreateContainerJobDownloadData = {
+  body?: never;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+    run_id: Ulid;
+    file_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/job-runs/{run_id}/outputs/{file_id}/download";
+};
+
+export type CreateContainerJobDownloadErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type CreateContainerJobDownloadError =
+  CreateContainerJobDownloadErrors[keyof CreateContainerJobDownloadErrors];
+
+export type CreateContainerJobDownloadResponses = {
+  /**
+   * Request a private job result download.
+   */
+  200: JobDownloadGrant;
+};
+
+export type CreateContainerJobDownloadResponse =
+  CreateContainerJobDownloadResponses[keyof CreateContainerJobDownloadResponses];
 
 export type StopProjectPreviewData = {
   body?: never;
@@ -3147,6 +4201,119 @@ export type DiscoverConnectionResponses = {
 export type DiscoverConnectionResponse =
   DiscoverConnectionResponses[keyof DiscoverConnectionResponses];
 
+export type CreateMakeCredentialRequestData = {
+  body: MakeCredentialRequestCreate;
+  headers: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+    /**
+     * Identifies one mutation and its canonical request payload; only letters, digits and the characters . _ : - are accepted.
+     */
+    "Idempotency-Key": string;
+  };
+  path: {
+    organization_id: Ulid;
+    grant_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests";
+};
+
+export type CreateMakeCredentialRequestErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type CreateMakeCredentialRequestError =
+  CreateMakeCredentialRequestErrors[keyof CreateMakeCredentialRequestErrors];
+
+export type CreateMakeCredentialRequestResponses = {
+  /**
+   * Credential Request result and its private Make link when available.
+   */
+  200: MakeCredentialRequestResult;
+};
+
+export type CreateMakeCredentialRequestResponse =
+  CreateMakeCredentialRequestResponses[keyof CreateMakeCredentialRequestResponses];
+
+export type GetMakeCredentialRequestData = {
+  body?: never;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    organization_id: Ulid;
+    grant_id: Ulid;
+    request_id: string;
+  };
+  query?: never;
+  url: "/v1/organizations/{organization_id}/connections/{grant_id}/credential-requests/{request_id}";
+};
+
+export type GetMakeCredentialRequestErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type GetMakeCredentialRequestError =
+  GetMakeCredentialRequestErrors[keyof GetMakeCredentialRequestErrors];
+
+export type GetMakeCredentialRequestResponses = {
+  /**
+   * Current Credential Request status.
+   */
+  200: MakeCredentialRequestStatus;
+};
+
+export type GetMakeCredentialRequestResponse =
+  GetMakeCredentialRequestResponses[keyof GetMakeCredentialRequestResponses];
+
 export type CreateMakeActionBindingData = {
   body: MakeActionBindingRequest;
   headers: {
@@ -3439,7 +4606,7 @@ export type GetNativeAuthConfigurationResponses = {
   /**
    * Current authorized resource.
    */
-  200: NativeAuthConfiguration;
+  200: NativeAuthConfiguration | NativeAuthNotSetUp;
 };
 
 export type GetNativeAuthConfigurationResponse =
@@ -4845,7 +6012,7 @@ export type GetProjectMailDomainBindingResponses = {
   /**
    * Authorized exact resource result.
    */
-  200: ProjectMailDomainBinding;
+  200: ProjectMailDomainBinding | ResourceNotSetUp;
 };
 
 export type GetProjectMailDomainBindingResponse =
@@ -5043,7 +6210,7 @@ export type GetApplicationDomainIdentityResponses = {
   /**
    * Authorized exact resource result.
    */
-  200: ApplicationDomainIdentity;
+  200: ApplicationDomainIdentity | ResourceNotSetUp;
 };
 
 export type GetApplicationDomainIdentityResponse =
@@ -6124,6 +7291,44 @@ export type ListUserApiKeysResponse = ListUserApiKeysResponses[keyof ListUserApi
 export type CreateUserApiKeyData = {
   body: {
     name: string;
+    /**
+     * Optional non-empty subset of grantable product permissions to narrow this token (for example `["runtime:use"]` for local development against Dev). Omit to grant the default user-token set. `api-keys:manage` is never grantable.
+     */
+    permissions?: Array<
+      | "feedback:create"
+      | "credits:read"
+      | "billing:manage"
+      | "projects:create"
+      | "projects:read"
+      | "projects:write"
+      | "projects:dev-access"
+      | "projects:rollback-plan"
+      | "projects:rollback"
+      | "projects:promote-plan"
+      | "projects:promote"
+      | "projects:delete-plan"
+      | "projects:delete"
+      | "sources:link"
+      | "sources:read"
+      | "deployments:plan"
+      | "deployments:create"
+      | "deployments:read"
+      | "operations:read"
+      | "operations:reconcile"
+      | "logs:read"
+      | "integrations:read"
+      | "integrations:manage"
+      | "auth:read"
+      | "auth:manage"
+      | "secrets:read"
+      | "secrets:write"
+      | "secrets:delete"
+      | "audit:read"
+      | "mail-domains:read"
+      | "mail-domains:use"
+      | "mail-domains:admin"
+      | "runtime:use"
+    >;
   };
   headers: {
     /**
@@ -6421,7 +7626,7 @@ export type CompleteCloudflareDnsAuthorizationErrors = {
    */
   400: ProblemDetails;
   /**
-   * The request failed.
+   * The authorization could not complete. Follow the recovery instructions.
    */
   409: ProblemDetails;
   /**
@@ -7385,15 +8590,15 @@ export type ListProjectsResponse = ListProjectsResponses[keyof ListProjectsRespo
 
 export type CreateProjectData = {
   body: CreateProjectRequest;
-  headers: {
+  headers?: {
     /**
      * Optional caller-provided correlation identifier.
      */
     "X-Request-Id"?: string;
     /**
-     * Identifies one mutation and its canonical request payload.
+     * Omit to use a new server-generated key per request. A retry without a key may create a second project.
      */
-    "Idempotency-Key": string;
+    "Idempotency-Key"?: string;
   };
   path?: never;
   query?: never;
@@ -7409,6 +8614,10 @@ export type CreateProjectErrors = {
    * The request failed.
    */
   401: ProblemDetails;
+  /**
+   * A Free workspace cannot create a Dev environment. The problem code is paid_plan_required.
+   */
+  402: ProblemDetails;
   /**
    * The request failed.
    */
@@ -7719,6 +8928,10 @@ export type AddProjectDevelopmentEnvironmentErrors = {
    * The request failed.
    */
   401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  402: ProblemDetails;
   /**
    * The request failed.
    */
@@ -9351,7 +10564,7 @@ export type CreateCloudflareDnsAuthorizationError =
 
 export type CreateCloudflareDnsAuthorizationResponses = {
   /**
-   * A short-lived Cloudflare authorization URL.
+   * A private 24-hour ohmyho.st confirmation link and verification code for the DNS administrator.
    */
   201: CloudflareDnsAuthorization;
 };
@@ -10199,6 +11412,77 @@ export type StreamDeploymentLogsResponses = {
 export type StreamDeploymentLogsResponse =
   StreamDeploymentLogsResponses[keyof StreamDeploymentLogsResponses];
 
+export type MigrateDatabaseData = {
+  body: {
+    environment: "dev" | "prod";
+    /**
+     * The saved version whose migration files are applied.
+     */
+    commit_sha: string;
+    confirm: true;
+  };
+  headers: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+    /**
+     * Identifies one mutation and its canonical request payload.
+     */
+    "Idempotency-Key": string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/database/migrations";
+};
+
+export type MigrateDatabaseErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  403: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type MigrateDatabaseError = MigrateDatabaseErrors[keyof MigrateDatabaseErrors];
+
+export type MigrateDatabaseResponses = {
+  /**
+   * The mutation was accepted for asynchronous processing.
+   */
+  202: Operation;
+};
+
+export type MigrateDatabaseResponse = MigrateDatabaseResponses[keyof MigrateDatabaseResponses];
+
 export type GetDatabaseComputeData = {
   body?: never;
   headers?: {
@@ -10248,7 +11532,7 @@ export type GetDatabaseComputeResponses = {
   /**
    * Fresh, tenant-scoped compute observation.
    */
-  200: DatabaseCompute;
+  200: DatabaseCompute | ResourceNotSetUp;
 };
 
 export type GetDatabaseComputeResponse =
@@ -10430,6 +11714,10 @@ export type QueryProjectDatabaseErrors = {
    * The resource does not exist or is not visible to the authenticated principal.
    */
   404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  409: ProblemDetails;
   /**
    * The request failed.
    */
@@ -11771,7 +13059,7 @@ export type GetProjectDatabaseScheduleResponses = {
   /**
    * The database schedule.
    */
-  200: DatabaseSchedule;
+  200: DatabaseSchedule | ResourceNotSetUp;
 };
 
 export type GetProjectDatabaseScheduleResponse =
@@ -12697,6 +13985,138 @@ export type RotateEnvironmentSecretResponses = {
 export type RotateEnvironmentSecretResponse =
   RotateEnvironmentSecretResponses[keyof RotateEnvironmentSecretResponses];
 
+export type CreateSecretInputRequestData = {
+  body: CreateSecretInputRequest;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests";
+};
+
+export type CreateSecretInputRequestErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  403: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  413: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type CreateSecretInputRequestError =
+  CreateSecretInputRequestErrors[keyof CreateSecretInputRequestErrors];
+
+export type CreateSecretInputRequestResponses = {
+  /**
+   * The form link, its request ID and its expiry. The link is a capability, so show it only to the person who enters the values.
+   */
+  201: SecretInputRequest;
+};
+
+export type CreateSecretInputRequestResponse =
+  CreateSecretInputRequestResponses[keyof CreateSecretInputRequestResponses];
+
+export type GetSecretInputRequestData = {
+  body?: never;
+  headers?: {
+    /**
+     * Optional caller-provided correlation identifier.
+     */
+    "X-Request-Id"?: string;
+  };
+  path: {
+    /**
+     * Project identifier.
+     */
+    project_id: Ulid;
+    /**
+     * Environment identifier.
+     */
+    environment_id: Ulid;
+    /**
+     * The request ID that the creation answered.
+     */
+    request_id: string;
+  };
+  query?: never;
+  url: "/v1/projects/{project_id}/environments/{environment_id}/secret-input-requests/{request_id}";
+};
+
+export type GetSecretInputRequestErrors = {
+  /**
+   * The request failed.
+   */
+  400: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  401: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  403: ProblemDetails;
+  /**
+   * The resource does not exist or is not visible to the authenticated principal.
+   */
+  404: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  429: ProblemDetails;
+  /**
+   * The request failed.
+   */
+  503: ProblemDetails;
+};
+
+export type GetSecretInputRequestError =
+  GetSecretInputRequestErrors[keyof GetSecretInputRequestErrors];
+
+export type GetSecretInputRequestResponses = {
+  /**
+   * The current outcome of the form.
+   */
+  200: SecretInputRequestStatus;
+};
+
+export type GetSecretInputRequestResponse =
+  GetSecretInputRequestResponses[keyof GetSecretInputRequestResponses];
+
 export type GetOperationData = {
   body?: never;
   headers?: {
@@ -12746,7 +14166,7 @@ export type GetOperationError = GetOperationErrors[keyof GetOperationErrors];
 
 export type GetOperationResponses = {
   /**
-   * The durable operation and its current state.
+   * The durable operation and its current work. During provider verification, work.step identifies the last recorded check when available, and reconciliation.observed_at dates the observation.
    */
   200: Operation;
 };

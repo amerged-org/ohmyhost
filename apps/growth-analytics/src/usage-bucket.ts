@@ -16,7 +16,7 @@ export async function readUsageArchive(
   const object = await bucket.get(key);
   if (!object) return null;
   if (object.size > maxBytes) {
-    await object.body.cancel();
+    await object.body.cancel().catch(() => undefined);
     return null;
   }
   const reader = object.body.getReader();
@@ -44,5 +44,9 @@ export async function readUsageArchive(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
 }

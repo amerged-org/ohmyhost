@@ -1,12 +1,14 @@
+import { CLOUDFLARE_DNS_OAUTH_SCOPES } from "@ohmyhost/contracts/platform-origins";
+
 const API_ORIGIN = "https://api.cloudflare.com/client/v4";
 const AUTHORIZATION_ENDPOINT = "https://dash.cloudflare.com/oauth2/auth";
 const TOKEN_ENDPOINT = "https://dash.cloudflare.com/oauth2/token";
 const REVOCATION_ENDPOINT = "https://dash.cloudflare.com/oauth2/revoke";
 const REQUIRED_SCOPES = Object.freeze(["dns.write", "zone.read"] as const);
-const AUTHORIZATION_SCOPES = Object.freeze([...REQUIRED_SCOPES, "offline_access"] as const);
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 const MAXIMUM_PAGES = 100;
 const PAGE_SIZE = 50;
+const S256_VALUE = /^[A-Za-z0-9_-]{43}$/u;
 const DOMAIN_PATTERN = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const DNS_NAME_PATTERN = /^(?=.{1,253}$)([a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z]{2,63}$/u;
 const ID_PATTERN = /^[a-f0-9]{32}$/u;
@@ -17,6 +19,7 @@ export interface CloudflareOAuthAuthorizationInput {
   readonly clientId: string;
   readonly redirectUri: string;
   readonly state: string;
+  readonly codeChallenge?: string;
 }
 
 export interface CloudflareCustomerDnsProviderConfig {
@@ -271,7 +274,8 @@ export function createCloudflareCustomerAuthorizationUrl(
     typeof input?.state !== "string" ||
     input.state.length < 32 ||
     input.state.length > 256 ||
-    !/^[A-Za-z0-9._~-]+$/u.test(input.state)
+    !/^[A-Za-z0-9._~-]+$/u.test(input.state) ||
+    (input.codeChallenge !== undefined && !S256_VALUE.test(input.codeChallenge))
   ) {
     throw new TypeError("Cloudflare OAuth authorization input is invalid");
   }
@@ -280,8 +284,11 @@ export function createCloudflareCustomerAuthorizationUrl(
     client_id: input.clientId,
     redirect_uri: input.redirectUri,
     response_type: "code",
-    scope: AUTHORIZATION_SCOPES.join(" "),
+    scope: CLOUDFLARE_DNS_OAUTH_SCOPES.join(" "),
     state: input.state,
+    ...(input.codeChallenge === undefined
+      ? {}
+      : { code_challenge: input.codeChallenge, code_challenge_method: "S256" }),
   }).toString();
   return url.toString();
 }
@@ -304,8 +311,14 @@ export class CloudflareCustomerDnsProvider {
 
   public async exchangeAuthorizationCode(
     code: string,
+    codeVerifier?: string,
   ): Promise<CloudflareCustomerOAuthTokenReceipt> {
-    if (typeof code !== "string" || code.length < 8 || code.length > 2_048) {
+    if (
+      typeof code !== "string" ||
+      code.length < 8 ||
+      code.length > 2_048 ||
+      (codeVerifier !== undefined && !S256_VALUE.test(codeVerifier))
+    ) {
       throw new TypeError("Cloudflare OAuth authorization code is invalid");
     }
     return this.requestToken(
@@ -313,6 +326,7 @@ export class CloudflareCustomerDnsProvider {
         code,
         grant_type: "authorization_code",
         redirect_uri: this.config.redirectUri,
+        ...(codeVerifier === undefined ? {} : { code_verifier: codeVerifier }),
       }),
     );
   }
@@ -1339,7 +1353,7 @@ function validTokenScopes(value: unknown): boolean {
   const unique = new Set(scopes);
   return (
     unique.size === scopes.length &&
-    AUTHORIZATION_SCOPES.every((scope) => unique.has(scope)) &&
+    CLOUDFLARE_DNS_OAUTH_SCOPES.every((scope) => unique.has(scope)) &&
     scopes.every(
       (scope) =>
         REQUIRED_SCOPES.includes(scope as (typeof REQUIRED_SCOPES)[number]) ||

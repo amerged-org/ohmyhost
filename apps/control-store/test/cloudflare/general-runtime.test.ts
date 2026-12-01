@@ -15,7 +15,7 @@ it("executes the actual general domain authorization, sealed grant, refresh-use 
       request = "sha256:" + "32".repeat(32);
     await c.core
       .prepare(
-        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at) VALUES(?1,?2,'app.example.test',NULL,'awaiting_deployment','user:user_consent',unhex(?3),unhex(?4),?5,?5,NULL)",
+        "INSERT INTO paid_project_domains(organization_id,project_id,hostname,gateway_script_name,state,configured_by_principal_id,apply_idempotency_sha256,apply_request_sha256,created_at,updated_at,provisioning_started_at,hostname_proven_at) VALUES(?1,?2,'app.example.test',NULL,'awaiting_deployment','user:user_consent',unhex(?3),unhex(?4),?5,?5,NULL,?5)",
       )
       .bind(
         p.organizationId,

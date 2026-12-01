@@ -56,12 +56,30 @@ export function copyClientSourceFiles(source, destination) {
       cpSync(join(source, entry.name), join(destination, entry.name));
   }
 }
+/** The source directories actually shipped inside each npm package and projected by the public mirror. */
+export function publicClientSourceWorkspaces(workspace) {
+  if (!Object.values(mapping).some(([, path]) => path === workspace))
+    throw new Error("Unknown public client package");
+  if (workspace !== "apps/product-cli" && workspace !== "apps/mcp") return [workspace];
+  return [
+    workspace,
+    "packages/contracts",
+    "packages/sdk-ts",
+    "packages/workos-auth-contracts",
+    "packages/postgres-bridge",
+    ...(workspace === "apps/mcp" ? ["apps/product-cli", "packages/agent-skills"] : []),
+  ];
+}
+
 /** Keep repository-relative imports and each workspace's own package metadata intact. */
 export function copyClientWorkspaceSource(repository, workspace, destination) {
   if (!CLIENT_SOURCE_WORKSPACES.has(workspace))
     throw new Error("Workspace is outside the public client source closure");
   const target = join(destination, workspace);
   copyClientSourceFiles(join(repository, workspace, "src"), join(target, "src"));
+  // The contracts source imports its JSON schema from beside src.
+  if (existsSync(join(repository, workspace, "schemas")))
+    copyClientSourceFiles(join(repository, workspace, "schemas"), join(target, "schemas"));
   if (workspace === "packages/postgres-bridge")
     for (const file of ["LICENSE", "NOTICE"])
       cpSync(join(repository, workspace, file), join(target, file));
@@ -202,16 +220,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       join(directory, "README.md"),
       `${suffix === "mcp" ? `# ${metadata.name}\n\nLocal MCP server of ohmyho.st, version ${version}. Sign-in and setting secrets need the CLI too:\n\n\`\`\`sh\nnpm install --global @amerged/ohmyhost-cli @amerged/ohmyhost-mcp\nohmyhost login --json\n\`\`\`\n\nRegister \`ohmyhost-mcp\` with your agent: https://docs.ohmyho.st/agents/mcp\n\n` : `# ${metadata.name}\n\nohmyho.st ${suffix} client, version ${version}.\n\n\`\`\`sh\nnpm install ${suffix === "cli" ? "--global " : ""}${metadata.name}\n\`\`\`\n\n`}Documentation: https://docs.ohmyho.st/\n\nClient source is included under src/. Apache-2.0 applies to Amerged client code; see LICENSE, NOTICE and THIRD_PARTY_NOTICES.md. The hosted platform is not included.\n`,
     );
-    const workspaces = [workspace];
-    if (suffix === "cli" || suffix === "mcp")
-      workspaces.push(
-        "packages/contracts",
-        "packages/sdk-ts",
-        "packages/workos-auth-contracts",
-        "packages/postgres-bridge",
-      );
-    if (suffix === "mcp") workspaces.push("apps/product-cli", "packages/agent-skills");
-    for (const source of workspaces)
+    for (const source of publicClientSourceWorkspaces(workspace))
       copyClientWorkspaceSource(root, source, join(directory, "src"));
     const dependencies = new Map();
     for (const file of readdirSync(join(directory, "dist")).filter((file) =>

@@ -54,8 +54,7 @@ export function createSharedMailIdentityPort(
     };
   }
   return {
-    readApplicationDomainIdentity: (scope) =>
-      identity(() => binding.readApplicationDomainIdentity(base(scope))),
+    readApplicationDomainIdentity: (scope) => binding.readApplicationDomainIdentity(base(scope)),
     declareApplicationDomainIdentity: (scope) =>
       identity(() =>
         binding.declareApplicationDomainIdentity({

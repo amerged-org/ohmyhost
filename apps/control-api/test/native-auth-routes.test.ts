@@ -44,6 +44,33 @@ describe("Native Auth owner routes", () => {
     } as unknown as NativeAuthManagementPort;
     const app = createControlApi(routeDependencies({ nativeAuthManagement: port }));
     expect(await (await app.request(base, { headers: BEARER })).json()).toEqual(config);
+    const fresh = createControlApi(
+      routeDependencies({
+        nativeAuthManagement: {
+          ...port,
+          getConfiguration: async () => ({
+            status: "not_set_up",
+            readiness: {
+              plan: "done",
+              project_approval: "missing",
+              sender_domain: "missing",
+              app_identity: "done",
+            },
+          }),
+        } as NativeAuthManagementPort,
+      }),
+    );
+    const freshConfig = await fresh.request(base, { headers: BEARER });
+    expect(freshConfig.status).toBe(200);
+    expect(await freshConfig.json()).toEqual({
+      status: "not_set_up",
+      readiness: {
+        plan: "done",
+        project_approval: "missing",
+        sender_domain: "missing",
+        app_identity: "done",
+      },
+    });
     const response = await app.request(`${base}/providers/google`, {
       method: "PUT",
       headers: { ...JSON_BEARER, "Idempotency-Key": "request-1" },

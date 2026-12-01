@@ -23,6 +23,7 @@ import {
 } from "../../src/catalog/recovery/errors.js";
 import type { PlatformContext } from "../../src/catalog/platform-support.js";
 import type { D1Database, D1PreparedStatement } from "../../src/d1-types.js";
+import { createControlStore } from "../../src/store.js";
 import { BucketMovingError, withRouteRefresh } from "../../src/fence.js";
 import { bucketOf } from "../../src/router.js";
 import { classifyFailure } from "../../src/guards.js";
@@ -413,6 +414,65 @@ describe("delegated export authority", () => {
     expect(fence?.holder_id).toBe(HOLDER_A);
     expect(fence?.released_at).not.toBeNull();
     await expect(recovery.executor.claim(mutation(job, at(1), CLAIM_1))).rejects.toThrow();
+  });
+  it("fences workspace access as soon as a disconnect is pending on a recovery lease", async () => {
+    const { project, delegation, job } = await seedDelegatedExport();
+    const store = createControlStore(control.bindings);
+    const now = new Date().toISOString();
+    await claimed(job);
+    const lease = await held(job, HOLDER_A, now);
+    expect(lease.outcome).toBe("acquired");
+
+    const consent = {
+      userId: "user_owner",
+      clientId: delegation.clientId,
+      consentHash: delegation.consentHash,
+    };
+    const { organizationId, projectId } = project;
+    const memberships = () => store.remoteMcp.readMcpAuthorizedMemberships(consent);
+    const proof = () =>
+      store.identity.ensureMcpConnectionProof({ ...consent, organizationId, projectId, now });
+    const authorizeOperation = () =>
+      store.identity.assertOperationDelegationCurrent({
+        organizationId,
+        operationId: job.operationId,
+      });
+    const beforeDisconnect = await memberships();
+    expect(beforeDisconnect.disconnected).toBe(false);
+    expect(beforeDisconnect.organizationIds).toContain(organizationId);
+    await expect(proof()).resolves.toMatchObject({ grantId: delegation.grantId });
+    await expect(authorizeOperation()).resolves.toBeUndefined();
+
+    const disconnect = () =>
+      store.identity.revokeOrganizationMcpConnection({
+        organizationId,
+        connectionId: delegation.grantId,
+        now,
+      });
+    await expect(disconnect()).resolves.toEqual({ state: "pending" });
+    await expect(
+      project.shard
+        .prepare(
+          "SELECT revoked_at FROM mcp_client_revocations WHERE organization_id=?1 AND user_id=?2 AND client_id=?3 AND consent_hash=?4",
+        )
+        .bind(organizationId, consent.userId, consent.clientId, consent.consentHash)
+        .first(),
+    ).resolves.toEqual({ revoked_at: storedTimestamp(now) });
+    await expect(memberships()).resolves.toEqual({
+      disconnected: false,
+      organizationIds: beforeDisconnect.organizationIds.filter((id) => id !== organizationId),
+    });
+    await expect(proof()).resolves.toBeNull();
+    await expect(authorizeOperation()).rejects.toMatchObject({
+      code: "operation_authorization_changed",
+    });
+
+    const holder = { ...job.scope, holderId: lease.holderId, epoch: lease.epoch, now };
+    await expect(
+      recovery.executor.renewFence({ ...holder, leaseMilliseconds: 310_000 }),
+    ).rejects.toThrow("guard_consent_changed");
+    await expect(recovery.executor.releaseFence(holder)).resolves.toEqual({ outcome: "released" });
+    await expect(disconnect()).resolves.toEqual({ state: "revoked" });
   });
   it("aborts lease acquisition if disconnect wins after its snapshot", async () => {
     const { project, delegation, job } = await seedDelegatedExport();

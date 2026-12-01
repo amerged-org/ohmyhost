@@ -10,8 +10,7 @@ import { isDnsEgressOrigin } from "@ohmyhost/contracts/egress-origin";
 import { parseBrowserPolicy, type BrowserPolicy } from "@ohmyhost/contracts/browser-capabilities";
 import {
   buildEgressContext,
-  cpuLimitMessage,
-  isCpuLimitError,
+  dispatchRuntimeLimit,
   WFP_DISPATCH_LIMITS,
 } from "@ohmyhost/contracts/wfp-dispatch";
 import {
@@ -104,6 +103,14 @@ export function createWfpManagementRuntime(
       ];
       if (!hasExactKeys(record, expectedKeys)) throw new WfpManagementInputError();
       const artifact = asRecord(record["artifact"]);
+      const runtimeSecretManifest = await serializeRuntimeSecretManifest(
+        record["runtimeSecretManifest"],
+      );
+      await requireAuthorizedManifest(configuration.runtimeSecretAuthority, {
+        organizationId: record["organizationId"],
+        scope: record["scope"],
+        manifest: runtimeSecretManifest,
+      });
       return invoke({
         action: "stage-candidate",
         input: {
@@ -118,9 +125,7 @@ export function createWfpManagementRuntime(
           ...(record["previousGateway"] === undefined
             ? {}
             : { previousGateway: serializeGatewayReceipt(record["previousGateway"]) }),
-          runtimeSecretManifest: await serializeRuntimeSecretManifest(
-            record["runtimeSecretManifest"],
-          ),
+          runtimeSecretManifest,
           ...(record["databaseRegistration"] === undefined
             ? {}
             : { databaseRegistration: record["databaseRegistration"] }),
@@ -1109,9 +1114,11 @@ function isCanonicalPublicOrigin(value: unknown, scope: UnknownRecord): value is
       url.hash === "" &&
       url.username === "" &&
       url.password === "" &&
-      [`${prefix}.dev.check.omh.st`, `${prefix}.check.omh.st`, `${prefix}.poc.aixyte.com`].includes(
-        url.hostname,
-      )
+      [
+        `${prefix}.dev.check.omh.st`,
+        `${prefix}.check.omh.st`,
+        `${prefix}.poc.installation.example.test`,
+      ].includes(url.hostname)
     );
   } catch {
     return false;
@@ -1325,13 +1332,12 @@ async function probePrivateCandidate(
       };
       if (response.status >= 200 && response.status < 300) return observed;
     } catch (error) {
-      // The bounded private probe retries without exposing a provider error. Only the CPU limit,
-      // which the gateway answers to visitors with the same sentence, becomes a verdict: it is
-      // deterministic for the code, so it is unhealthy with its explanation, not unknown.
-      if (isCpuLimitError(error))
+      // Use the same resource-limit fallback as the gateway without exposing provider error text.
+      const failure = dispatchRuntimeLimit(error);
+      if (failure !== null)
         observed = {
-          status: 429,
-          excerpt: cpuLimitMessage(),
+          status: failure.status,
+          excerpt: failure.message,
           truncated: false,
           actualResponse: false,
         };

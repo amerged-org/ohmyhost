@@ -1,3 +1,9 @@
+import {
+  deterministicProductCommandWorkflowId,
+  deterministicProjectProvisioningWorkflowId,
+  parseProductCommandMessageV1,
+  parseProjectProvisioningMessageV1,
+} from "@ohmyhost/orchestrator";
 import type {
   ProjectProvisioningQueuePort,
   ProjectProvisioningMessageV1,
@@ -5,6 +11,7 @@ import type {
   ProjectProvisioningWorkflowExecutionOutcome,
   ProjectProvisioningWorkflowPort,
   ProductCommandMessageV1,
+  ProductCommandQueuePort,
   ProductCommandWorkflowPort,
 } from "@ohmyhost/orchestrator";
 
@@ -21,6 +28,42 @@ export function createCloudflareProjectProvisioningQueue(
     send: async (serializedMessage: string): Promise<ProjectProvisioningQueueSendOutcome> => {
       await binding.send(serializedMessage);
       return "sent";
+    },
+  });
+}
+
+export function createDirectProjectProvisioningDispatch(
+  binding: CloudflareWorkflowBinding,
+): Readonly<ProjectProvisioningQueuePort> {
+  return Object.freeze({
+    async send(serializedMessage: string, { signal }: { readonly signal: AbortSignal }) {
+      if (signal.aborted) return "uncertain";
+      const message = parseProjectProvisioningMessageV1(JSON.parse(serializedMessage));
+      const outcome = await ensureCloudflareProjectProvisioningWorkflow(binding, {
+        workflowId: deterministicProjectProvisioningWorkflowId(message),
+        message,
+      });
+      return !signal.aborted && (outcome === "pending" || outcome === "complete")
+        ? "sent"
+        : "uncertain";
+    },
+  });
+}
+
+export function createDirectProductCommandDispatch(
+  binding: CloudflareWorkflowBinding<ProductCommandMessageV1>,
+): Readonly<ProductCommandQueuePort> {
+  return Object.freeze({
+    async send(serializedMessage: string, { signal }: { readonly signal: AbortSignal }) {
+      if (signal.aborted) return "uncertain";
+      const message = parseProductCommandMessageV1(JSON.parse(serializedMessage));
+      const outcome = await ensureCloudflareProductCommandWorkflow(binding, {
+        workflowId: deterministicProductCommandWorkflowId(message),
+        message,
+      });
+      return !signal.aborted && (outcome === "pending" || outcome === "complete")
+        ? "sent"
+        : "uncertain";
     },
   });
 }

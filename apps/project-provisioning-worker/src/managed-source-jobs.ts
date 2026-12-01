@@ -1,6 +1,5 @@
 import type { ClaimedOutboxEvent } from "@ohmyhost/database/provisioning-persistence";
 import { parseUlid, type Ulid } from "@ohmyhost/platform";
-import type { ProductCommandQueuePort } from "@ohmyhost/orchestrator";
 
 import type { ManagedSourceProcessorBinding } from "./bindings.js";
 
@@ -209,26 +208,4 @@ function messageId(body: Record<string, unknown>, key: string): Ulid {
   const value = body[key];
   if (typeof value !== "string") throw new TypeError("Managed source Queue locator must be a ULID");
   return parseUlid(value);
-}
-
-export async function sendWithDeadline(
-  queue: ProductCommandQueuePort,
-  message: string,
-): Promise<"sent" | "timeout" | "uncertain"> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      resolve("timeout");
-    }, 5_000);
-  });
-  const sent = Promise.resolve()
-    .then(() => queue.send(message, { signal: controller.signal }))
-    .catch(() => "uncertain" as const);
-  try {
-    return await Promise.race([sent, timeout]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }

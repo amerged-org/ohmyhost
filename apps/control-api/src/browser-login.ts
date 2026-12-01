@@ -12,8 +12,6 @@ import {
   getProjectStatus,
   getProjectCreditBudget,
   setProjectCreditBudget,
-  getProjectPoweredByFlag,
-  setProjectPoweredByFlag,
   getOrganizationReferral,
   createProjectDevAccessTicket,
   revokeCurrentSession,
@@ -25,7 +23,6 @@ import {
   type Project,
   type ProjectStatus,
   type ProjectCreditBudget,
-  type PoweredByFlag,
 } from "@ohmyhost/sdk-ts";
 import {
   renderPortalPage,
@@ -131,7 +128,17 @@ import {
 import { readBoundedText } from "./workos-session-status.js";
 import { signupUtm } from "./signup-utm.js";
 import { CLEAR_PORTAL_RESUME, PORTAL_RESUME_ID, readPortalResume } from "./portal-login-resume.js";
+import {
+  clearSignupReceipt,
+  collectPortalConversions,
+  hasSignupReceipt,
+  issueSignupReceipt,
+  type ClaimSignup,
+  type ClaimFirstPaid,
+} from "./portal-conversions.js";
 interface BrowserLoginDependencies {
+  claimFirstPaidConversion?: ClaimFirstPaid;
+  claimInitialSignupConversion?: ClaimSignup;
   origin: string;
   billingEnabled: boolean;
   clientId: string;
@@ -150,13 +157,14 @@ export interface BrowserGrowthHint {
   errorClass?: "login_context_missing" | "login_state_mismatch" | "unknown";
 }
 const COOKIE = "__Host-omh-login";
+/** The customer may spend this long at the identity provider; its own code lives 10 minutes after it redirects back. */
+const PENDING_LOGIN_SECONDS = 1800;
 const LOGIN_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 /** The one attribution pattern organization creation accepts for signup_source. */
 const SIGNUP_SOURCE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 /** The only return a workspace switch may name: the signed-in secret or GitHub link of the same app. */
 const MCP_LINK_RETURN = /^\/mcp\/(?:secrets|github)\?request=[A-Za-z0-9_-]{43}$/u;
 const CLEAR_COOKIE = `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
-
 /** WorkOS browser credentials stay in an encrypted HttpOnly cookie; all resources use REST SDK. */
 export async function handleBrowserLogin(
   request: Request,
@@ -172,6 +180,14 @@ export async function handleBrowserLogin(
   let callbackFlow: string | null = null;
   const url = new URL(request.url);
   if (!PORTAL_PATHS.includes(url.pathname)) return null;
+  if (
+    url.pathname === "/portal/measurement" &&
+    (d.origin !== "https://app.ohmyho.st" ||
+      url.search ||
+      request.method !== "POST" ||
+      request.headers.get("origin") !== d.origin)
+  )
+    return new Response(null, { status: 403, headers: { "cache-control": "no-store" } });
   const responseHeaders = new Headers({
     "cache-control": "no-store",
     "strict-transport-security": STRICT_TRANSPORT_SECURITY,
@@ -225,6 +241,8 @@ export async function handleBrowserLogin(
   // what happened and what to do, and never ask for a browser sign-in.
   if (GITHUB_RESULT_PATHS.includes(url.pathname)) return githubResultPage(url, page);
   const source = signupSource(url);
+  // `signup` is the only accepted intent; the allowlist refused every other value above.
+  const signup = url.searchParams.get("intent") === "signup";
   const callback = url.pathname === "/login/callback";
   const resumeId = url.searchParams.get("resume");
   if (!callback && source === null)
@@ -287,7 +305,7 @@ export async function handleBrowserLogin(
     ).toString("base64url");
     responseHeaders.append(
       "set-cookie",
-      `${COOKIE}=${pending}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600`,
+      `${COOKIE}=${pending}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${PENDING_LOGIN_SECONDS}`,
     );
     const destination = new URL("https://api.workos.com/user_management/authorize");
     for (const [key, value] of Object.entries({
@@ -298,6 +316,8 @@ export async function handleBrowserLogin(
       state,
       code_challenge: challenge,
       code_challenge_method: "S256",
+      // Only a hint for the provider's first screen; nothing else about the sign-in depends on it.
+      ...(signup ? { screen_hint: "sign-up" } : {}),
     }))
       destination.searchParams.set(key, value);
     return redirect(destination.href);
@@ -340,10 +360,15 @@ export async function handleBrowserLogin(
           flowId: callbackFlow,
           errorClass: pending ? "login_state_mismatch" : "login_context_missing",
         });
+        // The same sign-in page as /login with its default view, so the customer can start again here.
         return page({
+          login: true,
           status: 400,
-          title: "Login could not be completed.",
-          message: "The login expired or belongs to another browser. Start again.",
+          // Only a pending state that is gone or expired is "too long"; a refused or mixed-up
+          // callback is not.
+          message: pending
+            ? "That sign-in could not be completed. Start again."
+            : "That sign-in took too long. Start again.",
         });
       }
       session = await token({
@@ -361,9 +386,10 @@ export async function handleBrowserLogin(
         },
         { client },
       );
+      let registeredOrganization: string | undefined;
       if (!profile.organizations.length && profile.email_verified) {
         try {
-          await createOrganization(
+          const created = await createOrganization(
             {
               "Idempotency-Key": "initial-workspace:" + profile.user_id,
               createOrganizationRequest: {
@@ -375,10 +401,12 @@ export async function handleBrowserLogin(
             { client },
           );
           profile = await getAccountProfile({ client });
+          registeredOrganization = created.id;
         } catch (error) {
-          // The replayed first-workspace request is refused once that workspace or its membership is gone.
-          // Sign the user in without a workspace; a retryable 503 would repeat the same refused request.
-          if (statusOf(error) !== 403 && statusOf(error) !== 409) throw error;
+          // A first-workspace replay can be refused or still be in flight in the sign-in sweep.
+          // Preserve the verified session so a later portal request can adopt the workspace.
+          const status = statusOf(error);
+          if (status !== 403 && status !== 409 && status !== 503) throw error;
         }
       }
       const selected =
@@ -405,6 +433,23 @@ export async function handleBrowserLogin(
         await getCurrentIdentity({}, { client: sdk(session.accessToken) });
       }
       responseHeaders.append("set-cookie", await closeBrowserSession(session, d.sessionPassword));
+      if (registeredOrganization && d.origin === "https://app.ohmyho.st") {
+        try {
+          responseHeaders.append(
+            "set-cookie",
+            await issueSignupReceipt(
+              d.sessionPassword,
+              profile.user_id,
+              registeredOrganization,
+              d.now().getTime(),
+              request.headers.get("cookie"),
+              pending.utm,
+            ),
+          );
+        } catch {
+          // Optional measurement must not interrupt a successful sign-in.
+        }
+      }
       report({
         name: "portal_login_succeeded",
         flowId: callbackFlow,
@@ -425,7 +470,7 @@ export async function handleBrowserLogin(
       ["GET", "HEAD"].includes(request.method)
     ) {
       if (!(await resumeDestination(resumeId))) return resumeUnavailable();
-      return page({ login: true, resumeId });
+      return page({ login: true, resumeId, signup });
     }
     session = await openBrowserSession(
       request.headers.get("cookie"),
@@ -434,25 +479,30 @@ export async function handleBrowserLogin(
       d.now().getTime(),
     );
     if (!session) {
+      // The page signed out of is where the sign-in returns to, for a form post as for a page load.
+      const signedOutView: PortalView = url.pathname.startsWith("/billing")
+        ? "billing"
+        : url.pathname.startsWith("/usage")
+          ? "usage"
+          : url.pathname.startsWith("/profile")
+            ? "profile"
+            : url.pathname.startsWith("/tokens")
+              ? "tokens"
+              : "connect";
       if (request.method === "HEAD" || request.method === "GET")
         return page({
           login: true,
+          signup,
           source: source ?? "",
-          view: url.pathname.startsWith("/billing")
-            ? "billing"
-            : url.pathname.startsWith("/usage")
-              ? "usage"
-              : url.pathname.startsWith("/profile")
-                ? "profile"
-                : url.pathname.startsWith("/tokens")
-                  ? "tokens"
-                  : "connect",
+          view: signedOutView,
         });
       return page({
         status: 401,
         title: "Please sign in.",
         message: "Sign in to continue.",
         login: true,
+        signup,
+        view: signedOutView,
       });
     }
     try {
@@ -516,6 +566,29 @@ export async function handleBrowserLogin(
             ? "tokens"
             : "connect";
     const csrf = session.csrf;
+    if (url.pathname === "/portal/measurement") {
+      if (
+        d.origin !== "https://app.ohmyho.st" ||
+        url.search ||
+        request.method !== "POST" ||
+        request.headers.get("origin") !== d.origin ||
+        request.headers.get("x-omh-csrf") !== csrf
+      )
+        return finish(new Response(null, { status: 403 }));
+      const cookies = request.headers.get("cookie");
+      const result = await collectPortalConversions({
+        cookies,
+        password: d.sessionPassword,
+        userId: profile.user_id,
+        organizationId: organization?.id ?? null,
+        now: d.now().getTime(),
+        ...(d.claimFirstPaidConversion ? { claimPaid: d.claimFirstPaidConversion } : {}),
+        ...(d.claimInitialSignupConversion ? { claimSignup: d.claimInitialSignupConversion } : {}),
+      });
+      if (hasSignupReceipt(cookies) && !result.retrySignup)
+        responseHeaders.append("set-cookie", clearSignupReceipt);
+      return finish(Response.json(result));
+    }
     accountFailure = (options) =>
       page({
         signedIn: true,
@@ -525,6 +598,24 @@ export async function handleBrowserLogin(
         organizationId: organization?.id ?? null,
         ...options,
       });
+    // A failed token request shows the workspace's actual tokens. A failed read says so, because the
+    // page must not claim "No API tokens"; only an expired session ends the page.
+    const readTokenList = async (cursor: string): Promise<Partial<PortalPage>> => {
+      const workspace = organization;
+      if (!workspace) return {};
+      try {
+        return {
+          userKeys: await listUserApiKeys(
+            { organization_id: workspace.id, ...(cursor ? { after: cursor } : {}) },
+            { client },
+          ),
+        };
+      } catch (error) {
+        if (statusOf(error) === 401) throw error;
+        logTokenFailure("list", error);
+        return { listUnavailable: true };
+      }
+    };
     if (request.method === "POST") {
       // Two unrelated causes deserve two answers; one shared sentence told the reader nothing.
       if (request.headers.get("origin") !== d.origin)
@@ -559,37 +650,58 @@ export async function handleBrowserLogin(
       }
       if (url.pathname === "/tokens" || url.pathname === "/tokens/revoke") {
         const csrf = session.csrf;
-        const tokenPage = (options: Partial<PortalPage> = {}) =>
+        const revoking = url.pathname === "/tokens/revoke";
+        // The one-time value of a created token is the only page that must not read anything again.
+        const tokenPage = async (options: Partial<PortalPage> = {}) =>
           page({
             signedIn: true,
             profile,
             view: "tokens",
             csrf,
             organizationId: organization?.id ?? null,
+            ...(options.createdKey ? {} : await readTokenList("")),
             ...options,
           });
         if (!organization)
-          return tokenPage({ status: 403, message: "Select a workspace before managing tokens." });
+          return await tokenPage({
+            status: 403,
+            message: "Select a workspace before managing tokens.",
+          });
         if (
           form.getAll("organization").length !== 1 ||
           form.get("organization") !== organization.id
         )
-          return tokenPage({
+          return await tokenPage({
             status: 409,
             message: "Your workspace changed. Reload this page before managing tokens.",
           });
         if (url.pathname === "/tokens" && request.headers.get("accept")?.includes("text/markdown"))
-          return tokenPage({
+          return await tokenPage({
             status: 406,
             message:
               "Create tokens in the browser or use the token API so the one-time value can be delivered.",
           });
         let tokenDraft: PortalPage["tokenDraft"];
+        // The form that was posted keeps its request key on every failure after this point: the key
+        // of a failed form never changes, and a revoke form carries the create form's draft along.
+        const postedKey = form.get("request_key") ?? "";
+        if (form.getAll("request_key").length === 1 && /^[A-Za-z0-9._:-]{1,128}$/u.test(postedKey))
+          tokenDraft = {
+            name: (form.get("name") ?? "")
+              .trim()
+              .replaceAll(/\p{Cc}/gu, "")
+              .slice(0, 64),
+            requestKey: postedKey,
+          };
         try {
-          if (url.pathname === "/tokens/revoke") {
+          if (revoking) {
             const keyId = form.get("key_id") ?? "";
             if (form.getAll("key_id").length !== 1 || !/^api_key_[A-Za-z0-9_]{1,120}$/u.test(keyId))
-              return tokenPage({ status: 400, message: "Select a token from your workspace." });
+              return await tokenPage({
+                ...(tokenDraft ? { tokenDraft } : {}),
+                status: 400,
+                message: "Select a token from your workspace.",
+              });
             await revokeUserApiKey({ organization_id: organization.id, key_id: keyId }, { client });
             return redirect("/tokens");
           }
@@ -603,7 +715,8 @@ export async function handleBrowserLogin(
             form.getAll("request_key").length !== 1 ||
             !/^[A-Za-z0-9._:-]{1,128}$/u.test(requestKey)
           )
-            return tokenPage({
+            return await tokenPage({
+              ...(tokenDraft ? { tokenDraft } : {}),
               status: 400,
               message: "Enter a token name of 1–64 characters and retry from this page.",
             });
@@ -613,25 +726,16 @@ export async function handleBrowserLogin(
             { client },
           );
           // Do not make another fallible API call after receiving this one-time secret.
-          return tokenPage({ createdKey });
+          if (createdKey.value) return await tokenPage({ createdKey });
+          // The same request again found its token; only the request key can ever lead to it.
+          return await tokenPage({ tokenDraft, message: TOKEN_EXISTS });
         } catch (error) {
-          const status = statusOf(error);
-          // A 409 on creation means this form's key already names another token. Resubmitting that key can
-          // never succeed, so the form gets a fresh key for the changed name.
-          if (status === 409 && tokenDraft)
-            return tokenPage({
-              tokenDraft: { name: tokenDraft.name, requestKey: d.crypto.randomUUID() },
-              status: 409,
-              message:
-                "This form was already used for another token name. Enter that name to check the earlier attempt. To create this name as a new token, submit again; an earlier attempt may already have created a token.",
-            });
-          return tokenPage({
+          // An expired session ends the page. Every other failure keeps the form's name and request key.
+          if (statusOf(error) === 401) throw error;
+          logTokenFailure(revoking ? "revoke" : "create", error);
+          return await tokenPage({
             ...(tokenDraft ? { tokenDraft } : {}),
-            status: status === 403 || status === 404 || status === 409 ? status : 503,
-            message:
-              status === 403 || status === 404
-                ? "This token is not available to your account in this workspace."
-                : "Token management could not be completed. Retry the original request; do not create a replacement after an uncertain result.",
+            ...tokenFailure(error, revoking),
           });
         }
       }
@@ -730,11 +834,7 @@ export async function handleBrowserLogin(
           throw Error("Invalid Stripe destination");
         return redirect(target.href);
       }
-      if (
-        url.pathname === "/budget" ||
-        url.pathname === "/dev-access" ||
-        url.pathname === "/flag"
-      ) {
+      if (url.pathname === "/budget" || url.pathname === "/dev-access") {
         const projectId = form.get("project") ?? "";
         if (!/^[0-9A-HJKMNP-TV-Z]{26}$/u.test(projectId) || !organization)
           return accountFailure({
@@ -742,48 +842,6 @@ export async function handleBrowserLogin(
             title: "Invalid project.",
             message: "Choose a project from your workspace.",
           });
-        if (url.pathname === "/flag") {
-          const enabled = form.get("enabled"),
-            cursor = form.get("cursor") ?? "";
-          if (
-            (enabled !== "true" && enabled !== "false") ||
-            form.getAll("cursor").length > 1 ||
-            (cursor !== "" && !/^[^\p{Cc}]{1,4096}$/u.test(cursor))
-          )
-            return accountFailure({
-              status: 400,
-              title: "Invalid flag change.",
-              message: "Use the displayed flag button.",
-            });
-          try {
-            await setProjectPoweredByFlag(
-              {
-                project_id: projectId,
-                "Idempotency-Key": form.get("request_key") ?? "",
-                setPoweredByFlagRequest: { enabled: enabled === "true" },
-              },
-              { client },
-            );
-          } catch (error) {
-            const refused = statusOf(error);
-            if (refused === null || refused === 401) throw error;
-            if (refused !== 409)
-              return accountFailure({
-                status: refused,
-                title: "The flag could not be changed.",
-                message: "Reload this page and try again.",
-              });
-            return accountFailure({
-              status: 409,
-              title: "The flag keeps your domain online.",
-              message:
-                "This Free workspace's own domain is served because the project shows the flag. Remove the domain or buy Paid, then hide the flag.",
-            });
-          }
-          return redirect(
-            "/" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : "") + "#flag-" + projectId,
-          );
-        }
         const status = await getProjectStatus({ project_id: projectId }, { client });
         if (url.pathname === "/dev-access") {
           if (status.dev_access_mode === "public") {
@@ -885,31 +943,31 @@ export async function handleBrowserLogin(
         message: "Open the portal in your browser.",
       });
     if (url.pathname === "/login") return redirect("/");
+    const htmlGet =
+      request.method === "GET" &&
+      !url.pathname.endsWith(".md") &&
+      !request.headers.get("accept")?.includes("text/markdown");
+    const newSignup =
+      htmlGet &&
+      d.origin === "https://app.ohmyho.st" &&
+      hasSignupReceipt(request.headers.get("cookie"));
     // Every member may share the workspace's referral link from the account menu.
     const referralUrl = organization
       ? (await getOrganizationReferral({ organization_id: organization.id }, { client }))
           .referral_url
       : null;
     if (view === "tokens") {
-      const userKeys = organization
-        ? await listUserApiKeys(
-            {
-              organization_id: organization.id,
-              ...(url.searchParams.get("cursor")
-                ? { after: url.searchParams.get("cursor") ?? "" }
-                : {}),
-            },
-            { client },
-          )
-        : undefined;
+      const listed = await readTokenList(url.searchParams.get("cursor") ?? "");
       return page({
         view,
         signedIn: true,
+        ...(newSignup ? { measurement: "once" as const } : {}),
         profile,
         csrf: session.csrf,
         organizationId: organization?.id ?? null,
         referralUrl,
-        ...(userKeys ? { userKeys } : {}),
+        ...(listed.listUnavailable ? { status: 503 } : {}),
+        ...listed,
       });
     }
     let account: OrganizationAccount | null = null,
@@ -923,6 +981,17 @@ export async function handleBrowserLogin(
         else throw error;
       }
     }
+    // The checkout return carries no evidence of a payment. It can only request a bounded check of the verified invoice ledger.
+    const checkoutReturn =
+      view === "billing" && url.searchParams.get("checkout") === "subscription_created";
+    const measurement =
+      htmlGet &&
+      d.origin === "https://app.ohmyho.st" &&
+      (newSignup || checkoutReturn || account?.plan_source === "stripe")
+        ? checkoutReturn
+          ? "return"
+          : "once"
+        : undefined;
     const recharge =
       organization && account && view === "billing" && d.billingEnabled
         ? await getBillingRecharge({ organization_id: organization.id }, { client })
@@ -931,7 +1000,6 @@ export async function handleBrowserLogin(
       project: Project;
       status: ProjectStatus;
       budget: ProjectCreditBudget | null;
-      flag: PoweredByFlag | null;
     }> = [];
     if (organization && (view === "connect" || view === "usage")) {
       const listed = await listProjects(
@@ -950,16 +1018,13 @@ export async function handleBrowserLogin(
             .filter((p) => p.organization_id === organization?.id)
             .map(async (project) => {
               const status = await getProjectStatus({ project_id: project.id }, { client });
-              // Only an active project has a budget and a powered-by flag; the flag read answers 404 for a deleting one.
+              // Only an active project has a budget; the budget read answers 404 for a deleting one.
               const active = !accountDenied && status.lifecycle === "active";
               return {
                 project,
                 status,
                 budget: active
                   ? await getProjectCreditBudget({ project_id: project.id }, { client })
-                  : null,
-                flag: active
-                  ? await getProjectPoweredByFlag({ project_id: project.id }, { client })
                   : null,
               };
             }),
@@ -977,11 +1042,13 @@ export async function handleBrowserLogin(
         csrf: session.csrf,
         organizationId: organization.id,
         referralUrl,
+        ...(measurement ? { measurement } : {}),
         nextCursor: listed.next_cursor ?? null,
       });
     }
     return page({
       view,
+      ...(measurement ? { measurement } : {}),
       signedIn: true,
       source: profile.signup_source ?? "",
       profile,
@@ -998,7 +1065,8 @@ export async function handleBrowserLogin(
     const status = statusOf(error);
     if (status === 401) {
       responseHeaders.append("set-cookie", CLEAR_PORTAL_SESSION);
-      return redirect("/login");
+      // Signed out, /tokens is the sign-in page whose form returns to /tokens.
+      return redirect(url.pathname.startsWith("/tokens") ? "/tokens" : "/login");
     }
     return (accountFailure ?? page)({
       status: 503,
@@ -1006,6 +1074,75 @@ export async function handleBrowserLogin(
       message: "Please retry the same request or ask your agent to check the latest state.",
     });
   }
+}
+const TOKEN_EXISTS =
+  "This token already exists. Its value cannot be retrieved. If you do not have it, revoke the token below and start a new one.";
+/** What the page tells the customer about a failed token request, written for a person. */
+function tokenFailure(error: unknown, revoking: boolean): { status: number; message: string } {
+  const status = statusOf(error),
+    code = codeOf(error);
+  if (status === 403 || status === 404)
+    return { status, message: "This token is not available to your account in this workspace." };
+  if (revoking)
+    return {
+      status: 503,
+      message: "The token could not be revoked. Check the list below and try again.",
+    };
+  if (status === 409)
+    return {
+      status: 409,
+      message:
+        "This form already asked for a token with another name. Enter that name again to check it, or start a new token for this name.",
+    };
+  if (code === "api_key_creation_uncertain")
+    return {
+      status: 503,
+      message:
+        "We could not confirm that the token was created. Submit again to check. If it is in the list below and you do not have its value, revoke it.",
+    };
+  if (code === "api_key_permissions_unavailable")
+    return {
+      status: 503,
+      message:
+        "Token creation is unavailable because of a fault on our side. Trying again will not help. We have recorded it.",
+    };
+  if (status === 429 || code === "rate_limited")
+    return { status: 429, message: "Too many attempts. Wait a minute, then submit again." };
+  if (status === null || status === 503 || code === "service_unavailable")
+    return {
+      status: 503,
+      message: "ohmyho.st did not answer in time. Submit again to check the same request.",
+    };
+  return {
+    status: 503,
+    message:
+      "Token management could not be completed. Retry the original request; do not create a replacement after an uncertain result.",
+  };
+}
+/**
+ * One structured line for every failed token request, so the cause is readable without the usage
+ * log. It carries the API's error code, the HTTP status and the API's own request ID, and no token
+ * name, request key or account identifier.
+ */
+function logTokenFailure(operation: "create" | "revoke" | "list", error: unknown): void {
+  const requestId =
+    error && typeof error === "object" && "request_id" in error ? error.request_id : null;
+  console.warn(
+    JSON.stringify({
+      level: "warn",
+      service: "control-api",
+      code: "portal_token_failed",
+      operation,
+      error_code: codeOf(error),
+      status: statusOf(error),
+      request_id: typeof requestId === "string" ? requestId : null,
+    }),
+  );
+}
+function codeOf(error: unknown): string | null {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : null;
 }
 function statusOf(error: unknown): number | null {
   return error && typeof error === "object" && "status" in error && typeof error.status === "number"
@@ -1018,15 +1155,19 @@ function signupSource(url: URL): string | null {
     "view",
     "organization",
     "cursor",
-    ...(["/login", "/login/start"].includes(url.pathname) ? ["resume"] : []),
+    ...(url.pathname === "/billing" ? ["checkout"] : []),
+    ...(["/login", "/login/start"].includes(url.pathname) ? ["resume", "intent"] : []),
   ];
   if (
     [...url.searchParams.keys()].some(
       (key) => !allowed.includes(key) && !key.toLowerCase().startsWith("utm_"),
     ) ||
     allowed.some((key) => url.searchParams.getAll(key).length > 1) ||
+    (url.searchParams.has("checkout") &&
+      url.searchParams.get("checkout") !== "subscription_created") ||
     (url.searchParams.has("resume") &&
       !PORTAL_RESUME_ID.test(url.searchParams.get("resume") ?? "")) ||
+    (url.searchParams.has("intent") && url.searchParams.get("intent") !== "signup") ||
     (url.searchParams.has("view") &&
       !["billing", "usage", "profile", "tokens"].includes(url.searchParams.get("view") ?? "")) ||
     (url.searchParams.has("organization") &&
@@ -1099,7 +1240,7 @@ function readPendingLogin(
       typeof createdAt !== "number" ||
       !Number.isFinite(createdAt) ||
       createdAt > now ||
-      now - createdAt >= 600000 ||
+      now - createdAt >= PENDING_LOGIN_SECONDS * 1000 ||
       ![state, verifier].every((token) => LOGIN_TOKEN_PATTERN.test(token)) ||
       (source !== "" && !SIGNUP_SOURCE.test(source))
     )

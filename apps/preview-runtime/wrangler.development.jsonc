@@ -7,6 +7,8 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
+  // Persisted Worker logs on Development only: the runtime logs closed codes, never customer data or secrets.
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
   "vars": {
     "PREVIEW_HOST_SUFFIX": "preview.dev.omh.st",
     "CLOUDFLARE_ACCOUNT_ID": "00000000000000000000000000000001",

@@ -6,6 +6,7 @@ import type {
   SharedMailScope,
   SharedMailMutation,
 } from "./shared-mail.js";
+import { SHARED_MAIL_NOT_SET_UP } from "@ohmyhost/contracts/shared-mail";
 import { sharedMailError } from "./shared-mail.js";
 
 type Resource = "organization" | "mail_domain" | "project";
@@ -23,7 +24,7 @@ export interface SharedMailRequestOptions {
         mailDomainId?: string;
       },
     authorizeDomain: (
-      domainId: string,
+      domainId: string | null,
       action: "mail-domains:read" | "mail-domains:use",
     ) => Promise<boolean>,
     selectedDomainIds: readonly string[] | undefined,
@@ -240,7 +241,12 @@ export function registerSharedMailRoutes(
               const found = await mail.readProjectMailDomainBinding(
                 values as Parameters<SharedMailPort["readProjectMailDomainBinding"]>[0],
               );
-              if (found === null) return null;
+              if (found === null)
+                return operation === "readProjectMailDomainBinding" &&
+                  selectedDomainIds === undefined &&
+                  (await authorizeDomain(null, "mail-domains:read"))
+                  ? SHARED_MAIL_NOT_SET_UP.binding_get
+                  : null;
               if (
                 typeof found !== "object" ||
                 !("mail_domain_id" in found) ||
@@ -286,8 +292,10 @@ export function registerSharedMailRoutes(
                 );
               case "readApplicationDomainIdentity":
                 if (!identity) throw new Error("unavailable");
-                return await identity.readApplicationDomainIdentity(
-                  values as Parameters<SharedMailIdentityPort[typeof operation]>[0],
+                return (
+                  (await identity.readApplicationDomainIdentity(
+                    values as Parameters<SharedMailIdentityPort[typeof operation]>[0],
+                  )) ?? SHARED_MAIL_NOT_SET_UP.identity_get
                 );
               case "declareApplicationDomainIdentity":
                 if (!identity) throw new Error("unavailable");

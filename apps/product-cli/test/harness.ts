@@ -24,6 +24,7 @@ import {
   ProfileNameConflictError,
   sameLogin,
   type LocalProfile,
+  type LoginRef,
   type ProfileRegistry,
 } from "../src/profile-store.js";
 import type {
@@ -120,6 +121,7 @@ export const createProductCliTestHarness: CreateProductCliTestHarness = async (
  * selected login and every newly saved login use.
  */
 class HarnessProfiles implements ProfileRegistry {
+  readonly kind = "native";
   saved: LocalProfile[];
   readonly selected: LocalProfile | undefined;
 
@@ -169,6 +171,15 @@ class HarnessProfiles implements ProfileRegistry {
     if (conflict !== undefined) throw new ProfileNameConflictError(conflict);
     await this.state.replace(credential);
     this.saved = [...this.saved.filter(kept), profile];
+  }
+
+  public async prove(): Promise<void> {}
+
+  public owning<Result>(
+    _logins: readonly LoginRef[],
+    operation: () => Promise<Result>,
+  ): Promise<Result> {
+    return operation();
   }
 
   public async remove(profile: LocalProfile): Promise<void> {
@@ -449,13 +460,24 @@ class HarnessState
         { headers: { "content-type": "application/json" }, status: 200 },
       );
     }
+    if (request.method === "POST" && path.endsWith("/job-runs"))
+      return Response.json(
+        {
+          run_id: "01K2F3G4H5J6K7M8N9P0QRSTVW",
+          state: "queued",
+          max_credit_micros: "20",
+          next_poll_after_seconds: 2,
+          status_url: path + "/01K2F3G4H5J6K7M8N9P0QRSTVW",
+        },
+        { status: 202 },
+      );
     if (request.method === "POST" && path.endsWith("/cloudflare-dns/authorization")) {
       return Response.json(
         {
           authorization_id: "01K2F3G4H5J6K7M8N9P0QRSTVY",
-          authorization_url:
-            "https://dash.cloudflare.com/oauth2/auth?client_id=client-a&state=opaque-state",
-          expires_at: "2026-08-18T00:10:00.000Z",
+          authorization_url: `https://app.ohmyho.st/v1/cloudflare/oauth/authorize?request=f1.01K2F3G4H5J6K7M8N9P0QRSTVY.${"a".repeat(43)}`,
+          verification_code: "15FC20",
+          expires_at: "2026-08-19T00:00:00.000Z",
         },
         { status: 201 },
       );
@@ -463,7 +485,7 @@ class HarnessState
     if (request.method === "GET" && path.endsWith("/cloudflare-dns")) {
       return Response.json({
         status: "authorized",
-        zone: "aixyte.com",
+        zone: "installation.example.test",
         scopes: ["dns.write", "zone.read"],
         expires_at: "2026-08-18T01:00:00.000Z",
       });

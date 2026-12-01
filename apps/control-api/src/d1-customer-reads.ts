@@ -135,7 +135,11 @@ export function createD1DeploymentDiagnosticsPort(
           ...(item.exceptionClass === null ? {} : { exception_class: item.exceptionClass }),
           ...(item.sourceFile === null
             ? {}
-            : { file: item.sourceFile, line: item.sourceLine, column: item.sourceColumn }),
+            : {
+                file: item.sourceFile,
+                ...(item.sourceLine === null ? {} : { line: item.sourceLine }),
+                ...(item.sourceColumn === null ? {} : { column: item.sourceColumn }),
+              }),
           ...(item.routeTemplate === null ? {} : { route: item.routeTemplate }),
           ...(item.requestId === null ? {} : { request_id: item.requestId }),
           ...(item.traceId === null ? {} : { trace_id: item.traceId }),

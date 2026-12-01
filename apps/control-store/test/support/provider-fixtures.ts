@@ -39,6 +39,7 @@ export async function seedDeploymentPlan(
     readonly sourceConnectionId?: string | undefined;
     /** The plan's cost estimate (default `{}`): the quote an accepted build is settled against. */
     readonly costEstimate?: unknown;
+    readonly risks?: readonly string[] | undefined;
   } = {},
 ): Promise<{ readonly sourceConnectionId: string }> {
   const db = project.shard;
@@ -90,7 +91,7 @@ export async function seedDeploymentPlan(
       ),
     db
       .prepare(
-        "INSERT INTO deployment_plans(organization_id, plan_id, project_id, source_connection_id, commit_sha, source_sha256, build_plan_sha256, runtime, impacts, risks, cost_estimate, created_at, expires_at, plan_sha256, framework_plan, environment_id, source_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'cloudflare_workers_edge_ssr', '[]', '[]', ?10, ?7, '2026-10-29T09:00:00.000000Z', ?6, ?8, ?9, 1)",
+        "INSERT INTO deployment_plans(organization_id, plan_id, project_id, source_connection_id, commit_sha, source_sha256, build_plan_sha256, runtime, impacts, risks, cost_estimate, created_at, expires_at, plan_sha256, framework_plan, environment_id, source_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'cloudflare_workers_edge_ssr', '[]', ?11, ?10, ?7, '2026-10-29T09:00:00.000000Z', ?6, ?8, ?9, 1)",
       )
       .bind(
         project.organizationId,
@@ -107,6 +108,7 @@ export async function seedDeploymentPlan(
             : JSON.stringify(frameworkPlan),
         environmentId,
         JSON.stringify(options.costEstimate ?? {}),
+        JSON.stringify(options.risks ?? []),
       ),
   ]);
   return { sourceConnectionId: connection };
@@ -119,6 +121,7 @@ export async function seedWfpPublication(
     operationId: string;
     environmentId?: string;
     frameworkPlan?: unknown;
+    risks?: readonly string[] | undefined;
     stagedAt?: string;
     headVersion?: number;
     gatewayRevision?: number;
@@ -148,6 +151,7 @@ export async function seedWfpPublication(
     input.frameworkPlan === undefined ? sourceFrameworkPlan(false) : input.frameworkPlan;
   await seedDeploymentPlan(project, ids.planId, frame, env, {
     sourceConnectionId: input.sourceConnectionId,
+    risks: input.risks,
   });
   const connection = (
     await db

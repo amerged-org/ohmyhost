@@ -354,6 +354,19 @@ describe("WorkOS user-key lifecycle over the real ControlRuntime service binding
     expect(await requestRows(s)).toEqual([]);
     expect(await requestRows(barred)).toEqual([]);
     expect((await post("/user-api-keys/create", { nope: 1 })).status).toBe(400);
+    const fresh = await seed(0);
+    expect(
+      (await create(fresh, "idem-bad-perm", { permissions: ["api-keys:manage"] })).status,
+    ).toBe(400);
+    const narrowed = await create(fresh, "idem-narrow-1", {
+      name: "local dev",
+      permissions: ["runtime:use"],
+    });
+    expect(narrowed.status).toBe(200);
+    expect(narrowed.body).toMatchObject({
+      replayed: false,
+      key: { name: "local dev", permissions: ["runtime:use"] },
+    });
   });
 
   it("loses no authority silently when the user is revoked after the claim and before the provider create returns", async () => {

@@ -78,7 +78,7 @@ function expectPrivateBoundary(name: string, configuration: WorkerConfiguration)
   // fetches any origin during the probe.
   expect(configuration.dispatch_namespaces?.[0]?.["outbound"]).toEqual({
     service: expect.stringMatching(
-      /^ohmyho-wfp-egress-(?:disabled|v3-poc-private-fullstack|production)$/u,
+      /^ohmyho-wfp-egress-(?:disabled|v5-poc-private-fullstack|production)$/u,
     ),
     parameters: ["EGRESS_CONTEXT"],
   });
@@ -172,7 +172,7 @@ describe("WFP management bundle boundary", () => {
           binding: "WFP_DISPATCH",
           namespace: "ohmyho-sandbox",
           outbound: {
-            service: "ohmyho-wfp-egress-v3-poc-private-fullstack",
+            service: "ohmyho-wfp-egress-v5-poc-private-fullstack",
             parameters: ["EGRESS_CONTEXT"],
           },
         },
@@ -229,7 +229,7 @@ describe("WFP management bundle boundary", () => {
           binding: "WFP_DISPATCH",
           namespace: `ohmyho-${namespace}`,
           outbound: {
-            service: `ohmyho-wfp-egress-${namespace === "production" ? "production" : "v3-poc-private-fullstack"}`,
+            service: `ohmyho-wfp-egress-${namespace === "production" ? "production" : "v5-poc-private-fullstack"}`,
             parameters: ["EGRESS_CONTEXT"],
           },
         },

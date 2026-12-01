@@ -25,7 +25,13 @@ interface Context {
   organizationId: string;
 }
 export interface UserApiKeyManagementPort {
-  create(input: Context & { name: string; idempotencyKey: string }): Promise<UserApiKeyCreation>;
+  create(
+    input: Context & {
+      name: string;
+      idempotencyKey: string;
+      permissions?: readonly string[];
+    },
+  ): Promise<UserApiKeyCreation>;
   list(input: Context & { after: string | null }): Promise<UserApiKeyPage>;
   revoke(input: Context & { keyId: string }): Promise<void>;
 }
@@ -95,7 +101,11 @@ export function createUserApiKeyManagementPort(binding: {
   return {
     async create(input) {
       const result = parseUserApiKeyCreation(
-        await call("create", input, { name: input.name, idempotencyKey: input.idempotencyKey }),
+        await call("create", input, {
+          name: input.name,
+          idempotencyKey: input.idempotencyKey,
+          ...(input.permissions === undefined ? {} : { permissions: [...input.permissions] }),
+        }),
       );
       if (result.key.organization_id !== input.organizationId)
         throw new UserApiKeyServiceError("service_unavailable");

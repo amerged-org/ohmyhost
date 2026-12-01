@@ -813,21 +813,27 @@ it("runs the maintained GitHub OAuth handler with a provider HTTP fixture and Po
         deliverMail: async () => {},
       },
     });
-    const bypassRequest = await bypassHandler.handle(
-      new Request(`${origin}/api/auth/v1/send-verification-email`, {
-        method: "POST",
-        headers: { origin, "content-type": "application/json", "idempotency-key": randomUUID() },
-        body: JSON.stringify({ email: bypassEmail }),
-      }),
-    );
-    expect(bypassRequest.status).toBe(200);
-    const bypassVerification = passwordMail[0];
-    if (!bypassVerification) throw new Error("missing_bypass_verification");
-    expect((await bypassHandler.handle(new Request(bypassVerification.url))).status).toBe(400);
+    const resendVerification = () =>
+      bypassHandler.handle(
+        new Request(`${origin}/api/auth/v1/send-verification-email`, {
+          method: "POST",
+          headers: { origin, "content-type": "application/json", "idempotency-key": randomUUID() },
+          body: JSON.stringify({ email: bypassEmail }),
+        }),
+      );
+    expect((await resendVerification()).status).toBe(200);
+    expect(passwordMail).toHaveLength(0);
     expect(
       (await pool.query("select status from native_user_policy where user_id=$1", [bypassUser]))
         .rows[0].status,
     ).toBe("pending");
+    await pool.query(
+      `insert into native_social_pending (user_id,provider,subject,realm_epoch,configuration_revision)
+        values ($1,'google','pending-social-resend',1,1)`,
+      [bypassUser],
+    );
+    expect((await resendVerification()).status).toBe(200);
+    expect(passwordMail).toHaveLength(1);
     await pool.query('delete from "rateLimit"');
     githubId = 77777;
     githubEmail = "provider-race@example.test";

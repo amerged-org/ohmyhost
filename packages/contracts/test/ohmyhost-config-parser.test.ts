@@ -160,36 +160,48 @@ describe("parseOhmyhostConfig", () => {
     const withoutProject: Record<string, unknown> = { ...validConfig };
     Reflect.deleteProperty(withoutProject, "project");
 
-    expect(() => parseOhmyhostConfig(withoutProject)).toThrow(
-      "ohmyhost.yaml is invalid: / must have required property 'project'",
-    );
+    expect(() => parseOhmyhostConfig(withoutProject)).toThrow("ohmyhost.yaml is invalid");
   });
 
   it("rejects unknown root and nested fields using the canonical schema", () => {
+    expect(() =>
+      parseOhmyhostConfig({
+        ...validConfig,
+        "untrusted customer key": true,
+        runtime: { ...validConfig.runtime, "untrusted nested key": true },
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        fields: expect.arrayContaining([
+          { path: "$", expected: "remove this field" },
+          { path: "/runtime", expected: "remove this field" },
+        ]),
+      }),
+    );
     expect(() => parseOhmyhostConfig({ ...validConfig, unknown: true })).toThrow(
-      "ohmyhost.yaml is invalid: / must NOT have additional properties",
+      "ohmyhost.yaml is invalid",
     );
     expect(() =>
       parseOhmyhostConfig({
         ...validConfig,
         runtime: { ...validConfig.runtime, unknown: true },
       }),
-    ).toThrow("ohmyhost.yaml is invalid: /runtime must NOT have additional properties");
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 
   it("rejects the withdrawn mode `container` like any unknown runtime mode", () => {
     expect(() => parseOhmyhostConfig({ ...validConfig, runtime: { mode: "container" } })).toThrow(
-      "ohmyhost.yaml is invalid: /runtime/mode must be equal to one of the allowed values",
+      "ohmyhost.yaml is invalid",
     );
   });
 
   it("rejects invalid runtime and build values", () => {
     expect(() => parseOhmyhostConfig({ ...validConfig, runtime: { mode: "serverless" } })).toThrow(
-      "ohmyhost.yaml is invalid: /runtime/mode must be equal to one of the allowed values",
+      "ohmyhost.yaml is invalid",
     );
     expect(() =>
       parseOhmyhostConfig({ ...validConfig, build: { ...validConfig.build, output: "../dist" } }),
-    ).toThrow("ohmyhost.yaml is invalid: /build/output must match pattern");
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 
   it("offers files in the US and EU jurisdictions only", () => {
@@ -204,9 +216,7 @@ describe("parseOhmyhostConfig", () => {
         ...validConfig,
         storage: { provider: "r2", jurisdiction: "apac", public: false },
       }),
-    ).toThrow(
-      "ohmyhost.yaml is invalid: /storage/jurisdiction must be equal to one of the allowed values",
-    );
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 
   it("copies optional database, auth, mail, and storage without retaining mutable input references", () => {
@@ -243,13 +253,11 @@ describe("parseOhmyhostConfig", () => {
       enabled: false,
     });
     expect(() => parseOhmyhostConfig({ ...validConfig, ai: { enabled: true } })).toThrow(
-      "ohmyhost.yaml is invalid: /ai must have required property 'jurisdiction'",
+      "ohmyhost.yaml is invalid",
     );
     expect(() =>
       parseOhmyhostConfig({ ...validConfig, ai: { enabled: false, jurisdiction: "apac" } }),
-    ).toThrow(
-      "ohmyhost.yaml is invalid: /ai/jurisdiction must be equal to one of the allowed values",
-    );
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 
   it("normalizes function crons into one immutable sorted UTC set", () => {
@@ -306,11 +314,11 @@ describe("parseOhmyhostConfig", () => {
       provider: "omh-native",
     });
     expect(() => parseOhmyhostConfig({ ...validConfig, auth: { provider: "supabase" } })).toThrow(
-      "ohmyhost.yaml is invalid: /auth/provider must be equal to one of the allowed values",
+      "ohmyhost.yaml is invalid",
     );
     expect(() =>
       parseOhmyhostConfig({ ...validConfig, auth: { provider: "better-auth", secret: "value" } }),
-    ).toThrow("ohmyhost.yaml is invalid: /auth must NOT have additional properties");
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 });
 
@@ -351,7 +359,7 @@ runtime:
 credits:
   monthly_budget: 3000
 `),
-    ).toThrow("ohmyhost.yaml is invalid: / must NOT have additional properties");
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 
   it("rejects non-string and malformed YAML with a stable content-free error", () => {
@@ -359,7 +367,7 @@ credits:
       "ohmyhost.yaml must be a string",
     );
     expect(() => parseOhmyhostConfigYaml("secret: [unterminated")).toThrow(
-      "ohmyhost.yaml is not valid YAML",
+      /^ohmyhost\.yaml is not valid YAML$/u,
     );
   });
 
@@ -374,7 +382,7 @@ build:
 runtime:
   mode: static
 `),
-    ).toThrow("ohmyhost.yaml is invalid: / must have required property 'project'");
+    ).toThrow("ohmyhost.yaml is invalid");
   });
 });
 

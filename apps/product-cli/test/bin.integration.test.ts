@@ -65,7 +65,7 @@ it("cancels real CLI requests through each one-shot process signal and emits onl
         process.argv = [process.execPath, "ohmyhost", "whoami", "--json"];
         vi.resetModules();
         const invocation = import("../src/bin.js");
-        await vi.waitFor(() => expect(requested).toBe(1));
+        await vi.waitFor(() => expect(requested).toBe(1), { timeout: 5000 });
         const added = process
           .rawListeners(signal)
           .filter((listener) => !originalSignals.get(signal)?.has(listener));

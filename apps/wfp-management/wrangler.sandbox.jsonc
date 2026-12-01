@@ -26,7 +26,7 @@
       "binding": "WFP_DISPATCH",
       "namespace": "ohmyho-sandbox",
       "outbound": {
-        "service": "ohmyho-wfp-egress-v3-poc-private-fullstack",
+        "service": "ohmyho-wfp-egress-v5-poc-private-fullstack",
         "parameters": ["EGRESS_CONTEXT"],
       },
     },

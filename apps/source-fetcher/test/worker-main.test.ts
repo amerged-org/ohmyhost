@@ -40,6 +40,7 @@ const CONTROL_CALLER = `export default {
         adapter: own("adapter"),
         requirement: own("requirement"),
         diagnostic: own("diagnostic"),
+        paths: own("paths"),
       });
     }
   },
@@ -52,7 +53,7 @@ import { inspectFrameworkArchive, normalizeSourceFetcherFailure } from "./src/so
 export class SourceInspectionProbe extends WorkerEntrypoint {
   async inspectArchive(archive) {
     try {
-      return await inspectFrameworkArchive(archive);
+      return await inspectFrameworkArchive(new Response(archive).body);
     } catch (error) {
       throw normalizeSourceFetcherFailure(error);
     }
@@ -196,11 +197,17 @@ describe("source fetcher Worker entrypoints", () => {
         revokedAt: null,
       },
     };
+    const { targetSource, ...buildSource } = descriptor;
+    const readBuildSource = vi.fn(async () => ({
+      ...buildSource,
+      commitSha: targetSource.commitSha,
+    }));
     const beginArchive = vi.fn(async () => {
       throw new Error("preview must not create a build upload");
     });
     workerState.env = {
       PREVIEW_CONTROL: { readSource: async () => (revoked ? null : descriptor) },
+      JOB_BUILD_AUTHORITY: { readBuildSource },
       BUILD_RUNNER: { beginArchive },
       BUILD_OBJECTS_BUCKET_US: "ohmyho-builds-development",
       BUILD_OBJECTS_BUCKET_EU: "ohmyho-builds-development-eu",
@@ -284,6 +291,35 @@ describe("source fetcher Worker entrypoints", () => {
       });
       expect(beginArchive).not.toHaveBeenCalled();
       expect(JSON.stringify(delta)).not.toContain("private-local-installation-token");
+      // The same exact-commit request reads the version's migration files for Control; this one declares no database.
+      expect(
+        await service.readMigrationBundle({
+          organizationId: id,
+          billingEpochId: id,
+          projectId: id,
+          environmentId: id,
+          operationId: id,
+          idempotencyKey: "migrate-bundle",
+          sourceConnectionId: id,
+          repository: descriptor.repository,
+          commitSha,
+          grant: descriptor.grant,
+        }),
+      ).toMatchObject({ databaseEnabled: false, migrations: [] });
+      const { JobSourceArchiveRuntime } = await import("../src/worker-main.js");
+      const jobSource = new JobSourceArchiveRuntime({} as never, {} as never);
+      const job = {
+        scope: { organizationId: id, projectId: id, environmentId: id },
+        versionId: id,
+      };
+      const capture = await jobSource.readArchive(job);
+      expect(new Uint8Array(await capture.arrayBuffer())).toEqual(new Uint8Array(archive));
+      expect(capture.headers.get("cache-control")).toBe("no-store");
+      expect(readBuildSource.mock.calls).toEqual([[job], [job]]);
+      readBuildSource
+        .mockResolvedValueOnce({ ...buildSource, commitSha })
+        .mockResolvedValueOnce({ ...buildSource, commitSha: "b".repeat(40) });
+      await expect(jobSource.readArchive(job)).rejects.toThrow();
       const count = requests.length;
       revoked = true;
       await expect(service.previewDiff(request)).rejects.toThrow("Preview source is unavailable");
@@ -343,18 +379,29 @@ describe("source fetcher Worker entrypoints", () => {
         ],
       }),
     );
-    const inspect = async (files: Readonly<Record<string, string>>): Promise<unknown> => {
+    const inspect = async (
+      input: Readonly<Record<string, string>> | Uint8Array,
+    ): Promise<unknown> => {
       const response = await runtime.dispatchFetch("https://control.invalid/inspect", {
         method: "POST",
-        body: await gzipTar(sourceEntries(files)),
+        body: input instanceof Uint8Array ? input : await gzipTar(sourceEntries(input)),
       });
       return response.json();
     };
     try {
-      const planned = await inspectFrameworkArchive(await gzipTar(sourceEntries(customer.files)));
+      const gzip = await gzipTar(sourceEntries(customer.files));
+      const planned = await inspectFrameworkArchive(gzip);
       expect(await inspect(customer.files)).toEqual({
         adapter: "nextjs",
         buildPlanSha256: planned.buildPlanSha256,
+      });
+      expect(await inspect(gzip.slice(0, -8))).toMatchObject({
+        code: "source_fetch_transport_failed",
+      });
+      expect(
+        await inspect(await gzipTar(viteEntries([{ path: "fixture/link", type: 50 }]))),
+      ).toMatchObject({
+        code: "source_archive_unsupported",
       });
       const version = await inspect({
         ...incident.files,
@@ -380,9 +427,32 @@ describe("source fetcher Worker entrypoints", () => {
         code: "source_framework_conversion_required",
         adapter: null,
         requirement: null,
-        diagnostic: configuration.diagnostic,
+        diagnostic: {
+          ...configuration.diagnostic,
+          fields: [{ path: "$", expected: "valid YAML" }],
+          example: { framework: "nextjs", package_manager: "npm", runtime: "edge" },
+        },
       });
-      expect(JSON.stringify([version, invalidConfiguration])).not.toContain(marker);
+      const syntax = await inspect({
+        ...customer.files,
+        "app/page.tsx": `export const invalid = ; // ${marker}\n`,
+      });
+      expect(syntax).toMatchObject({
+        code: "source_framework_conversion_required",
+        diagnostic: { code: "source_syntax_error", path: "app/page.tsx", line: 1, column: 24 },
+      });
+      // A preview names the refused migration files, so their paths cross the boundary too.
+      const migrations = await inspect({
+        ...customer.files,
+        "ohmyhost.yaml": `${customer.files["ohmyhost.yaml"]}database:\n  enabled: true\n  migrations: postgres/migrations\n`,
+        "postgres/migrations/0001_inquiries.sql":
+          "create table public.items(id uuid primary key);\n",
+      });
+      expect(migrations).toMatchObject({
+        code: "source_migration_filename_noncanonical",
+        paths: ["postgres/migrations/0001_inquiries.sql"],
+      });
+      expect(JSON.stringify([version, invalidConfiguration, syntax])).not.toContain(marker);
     } finally {
       await runtime.dispose();
     }

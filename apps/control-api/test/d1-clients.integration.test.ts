@@ -175,8 +175,8 @@ it("serves the released CLI and its generated SDK from the real Control API over
 
   // The managed database: the observed state and one bounded write through the PGCF management Worker.
   expect(await api.getDatabaseCompute({ projectId, environment: "dev" })).toMatchObject({
-    project_id: projectId,
-    environment: "dev",
+    status: "not_set_up",
+    next_step: expect.stringContaining("ohmyhost.yaml"),
   });
   expect(
     await api.writeProjectDatabase({
@@ -320,7 +320,7 @@ it("serves the local MCP tools from the same real Control API over the Core", as
 
     expect(
       await call("database_compute_get", { project_id: projectId, environment: "dev" }),
-    ).toMatchObject({ project_id: projectId, environment: "dev" });
+    ).toEqual({ status: "not_set_up", next_step: expect.stringContaining("ohmyhost.yaml") });
     expect(
       await call("database_write", {
         project_id: projectId,
@@ -342,6 +342,18 @@ it("serves the local MCP tools from the same real Control API over the Core", as
     expect(await call("feedback_status", { feedback_id: receipt["id"] })).toMatchObject({
       id: receipt["id"],
       status: "received",
+    });
+
+    // Cloud Runtime Bridge resolves the project's default environment through real Core RPC.
+    const resolved = await f.fetchApi(
+      new Request(`${f.origin}/v1/projects/${projectId}/environments/default/runtime/resolve`, {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+    );
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({
+      project_id: projectId,
+      environment_name: "dev",
     });
   } finally {
     await mcp.close();

@@ -1,8 +1,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  CLOUDFLARE_DNS_CONFIRMATION_PATH,
+  CLOUDFLARE_DNS_CONFIRMATION_COOKIE,
+  CLOUDFLARE_DNS_FORWARD_TOKEN,
+} from "@ohmyhost/contracts/platform-origins";
+import { CloudflareAuthorizationClosedError } from "@ohmyhost/database";
 import { parseProjectHandle } from "@ohmyhost/project-handles";
 import { parseUlid } from "@ohmyhost/platform";
 
-const AUTHORIZATION_TTL_MILLISECONDS = 10 * 60 * 1_000;
+const AUTHORIZATION_TTL_MILLISECONDS = 24 * 60 * 60 * 1_000;
 const ZONE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 
 interface CloudflareDomainManagementClock {
@@ -29,8 +35,11 @@ export interface CloudflareTokenCipher {
 }
 
 export interface CloudflareCustomerOAuthProvider {
-  authorizationUrl(input: { readonly state: string }): string;
-  exchangeAuthorizationCode(code: string): Promise<{
+  authorizationUrl(input: { readonly state: string; readonly codeChallenge?: string }): string;
+  exchangeAuthorizationCode(
+    code: string,
+    codeVerifier?: string,
+  ): Promise<{
     readonly accessToken: string;
     readonly refreshToken: string;
     readonly expiresInSeconds: number;
@@ -75,19 +84,34 @@ export interface CloudflareDomainManagementPersistence {
     readonly issuedAt: string;
     readonly expiresAt: string;
   }>;
-  /** Consumes the state only for the user who started it; any other principal leaves it open and gets null. */
-  consumeAuthorization(input: {
+  readAuthorization(input: {
     readonly authorizationId: string;
     readonly stateSha256: Uint8Array;
-    readonly principalId: string;
-    readonly consumedAt: string;
+    readonly now: string;
   }): Promise<{
     readonly organizationId: string;
     readonly projectId: string;
-    readonly authorizationId: string;
     readonly principalId: string;
-    readonly zoneName: string;
+    readonly workosOrganizationId: string;
+    readonly projectName: string;
+    readonly zone: string;
   } | null>;
+  /** Only the authenticated browser-state proof may request consumption. */
+  consumeAuthorization(input: {
+    readonly authorizationId: string;
+    readonly stateSha256: Uint8Array;
+    readonly consumedAt: string;
+  }): Promise<
+    | {
+        readonly organizationId: string;
+        readonly projectId: string;
+        readonly authorizationId: string;
+        readonly principalId: string;
+        readonly zoneName: string;
+      }
+    | "refresh_in_progress"
+    | null
+  >;
   putGrant(input: {
     readonly organizationId: string;
     readonly projectId: string;
@@ -146,7 +170,7 @@ export function createCloudflareDomainManagementRuntime(dependencies: {
     async beginAuthorization(rawInput: unknown) {
       const input = parseBeginAuthorizationInput(rawInput);
       const authorizationId = dependencies.ids.next();
-      const state = await oauthState(dependencies.stateSigner, authorizationId, input);
+      const state = await handoffToken(dependencies.stateSigner, authorizationId, input);
       const issuedAt = dependencies.clock.now();
       const expiresAt = new Date(issuedAt.getTime() + AUTHORIZATION_TTL_MILLISECONDS);
       const claimed = await dependencies.persistence.claimAuthorization({
@@ -158,7 +182,7 @@ export function createCloudflareDomainManagementRuntime(dependencies: {
         issuedAt: issuedAt.toISOString(),
         expiresAt: expiresAt.toISOString(),
       });
-      const claimedState = await oauthState(dependencies.stateSigner, claimed.authorizationId, {
+      const claimedState = await handoffToken(dependencies.stateSigner, claimed.authorizationId, {
         organizationId: claimed.organizationId,
         projectId: claimed.projectId,
         actorId: claimed.principalId,
@@ -167,12 +191,52 @@ export function createCloudflareDomainManagementRuntime(dependencies: {
         zone: claimed.zoneName,
       });
       if (!equalDigest(claimed.stateSha256, sha256(claimedState))) {
-        throw new CloudflareDomainManagementConflictError();
+        throw new CloudflareAuthorizationClosedError();
       }
+      const origin =
+        dependencies.platform === "production"
+          ? "https://app.ohmyho.st"
+          : "https://dev.app.ohmyho.st";
+      const url = new URL(CLOUDFLARE_DNS_CONFIRMATION_PATH, origin);
+      url.searchParams.set("request", claimedState);
       return Object.freeze({
         authorizationId: claimed.authorizationId,
-        authorizationUrl: dependencies.oauth.authorizationUrl({ state: claimedState }),
+        authorizationUrl: url.href,
         expiresAt: claimed.expiresAt,
+      });
+    },
+
+    async readAuthorization(rawInput: unknown) {
+      const input = exactRecord(rawInput, ["request"]);
+      const request = String(input["request"]);
+      const authorizationId = CLOUDFLARE_DNS_FORWARD_TOKEN.exec(request)?.[1];
+      if (!authorizationId) return null;
+      return dependencies.persistence.readAuthorization({
+        authorizationId,
+        stateSha256: sha256(request),
+        now: dependencies.clock.now().toISOString(),
+      });
+    },
+
+    async startAuthorization(rawInput: unknown) {
+      const input = exactRecord(rawInput, ["request", "confirmation"]);
+      const request = String(input["request"]);
+      const confirmation = String(input["confirmation"]);
+      const authorizationId = CLOUDFLARE_DNS_FORWARD_TOKEN.exec(request)?.[1];
+      if (!authorizationId || !CLOUDFLARE_DNS_CONFIRMATION_COOKIE.test(confirmation)) return null;
+      const stateSha256 = sha256(request);
+      if (!equalDigest(stateSha256, Buffer.from(confirmation.slice(44), "hex"))) return null;
+      const pending = await dependencies.persistence.readAuthorization({
+        authorizationId,
+        stateSha256,
+        now: dependencies.clock.now().toISOString(),
+      });
+      if (pending === null) return null;
+      const state = await browserState(dependencies.stateSigner, authorizationId, confirmation);
+      const verifier = await codeVerifier(dependencies.stateSigner, authorizationId, confirmation);
+      return dependencies.oauth.authorizationUrl({
+        state,
+        codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
       });
     },
 
@@ -201,29 +265,51 @@ export function createCloudflareDomainManagementRuntime(dependencies: {
 
     async completeAuthorization(rawInput: unknown) {
       const input = parseCallbackInput(rawInput);
-      const authorizationId = input.state.slice(0, 26);
+      const authorizationId = CLOUDFLARE_DNS_FORWARD_TOKEN.exec(input.state)?.[1];
+      if (!authorizationId) return Object.freeze({ status: "invalid" as const });
+      const expected = await browserState(
+        dependencies.stateSigner,
+        authorizationId,
+        input.confirmation,
+      );
+      if (!equalDigest(sha256(expected), sha256(input.state)))
+        return Object.freeze({ status: "invalid" as const });
+      const verifier = await codeVerifier(
+        dependencies.stateSigner,
+        authorizationId,
+        input.confirmation,
+      );
       const consumed = await dependencies.persistence.consumeAuthorization({
         authorizationId,
-        stateSha256: sha256(input.state),
-        principalId: input.principalId,
+        stateSha256: Uint8Array.from(Buffer.from(input.confirmation.slice(44), "hex")),
         consumedAt: dependencies.clock.now().toISOString(),
       });
-      if (consumed === null) return Object.freeze({ status: "invalid" as const });
+      if (consumed === null || consumed === "refresh_in_progress")
+        return Object.freeze({ status: consumed ?? ("invalid" as const) });
       let tokens;
       try {
-        tokens = await dependencies.oauth.exchangeAuthorizationCode(input.code);
+        tokens = await dependencies.oauth.exchangeAuthorizationCode(input.code, verifier);
       } catch {
         return Object.freeze({ status: "token_exchange_failed" as const });
       }
-      // A token pair that no grant stores is revoked at Cloudflare, so the account never keeps a live DNS-write
-      // grant that nothing can revoke. A failed revoke keeps the status of the callback.
+      // Ask Cloudflare to revoke a token pair that could not be stored as a project grant.
       const abandon = async (
-        status: "zone_observe_failed" | "token_encrypt_failed" | "grant_persist_failed",
+        status:
+          | "wrong_zone"
+          | "zone_observe_failed"
+          | "token_encrypt_failed"
+          | "grant_persist_failed",
       ) => {
         try {
           await dependencies.oauth.revokeRefreshToken(tokens.refreshToken);
         } catch {
-          /* The status below is the callback's answer; the revoke is best-effort. */
+          console.warn("CLOUDFLARE_OAUTH_REVOCATION_FAILED", { authorizationId, status });
+          return Object.freeze({
+            status:
+              status === "wrong_zone"
+                ? ("wrong_zone_revocation_failed" as const)
+                : ("revocation_failed" as const),
+          });
         }
         return Object.freeze({ status });
       };
@@ -234,7 +320,7 @@ export function createCloudflareDomainManagementRuntime(dependencies: {
         return abandon("zone_observe_failed");
       }
       if (zone.state !== "found" || zone.zoneName !== consumed.zoneName) {
-        return abandon("zone_observe_failed");
+        return abandon("wrong_zone");
       }
       const connectedAt = dependencies.clock.now();
       const associatedData = grantAssociatedData(consumed);
@@ -275,13 +361,6 @@ export function createCloudflareDomainManagementRuntime(dependencies: {
   });
 }
 
-export class CloudflareDomainManagementConflictError extends Error {
-  public constructor() {
-    super("Cloudflare domain-management state conflicts with the requested operation");
-    this.name = "CloudflareDomainManagementConflictError";
-  }
-}
-
 export class CloudflareZoneNotBoundError extends Error {
   public constructor() {
     super(
@@ -291,7 +370,7 @@ export class CloudflareZoneNotBoundError extends Error {
   }
 }
 
-async function oauthState(
+async function handoffToken(
   signer: CloudflareOAuthStateSigner,
   authorizationId: string,
   input: {
@@ -306,7 +385,7 @@ async function oauthState(
   requireUlid(authorizationId);
   const signature = await signer.sign(
     JSON.stringify([
-      "ohmyhost.cloudflare-oauth-state/v1",
+      "ohmyhost.cloudflare-dns-handoff/v1",
       authorizationId,
       input.organizationId,
       input.projectId,
@@ -319,7 +398,33 @@ async function oauthState(
   if (!/^[A-Za-z0-9_-]{43}$/u.test(signature)) {
     throw new TypeError("Cloudflare OAuth state signer returned an invalid signature");
   }
-  return `${authorizationId}.${signature}`;
+  return `f1.${authorizationId}.${signature}`;
+}
+
+async function browserState(
+  signer: CloudflareOAuthStateSigner,
+  authorizationId: string,
+  confirmation: string,
+): Promise<string> {
+  const signature = await signer.sign(
+    JSON.stringify(["ohmyhost.cloudflare-dns-browser/v2", authorizationId, confirmation]),
+  );
+  if (!/^[A-Za-z0-9_-]{43}$/u.test(signature))
+    throw new TypeError("Cloudflare OAuth state signer returned an invalid signature");
+  return `f1.${authorizationId}.${signature}`;
+}
+
+async function codeVerifier(
+  signer: CloudflareOAuthStateSigner,
+  authorizationId: string,
+  confirmation: string,
+): Promise<string> {
+  const verifier = await signer.sign(
+    JSON.stringify(["ohmyhost.cloudflare-dns-pkce/v1", authorizationId, confirmation]),
+  );
+  if (!/^[A-Za-z0-9_-]{43}$/u.test(verifier))
+    throw new TypeError("Cloudflare OAuth state signer returned an invalid verifier");
+  return verifier;
 }
 
 function parseBeginAuthorizationInput(value: unknown) {
@@ -358,7 +463,7 @@ function parseBeginAuthorizationInput(value: unknown) {
 function validCustomerZone(value: string): boolean {
   return (
     ZONE.test(value) &&
-    !value.endsWith(".poc.aixyte.com") &&
+    !value.endsWith(".poc.installation.example.test") &&
     value !== "omh.st" &&
     !value.endsWith(".omh.st") &&
     value !== "ohmyho.st" &&
@@ -392,20 +497,17 @@ function parseConfigureDomainsInput(value: unknown) {
 }
 
 function parseCallbackInput(value: unknown) {
-  const input = exactRecord(value, ["code", "principalId", "state"]);
+  const input = exactRecord(value, ["code", "confirmation", "state"]);
   const code = String(input["code"]);
   const state = String(input["state"]);
-  const principalId = String(input["principalId"]);
+  const confirmation = String(input["confirmation"]);
   if (
     !/^[A-Za-z0-9._~-]{8,2048}$/u.test(code) ||
-    !/^[0-7][0-9A-HJKMNP-TV-Z]{25}\.[A-Za-z0-9_-]{43}$/u.test(state) ||
-    principalId.length < 1 ||
-    principalId.length > 256 ||
-    containsControlCharacter(principalId)
+    !CLOUDFLARE_DNS_CONFIRMATION_COOKIE.test(confirmation)
   ) {
     throw new TypeError("Cloudflare OAuth callback is invalid");
   }
-  return Object.freeze({ code, state, principalId });
+  return Object.freeze({ code, state, confirmation });
 }
 
 function parseScope(value: unknown, keys: readonly string[]) {

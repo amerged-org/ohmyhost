@@ -67,6 +67,18 @@ export const nativeConfigResponse = nativeConfigUpdate
       value.allowedRedirectPaths.includes(value.resetPasswordPath) &&
       value.allowedRedirectPaths.includes(value.invitationPath),
   );
+const prerequisite = z.enum(["done", "missing"]);
+export const nativeAuthPrerequisites = z.strictObject({
+  plan: prerequisite,
+  project_approval: prerequisite,
+  sender_domain: prerequisite,
+  app_identity: prerequisite,
+});
+const nativeAuthNotSetUp = z.strictObject({
+  status: z.literal("not_set_up"),
+  readiness: nativeAuthPrerequisites,
+});
+export const nativeConfigReadResponse = z.union([nativeConfigResponse, nativeAuthNotSetUp]);
 export const nativeProviderResponse = z.strictObject({
   provider: z.enum(["google", "github"]),
   enabled: z.boolean(),
@@ -97,7 +109,7 @@ type UserAction = "invite" | "suspend" | "reactivate" | "revoke-sessions";
 
 /** Implementations recheck current Owner authority at their private mutation boundary. */
 export interface NativeAuthManagementPort {
-  getConfiguration(input: Scope): Promise<z.output<typeof nativeConfigResponse> | null>;
+  getConfiguration(input: Scope): Promise<z.output<typeof nativeConfigReadResponse> | null>;
   updateConfiguration(
     input: Mutation & { body: z.output<typeof nativeConfigUpdate> },
   ): Promise<z.output<typeof nativeConfigResponse>>;

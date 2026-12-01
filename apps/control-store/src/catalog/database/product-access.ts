@@ -701,6 +701,7 @@ export async function recordProductDatabaseEventAudit(context: CatalogContext, r
   return runOnOrganization(context, input.organizationId, (db) => ({
     name: "productDatabase.recordEventAudit",
     input,
+    retryOn: ["precondition_changed"],
     read: async (reader: D1Database) => ({
       present:
         (await reader
@@ -733,6 +734,21 @@ export async function recordProductDatabaseEventAudit(context: CatalogContext, r
         : present
           ? {
               statements: [
+                ...(input.eventType === "ProjectExportDownloadLinkIssuedV1"
+                  ? [
+                      guard(
+                        db,
+                        "precondition_changed",
+                        "(SELECT count(*) FROM audit_events WHERE organization_id=?1 AND event_type=?2 AND occurred_at>=?3) >= ?4",
+                        [
+                          input.organizationId,
+                          input.eventType,
+                          addMilliseconds(input.occurredAt, -60000),
+                          EXPORT_LINKS_PER_MINUTE,
+                        ],
+                      ),
+                    ]
+                  : []),
                 db
                   .prepare(
                     "INSERT INTO audit_events(organization_id,audit_event_id,project_id,operation_id,event_type,actor_type,actor_id,payload,occurred_at,billing_epoch_id) SELECT ?1,?2,?3,NULL,?4,'principal',?5,?6,?7,p.active_billing_epoch_id FROM projects p WHERE p.organization_id=?1 AND p.project_id=?3",

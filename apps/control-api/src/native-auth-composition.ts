@@ -5,7 +5,7 @@ import {
 } from "./d1-native-auth-management.js";
 import { createNativeAuthUserPort } from "./native-auth-users.js";
 import type { createEnvironmentSecretCipherKeyring } from "./environment-secret-cipher.js";
-import { nativeAuthRefusalFor } from "./native-auth-management.js";
+import { nativeAuthPrerequisites, nativeAuthRefusalFor } from "./native-auth-management.js";
 
 export type NativeAuthCatalog = NativeAuthManagementDependencies["catalog"] & {
   readNativeAuthReadiness(input: unknown): Promise<unknown>;
@@ -36,6 +36,7 @@ const readinessSchema = z.strictObject({
   sender: z.boolean(),
   origin: z.boolean(),
   storage: z.boolean(),
+  prerequisites: nativeAuthPrerequisites.optional(),
 });
 
 /** Compose only private bindings; absence or uncertainty never fabricates a successful operation. */
@@ -81,8 +82,13 @@ export function createNativeAuthManagementComposition(input: {
         input.catalog.readNativeAuthConfig(selected),
         input.catalog.readNativeAuthReadiness(selected),
       ]);
-      if (config === null || raw === null) throw new Error("native_auth_readiness_unavailable");
-      return { canonicalOrigin: config.canonicalOrigin, readiness: readinessSchema.parse(raw) };
+      if (raw === null) return null;
+      const { prerequisites, ...readiness } = readinessSchema.parse(raw);
+      return {
+        canonicalOrigin: config?.canonicalOrigin ?? null,
+        readiness,
+        ...(prerequisites === undefined ? {} : { prerequisites }),
+      };
     },
   });
 }

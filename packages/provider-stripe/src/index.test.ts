@@ -34,6 +34,7 @@ async function fixture() {
     moreCustomers: false,
   };
   const subscriptions: Record<string, unknown>[] = [];
+  const historicInvoices: Record<string, unknown>[] = [];
   const cards: Record<string, unknown>[] = [];
   const disputes: Record<string, unknown>[] = [];
   const requests: {
@@ -305,6 +306,7 @@ async function fixture() {
                                           customer: null,
                                         }
                                       : session;
+    const result = path === "/v1/invoices" ? { has_more: false, data: historicInvoices } : value;
     res.writeHead(behavior.status, {
       "content-type": "application/json",
       "request-id": "req_fixture",
@@ -312,7 +314,7 @@ async function fixture() {
     res.end(
       JSON.stringify(
         behavior.status === 200
-          ? value
+          ? result
           : {
               error: {
                 type: "invalid_request_error",
@@ -346,6 +348,7 @@ async function fixture() {
     disputes,
     listedSessions,
     subscriptions,
+    historicInvoices,
     cards,
     retrievedSubscription,
     listedCustomers,
@@ -386,19 +389,23 @@ describe("closed Stripe billing boundary", () => {
   it("distinguishes terminal subscriptions from active or recoverable ones without accepting incomplete or foreign inventory", async () => {
     const f = await fixture(),
       scope = { organizationId, customerId: "cus_one", checkoutId };
-    expect(await f.provider.hasPaidPurchase(scope)).toBe(false);
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("first");
     const subscription = { id: "sub_one", customer: "cus_one", livemode: false, status: "active" };
     f.subscriptions.push(subscription);
     for (const status of ["active", "past_due", "unpaid", "paused", "incomplete", "trialing"]) {
       subscription.status = status;
-      expect(await f.provider.hasPaidPurchase(scope)).toBe(true);
+      expect(await f.provider.paidCheckoutStatus(scope)).toBe("blocked");
     }
     for (const status of ["canceled", "incomplete_expired"]) {
       subscription.status = status;
-      expect(await f.provider.hasPaidPurchase(scope)).toBe(false);
+      expect(await f.provider.paidCheckoutStatus(scope)).toBe("first");
     }
     // another subscription Checkout that is still open could become a second plan; this checkout's own cannot
     subscription.status = "canceled";
+    f.historicInvoices.push({ ...f.invoice, subtotal: 0, amount_paid: 0 });
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("first");
+    f.historicInvoices.push(f.invoice);
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("returning");
     const open = {
       ...f.session,
       id: "cs_test_two",
@@ -407,26 +414,26 @@ describe("closed Stripe billing boundary", () => {
       client_reference_id: "00000000000000000000000009",
     };
     f.listedSessions.push(open);
-    expect(await f.provider.hasPaidPurchase(scope)).toBe(true);
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("blocked");
     open.client_reference_id = checkoutId;
-    expect(await f.provider.hasPaidPurchase(scope)).toBe(false);
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("returning");
     open.client_reference_id = "00000000000000000000000009";
     open.status = "expired";
-    expect(await f.provider.hasPaidPurchase(scope)).toBe(false);
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("returning");
     open.status = "open";
     open.customer = "cus_foreign";
-    expect(await f.provider.hasPaidPurchase(scope)).toBe(false);
+    expect(await f.provider.paidCheckoutStatus(scope)).toBe("returning");
     f.behavior.moreSessions = true;
-    await expect(f.provider.hasPaidPurchase(scope)).rejects.toThrow("stripe_response_invalid");
+    await expect(f.provider.paidCheckoutStatus(scope)).rejects.toThrow("stripe_response_invalid");
     f.behavior.moreSessions = false;
     f.listedSessions.pop();
     subscription.customer = "cus_foreign";
-    await expect(f.provider.hasPaidPurchase(scope)).rejects.toThrow("stripe_response_invalid");
+    await expect(f.provider.paidCheckoutStatus(scope)).rejects.toThrow("stripe_response_invalid");
     f.subscriptions.length = 0;
     f.behavior.moreSubscriptions = true;
-    await expect(f.provider.hasPaidPurchase(scope)).rejects.toThrow("stripe_response_invalid");
+    await expect(f.provider.paidCheckoutStatus(scope)).rejects.toThrow("stripe_response_invalid");
     f.behavior.status = 503;
-    await expect(f.provider.hasPaidPurchase(scope)).rejects.toThrow("stripe_unavailable");
+    await expect(f.provider.paidCheckoutStatus(scope)).rejects.toThrow("stripe_unavailable");
   });
   it("recovers only the exact original checkout and never treats incomplete or foreign inventory as absence", async () => {
     const f = await fixture();
@@ -489,6 +496,7 @@ describe("closed Stripe billing boundary", () => {
         mode: "test",
         subscriptionId: "sub_one",
         invoiceId: "in_paid",
+        initialSubscriptionInvoice: true,
         paymentIntentId: "pi_paid",
         amountSubtotal: 1000,
         amountTotal: 1210,
@@ -695,6 +703,35 @@ describe("closed Stripe billing boundary", () => {
       url: null,
       paid: false,
     });
+    const paidFixture = await fixture();
+    Object.assign(paidFixture.session, {
+      mode: "subscription",
+      metadata: { ...paidFixture.session.metadata, ohmyhost_offer: "paid" },
+      line_items: {
+        has_more: false,
+        data: [
+          {
+            quantity: 1,
+            price: {
+              id: "price_paid",
+              currency: "usd",
+              unit_amount: 1000,
+              tax_behavior: "exclusive",
+            },
+          },
+        ],
+      },
+    });
+    await paidFixture.provider.createCheckout({
+      ...input,
+      offer: "paid",
+      expiresAt: new Date(paidFixture.session.expires_at * 1000).toISOString(),
+    });
+    const paidCall = paidFixture.requests.find((r) => r.path === "/v1/checkout/sessions");
+    expect(paidCall?.body.get("success_url")).toBe(
+      "https://dev.app.ohmyho.st/billing?checkout=subscription_created",
+    );
+    expect(paidCall?.body.get("cancel_url")).toBe("https://dev.app.ohmyho.st/billing");
   });
 
   it("rejects foreign customers and altered payment facts; paid is based on the verified provider result", async () => {

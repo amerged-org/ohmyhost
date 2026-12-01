@@ -4,11 +4,13 @@ import type {
   ProjectDispatchRuntimeBinding,
   ProjectWorkflowRuntimeBinding,
 } from "./core-persistence.js";
-import type { CloudflareQueueBinding, CloudflareWorkflowBinding } from "./runtime-types.js";
+import type { CloudflareWorkflowBinding } from "./runtime-types.js";
 export interface CorePublisherBindings {
   readonly RUNTIME_CONFIGURATION_STATE: "configured";
   readonly PROJECT_DISPATCH_RUNTIME: ProjectDispatchRuntimeBinding;
-  readonly PROJECT_PROVISIONING_QUEUE: CloudflareQueueBinding<string>;
+  readonly PROJECT_PROVISIONING_WORKFLOW: CloudflareWorkflowBinding;
+  readonly DEPLOYMENT_WORKFLOW: CloudflareWorkflowBinding<ProductCommandMessageV1>;
+  readonly MANAGED_SOURCE_PROCESSOR: ManagedSourceProcessorBinding;
 }
 export interface CoreConsumerBindings {
   readonly RUNTIME_CONFIGURATION_STATE: "configured";
@@ -64,7 +66,9 @@ export function readCoreConsumerBindings(raw: unknown): CoreConsumerBindings {
 }
 export function readCorePublisherBindings(raw: unknown): CorePublisherBindings {
   const r = record(raw);
-  methods(r["PROJECT_PROVISIONING_QUEUE"], ["send"]);
+  methods(r["PROJECT_PROVISIONING_WORKFLOW"], ["create", "get"]);
+  methods(r["DEPLOYMENT_WORKFLOW"], ["create", "get"]);
+  methods(r["MANAGED_SOURCE_PROCESSOR"], ["process", "initialize"]);
   methods(r["PROJECT_DISPATCH_RUNTIME"], [
     "claimProvisioningDispatch",
     "recoverProvisioningDispatch",

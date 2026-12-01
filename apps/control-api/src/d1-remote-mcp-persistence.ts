@@ -89,7 +89,7 @@ export function createD1RemoteMcpPersistence(runtime: D1RemoteMcpRuntime): Remot
     },
     completeGithub: (requestHash, succeeded) =>
       runtime.completeMcpGithub({ requestHash, succeeded }),
-    ensureConnectionProof: (identity, projectId, now) =>
+    ensureConnectionProof: (identity, projectId, now, readable) =>
       runtime.ensureMcpConnectionProof({
         organizationId: identity.organizationId,
         userId: identity.userId,
@@ -97,6 +97,7 @@ export function createD1RemoteMcpPersistence(runtime: D1RemoteMcpRuntime): Remot
         consentHash: identity.consentHash,
         projectId,
         now,
+        ...(readable ? { readable } : {}),
       }),
     revoke: (identity, now) =>
       runtime.revokeMcpConsent({

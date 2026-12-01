@@ -201,7 +201,7 @@ describe("QA database Worker", () => {
       const execute = (operation: "query" | "transaction", input: unknown) =>
         worker.execute({ platform: "development", scope, operation, input });
       await expect(
-        execute("query", statement("CREATE TEMP TABLE qa_boundary_notes(id integer)")),
+        execute("query", statement("CREATE TABLE qa_boundary_notes(id integer)")),
       ).resolves.toMatchObject({ command: "CREATE" });
       await expect(
         execute("query", statement("INSERT INTO qa_boundary_notes VALUES (1)")),

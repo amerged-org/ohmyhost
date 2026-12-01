@@ -303,6 +303,9 @@ export async function assertW25ApiContractPack(): Promise<void> {
   }
   denied = "mail-domains:read";
   expect((await request(bindingPath)).status).toBe(404);
+  returnNull = true;
+  expect((await request(bindingPath)).status).toBe(404);
+  returnNull = false;
   denied = "mail-domains:use";
   expect((await request(bindingPath, "DELETE", { expected_revision: 1 })).status).toBe(404);
   denied = "";
@@ -352,8 +355,17 @@ export async function assertW25ApiContractPack(): Promise<void> {
     ).status,
   ).toBe(400);
   returnNull = true;
-  expect((await request(identityPath)).status).toBe(404);
-  expect((await request(bindingPath)).status).toBe(404);
+  for (const [path, tool] of [
+    [identityPath, "application_domain_identity_declare"],
+    [bindingPath, "mail_binding_set"],
+  ] as const) {
+    const absent = await request(path);
+    expect(absent.status).toBe(200);
+    expect(await absent.json()).toEqual({
+      status: "not_set_up",
+      next_step: expect.stringContaining(tool),
+    });
+  }
   returnNull = false;
   failPrivate = "mail_domain_mismatch";
   expect(

@@ -38,6 +38,7 @@
     },
   ],
   "services": [
+    { "binding": "PASSWORD_WORKER", "service": "ohmyho-project-password-production" },
     {
       "binding": "PROJECT_PREVIEW_AUTHORITY",
       "service": "ohmyho-control-store-production",

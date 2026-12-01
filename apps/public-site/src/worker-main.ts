@@ -212,9 +212,14 @@ export default {
       );
     }
     if (url.pathname === "/login") {
+      // The acquisition source and the sign-up hint are the only values this redirect forwards.
+      const forwarded = new URLSearchParams();
+      if (source && /^[a-z0-9][a-z0-9_-]{0,63}$/u.test(source)) forwarded.set("r", source);
+      const intent = url.searchParams.getAll("intent");
+      if (intent.length === 1 && intent[0] === "signup") forwarded.set("intent", "signup");
       headers.set(
         "location",
-        `https://app.ohmyho.st/login${source && /^[a-z0-9][a-z0-9_-]{0,63}$/u.test(source) ? `?r=${encodeURIComponent(source)}` : ""}`,
+        `https://app.ohmyho.st/login${forwarded.size ? `?${forwarded}` : ""}`,
       );
       return new Response(null, { status: 302, headers });
     }

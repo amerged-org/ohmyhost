@@ -457,6 +457,22 @@ it("reads all 101 authorized workspaces in bounded identity batches", async () =
     const app = createControlApi(
       routeDependencies({
         currentIdentity: port,
+        credits: {
+          readAccount: async (id: string) => ({
+            organization_id: id,
+            name: `org_${id}`,
+            workos_organization_id: `org_${id}`,
+            plan: "paid",
+            plan_source: "manual",
+            paid_until: null,
+            available_micros: "24",
+            monthly_micros: "24",
+            one_time_micros: "0",
+            reserved_micros: "0",
+            as_of: "2026-11-22T12:00:00.000Z",
+            next_expiry: null,
+          }),
+        } as import("../src/credits.js").CreditManagementPort,
         authentication: { authenticate: async (token) => (token === "valid" ? principal : null) },
       }),
     );
@@ -471,7 +487,12 @@ it("reads all 101 authorized workspaces in bounded identity batches", async () =
       organization_ids: organizationIds,
     });
     expect(httpIdentity.organizations).toEqual(
-      organizationIds.map((id) => ({ id, name: `org_${id}` })),
+      organizationIds.map((id) => ({
+        id,
+        name: `org_${id}`,
+        plan: "paid",
+        remaining_credits_micros: "24",
+      })),
     );
     expect(sizes).toEqual(count === 100 ? [100] : [100, 1]);
     sizes.length = 0;

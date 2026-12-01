@@ -1,15 +1,15 @@
 import cliPackage from "../package.json" with { type: "json" };
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { once } from "node:events";
+import { execFileSync } from "node:child_process";
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   GeneratedSdkSessionRevoker,
@@ -27,9 +27,43 @@ import {
   cliMetadataResult,
 } from "../src/cli.js";
 import { GeneratedSdkProductApi } from "../src/product-api.js";
+import { OwnerOnlyProjectLinkStore } from "../src/project-link-store.js";
 import { login, memoryProfiles } from "./memory-profiles.js";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+
+const LINKED_PROJECT = "01M2NFNNQV8C4N1WDYJQJ6RQXD";
+const LINKED_ORGANIZATION = "01M2NFNNQV8C4N1WDYJQJ6RQXC";
+
+/** A directory that is a Git checkout, with or without a GitHub remote; linked to a GitHub project or not. */
+const checkout = async (remote: boolean, linked = false): Promise<string> => {
+  const directory = await mkdtemp(join(tmpdir(), "ohmyhost-checkout-"));
+  if (linked)
+    await new OwnerOnlyProjectLinkStore(join(directory, ".ohmyhost/production"), directory).save({
+      version: 3,
+      api_origin: "https://app.ohmyho.st",
+      organization_id: LINKED_ORGANIZATION,
+      project_id: LINKED_PROJECT,
+      source: {
+        provider: "github",
+        source_connection_id: "01M2NFNNQV8C4N1WDYJQJ6RQXA",
+        source_generation: 1,
+        installation_id: "42",
+        repository_full_name: "acme/shop",
+      },
+    });
+  execFileSync("git", ["init", "-q", directory]);
+  if (remote)
+    execFileSync("git", [
+      "-C",
+      directory,
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/acme/shop.git",
+    ]);
+  return directory;
+};
 const SAVED = login("owner", "user_owner", null);
 const VITE_CONFIGURATION =
   "version: 1\nproject: vite-app\nbuild:\n  install: pnpm install --frozen-lockfile --ignore-scripts\n  command: pnpm run build\n  output: dist\nruntime:\n  mode: static\n";
@@ -299,15 +333,27 @@ describe("production CLI composition", () => {
     });
   });
 
-  it.each(["not_connected", "connected", "unavailable"] as const)(
-    "signs in through read-only onboarding ports with GitHub %s",
-    async (githubStatus) => {
-      const workingDirectory = await mkdtemp(join(tmpdir(), "ohmyhost-onboarding-github-"));
-      onTestFinished(() => rm(workingDirectory, { recursive: true, force: true }));
-      execFileSync("git", ["init", "--quiet"], { cwd: workingDirectory });
-      execFileSync("git", ["remote", "add", "origin", "https://github.com/example/fixture.git"], {
-        cwd: workingDirectory,
-      });
+  it.each([
+    { name: "with a github.com remote", remote: true, githubStatus: "not_connected" },
+    { name: "without a remote", remote: false, githubStatus: "not_connected" },
+    { name: "in a workspace with a GitHub installation", remote: true, githubStatus: "connected" },
+    // A saved binding always wins: a project bound to GitHub goes on with GitHub.
+    {
+      name: "a saved GitHub binding without a connection",
+      remote: true,
+      linked: true,
+      githubStatus: "not_connected",
+    },
+    {
+      name: "a saved GitHub binding with a connection",
+      remote: true,
+      linked: true,
+      githubStatus: "connected",
+    },
+  ] as const)(
+    "signs in through read-only onboarding ports and publishes an unbound checkout first: $name",
+    async ({ remote, githubStatus, ...row }) => {
+      const linked = "linked" in row;
       // The exact journey a new customer takes: device sign-in, then the workspace the platform
       // already knows about, without a second login.
       const jwt = (expires: string): string =>
@@ -371,12 +417,22 @@ describe("production CLI composition", () => {
             attributed_at: null,
             initial_workspace_id: "01M2NFNNQV8C4N1WDYJQJ6RQXC",
           });
+        if (url.pathname === `/v1/projects/${LINKED_PROJECT}/source`)
+          return json({
+            provider: "github",
+            source_connection_id: "01M2NFNNQV8C4N1WDYJQJ6RQXA",
+            source_generation: 1,
+            installation_id: "42",
+            repository_full_name: "acme/shop",
+            status: "ready",
+            linked_at: "2026-09-19T00:00:00.000Z",
+            updated_at: "2026-09-19T00:00:00.000Z",
+          });
         if (url.pathname === "/v1/organizations/01M2NFNNQV8C4N1WDYJQJ6RQXC/github") {
           const request = new Request(input, init);
           expect(request.method).toBe("GET");
           expect(request.headers.get("authorization")).toMatch(/^Bearer /u);
           expect(request.headers.get("idempotency-key")).toBeNull();
-          if (githubStatus === "unavailable") return new Response(null, { status: 503 });
           return json({
             status: githubStatus,
             connection:
@@ -407,23 +463,40 @@ describe("production CLI composition", () => {
         { OHMYHOST_ENVIRONMENT: "production" },
         { writeStdout: (text) => documents.push(text), writeStderr: () => undefined },
         new AbortController().signal,
-        { profiles: saved.registry, workingDirectory },
+        { profiles: saved.registry, workingDirectory: await checkout(remote, linked) },
       );
 
       expect(exitCode).toBe(0);
-      // The scoped token is verified before anything is saved; the GitHub read comes after.
-      expect(seen.filter((path) => path.startsWith("/v1/"))).toEqual([
-        "/v1/me/profile",
-        "/v1/me",
-        "/v1/organizations/01M2NFNNQV8C4N1WDYJQJ6RQXC/github",
-      ]);
+      // The scoped token is verified before anything is saved. An unbound checkout is published
+      // as it is, so neither its remote nor the workspace's installation is read.
+      expect(seen.filter((path) => path.startsWith("/v1/"))).toEqual(
+        linked
+          ? [
+              "/v1/me/profile",
+              "/v1/me",
+              `/v1/projects/${LINKED_PROJECT}/source`,
+              "/v1/organizations/01M2NFNNQV8C4N1WDYJQJ6RQXC/github",
+            ]
+          : ["/v1/me/profile", "/v1/me"],
+      );
       const document = JSON.parse(documents.join(""));
       expect(document.status).toBe("authenticated");
-      if (githubStatus === "not_connected")
+      if (linked) {
+        // The saved GitHub binding is followed: connect GitHub, or nothing to say once it is.
+        expect(document.next_action ?? "").not.toContain("publish this directory");
+        if (githubStatus === "not_connected")
+          expect(document.next_action).toContain(
+            "github connect --organization 01M2NFNNQV8C4N1WDYJQJ6RQXC",
+          );
+        else expect(document.next_action).toBeUndefined();
+      } else {
+        expect(document.next_action).toContain("publish this directory as it is");
+        expect(document.next_action).toContain("source publish --project ULID --mode initialize");
+        // GitHub is the later step for deployment on every push.
         expect(document.next_action).toContain(
           "github connect --organization 01M2NFNNQV8C4N1WDYJQJ6RQXC",
         );
-      else expect(document.next_action).toBeUndefined();
+      }
       expect(scoped).toBe(true);
       const onboardingFixture = login(
         "onboarding-fixture",
@@ -444,6 +517,98 @@ describe("production CLI composition", () => {
       });
     },
   );
+
+  it("keeps a Linux login in an owner-only file and leaves the native store to the other platforms", async () => {
+    const jwt = (expires: string): string =>
+      [
+        JSON.stringify({ alg: "RS256", typ: "JWT" }),
+        JSON.stringify({ exp: Math.floor(Date.parse(expires) / 1000) }),
+        "signature",
+      ]
+        .map((value) => Buffer.from(value).toString("base64url"))
+        .join(".");
+    const organization = "01M2NFNNQV8C4N1WDYJQJ6RQXC";
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      const json = (value: unknown) =>
+        new Response(JSON.stringify(value), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (url.pathname.endsWith("/authorize/device"))
+        return json({
+          device_code: "device-fixture",
+          user_code: "ABCD-EFGH",
+          verification_uri: "https://divine-climb-22.authkit.app/device",
+          expires_in: 300,
+          interval: 1,
+        });
+      if (url.pathname.endsWith("/authenticate"))
+        return json({
+          access_token: jwt(new Date(Date.now() + 3_600_000).toISOString()),
+          refresh_token: `refresh-${body.get("organization_id") ?? "bare"}`,
+          token_type: "Bearer",
+        });
+      if (url.pathname === "/v1/me")
+        return json({
+          actor_id: "user:user_fixture",
+          email: "fixture@example.test",
+          organization_ids: [organization],
+          organizations: [{ id: organization, name: "ONBOARDING-FIXTURE" }],
+        });
+      if (url.pathname === "/v1/me/profile")
+        return json({
+          user_id: "user_fixture",
+          name: "Fixture Owner",
+          email: "owner@example.test",
+          email_verified: true,
+          organizations: [
+            { id: organization, workos_id: "org_fixture", name: "ONBOARDING-FIXTURE" },
+          ],
+          organization_ids: [organization],
+          signup_source: null,
+          attributed_at: null,
+          initial_workspace_id: organization,
+        });
+      if (url.pathname === `/v1/organizations/${organization}/github`)
+        return json({ status: "not_connected", connection: null });
+      throw new Error(`unexpected request to ${url.pathname}`);
+    });
+    const run = async (args: string[], platform: NodeJS.Platform) => {
+      const documents: string[] = [];
+      const exitCode = await runProductionCli(
+        args,
+        { OHMYHOST_ENVIRONMENT: "production" },
+        { writeStdout: (text) => documents.push(text), writeStderr: () => undefined },
+        new AbortController().signal,
+        { platform },
+      );
+      return { exitCode, document: JSON.parse(documents.join("") || "{}") };
+    };
+
+    const linux = await run(["login", "--json"], "linux");
+    expect(linux.exitCode).toBe(0);
+    expect(linux.document).toMatchObject({ status: "authenticated", credential_store: "file" });
+    const file = join(
+      homedir(),
+      ".ohmyhost/profiles/ohmyhost.production/credentials",
+      `profile.user_fixture.${organization}`,
+      "credentials.json",
+    );
+    expect((await lstat(file)).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+      refreshToken: "refresh-org_fixture",
+    });
+    const whoami = await run(["whoami", "--json"], "linux");
+    expect(whoami.exitCode).toBe(0);
+    expect(whoami.document).toMatchObject({ command: "whoami", status: "authenticated" });
+
+    // Beside the file index, macOS still needs its guarded native store, which refuses here.
+    const darwin = await run(["login", "--json"], "darwin");
+    expect(darwin.exitCode).toBe(3);
+    expect(darwin.document).toMatchObject({ error: { code: "credential_store_unavailable" } });
+  });
 
   it("runs help and version offline without WorkOS configuration, credentials, or network", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
@@ -471,7 +636,7 @@ describe("production CLI composition", () => {
           {
             command: "project create",
             usage:
-              "ohmyhost project create --organization ULID --name NAME [--include-development-environment true|false] [--data-mode shared|isolated] [--dev-access-mode protected|public] [--region us|eu] --idempotency-key KEY --json (Dev defaults to included; add it later with project dev add. Data mode defaults to shared; later changes do not copy data. The region is chosen once: us defaults to US; eu selects EU database, new files and builds; the customer API cannot change region later)",
+              "ohmyhost project create --name NAME [--organization ULID] [--include-development-environment true|false] [--data-mode shared|isolated] [--dev-access-mode protected|public] [--region us|eu] [--idempotency-key KEY] --json (A single workspace is selected automatically. Retrying without a key may create another project. Dev defaults to included on Paid and is unavailable on Free. Data mode defaults to shared. The region defaults to US and cannot change later)",
           },
         ],
       }),
@@ -799,7 +964,7 @@ describe("production CLI composition", () => {
             code: "repository_configuration_invalid",
             path: "ohmyhost.yaml",
             message:
-              "ohmyhost.yaml is invalid: /runtime/mode must be equal to one of the allowed values. Fix that in ohmyhost.yaml and run init again; init never rewrites an existing ohmyhost.yaml, so do not delete it.",
+              'ohmyhost.yaml is invalid. /runtime/mode: "static", "edge", "functions", or "auto". Fix that in ohmyhost.yaml and run init again; init never rewrites an existing ohmyhost.yaml, so do not delete it.',
           },
         ],
         compatibility: { frameworks: [] },

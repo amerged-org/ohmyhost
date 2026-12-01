@@ -1,7 +1,8 @@
 declare module "cloudflare:workers" {
   export class WorkerEntrypoint<Env = unknown> {
+    protected readonly ctx: { waitUntil(promise: Promise<unknown>): void };
     protected readonly env: Env;
-    public constructor(context: unknown, env: Env);
+    public constructor(context: { waitUntil(promise: Promise<unknown>): void }, env: Env);
   }
 }
 

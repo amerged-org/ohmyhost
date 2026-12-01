@@ -13,6 +13,7 @@ import {
   type TestControl,
 } from "../../control-store/test/support/control-d1.js";
 import { digest } from "../../control-store/test/support/seed.js";
+import { makePaid } from "../../control-store/test/support/credit-fixtures.js";
 import { seedProject, bytes } from "../../control-store/test/support/platform-fixtures.js";
 
 interface Harness {
@@ -142,6 +143,7 @@ it("stores, replays and deletes public environment secrets across actual API-to-
       )
       .bind(organizationId)
       .run();
+    await makePaid(db, organizationId);
     const api = await harness.getWorker("api");
     const headers = {
       authorization: "Bearer sk_aaaaaaaaaaaaaaaaaaaaaaaa",

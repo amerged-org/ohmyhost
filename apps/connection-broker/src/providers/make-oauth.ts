@@ -54,12 +54,22 @@ export async function makeAuthorizationUrl(
   }).toString();
   return url.toString();
 }
-async function isKnownExchangeRejection(response: Response): Promise<boolean> {
+const oauthRejections = [
+  "invalid_request",
+  "invalid_client",
+  "invalid_grant",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "invalid_scope",
+] as const;
+type OAuthRejection = (typeof oauthRejections)[number];
+
+async function exchangeRejection(response: Response): Promise<OAuthRejection | undefined> {
   if (
     !/^application\/json(?:\s*;|$)/iu.test(response.headers.get("content-type") ?? "") ||
     !response.body
   )
-    return false;
+    return undefined;
   try {
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -71,7 +81,7 @@ async function isKnownExchangeRejection(response: Response): Promise<boolean> {
         size += part.value.length;
         if (size > 8192) {
           await reader.cancel();
-          return false;
+          return undefined;
         }
         chunks.push(part.value);
       }
@@ -85,27 +95,33 @@ async function isKnownExchangeRejection(response: Response): Promise<boolean> {
       offset += chunk.length;
     }
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    if ((text.match(/"error"\s*:/gu) ?? []).length !== 1) return false;
     const value: unknown = JSON.parse(text);
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
     const data = value as Record<string, unknown>;
-    return (
-      Object.keys(data).every(
+    const fields = Object.keys(data);
+    // JSON.parse discards duplicate keys, including keys written with Unicode escapes.
+    const memberCount = [...text.matchAll(/"(?:\\.|[^"\\])*"(\s*:)?/gu)].filter(
+      ([, delimiter]) => delimiter !== undefined,
+    ).length;
+    if (memberCount !== fields.length) return undefined;
+    const standardReason = oauthRejections.find((reason) => reason === data["error"]);
+    if (
+      standardReason &&
+      fields.every(
         (key) =>
           ["error", "error_description", "error_uri"].includes(key) &&
           typeof data[key] === "string",
-      ) &&
-      [
-        "invalid_request",
-        "invalid_client",
-        "invalid_grant",
-        "unauthorized_client",
-        "unsupported_grant_type",
-        "invalid_scope",
-      ].includes(data["error"] as string)
-    );
+      )
+    )
+      return standardReason;
+
+    // The live Make token endpoint also returns an application error code and message.
+    if (response.status !== 400 || data["code"] !== 503 || fields.length !== 2) return undefined;
+    if (data["message"] === "Authorization code not found") return "invalid_grant";
+    if (data["message"] === "Client secret is invalid.") return "invalid_client";
+    return undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 async function requestToken(
@@ -144,7 +160,13 @@ async function requestToken(
       body.get("grant_type") === "authorization_code" &&
       (response.status === 400 || response.status === 401)
     ) {
-      if (await isKnownExchangeRejection(response)) throw new KnownExchangeRejection();
+      const reason = await exchangeRejection(response);
+      if (reason) {
+        console.error(
+          JSON.stringify({ event: "connection_broker_failure", phase: "token_exchange", reason }),
+        );
+        throw new KnownExchangeRejection();
+      }
       throw new Error(uncertainty);
     }
     if (body.get("grant_type") === "authorization_code") {

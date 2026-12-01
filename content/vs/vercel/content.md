@@ -46,7 +46,7 @@ The trade-off is metering with no quota to hide behind. One busy production app,
 - One loud app instead of many quiet ones. Once your database is awake most of the day, a fixed-price Supabase instance beats per-hour metering: the busy workload above is {{ usdValue workload.busyApp }} of credit value a month, and it grows with traffic.
 - A framework ohmyho.st does not run. The runtime takes Next.js, Vite with React and TanStack Start from a GitHub repository; nothing else, and no containers. Astro, SvelteKit, Nuxt and Remix deploy on Vercel and not here.
 - The newest Next.js features. Next.js is Vercel's framework, and its Vercel-specific features land there first. ohmyho.st builds Next.js with its own adapter for Cloudflare Workers, so check a feature on Dev before you depend on it.
-- A team that wants a dashboard. Vercel previews every branch and gives the whole team a dashboard with free viewer seats. ohmyho.st has exactly two environments per project, Dev and Prod, and no deploy dashboard; a coding agent runs the deploy through MCP, and the portal only shows projects, credits, budgets and tokens.
+- A team that wants a dashboard. Vercel previews every branch and gives the whole team a dashboard with free viewer seats. ohmyho.st offers a private live preview on Free and Paid, a deployed Dev site on Paid and a public live site on Prod. A coding agent runs deployments through MCP. The portal shows projects, credits, budgets and tokens.
 - A non-commercial site with no database. Vercel Hobby at {{ usd vendor.vercel.hobby }} carries {{ text vendor.vercel.hobby.includes }}. ohmyho.st Free is {{ number plan.freeCredits }} credits a month at the same rates as Paid, with requests at {{ rate wfp.requests }}. For a static portfolio with no database both cost nothing; compare the two allowances against your real traffic.
 - You do not work with a coding agent. There is no button to press here. If you want to push to main and forget about it, Vercel's git integration does that on its own.
 
@@ -91,7 +91,7 @@ Yes. The migration Skill converts only the capabilities you pick. If the app use
 
 ### Is there a free plan?
 
-Yes. Free gives {{ number plan.freeCredits }} credits per UTC month, a Dev and a Prod host on check.omh.st and a database on the {{ value profile.free.cu }} CU profile at the same rates as Paid. A custom domain and sending mail need Paid at {{ usd plan.paidUsd }} a month. Monthly credits expire at the end of the period; purchased top-ups never expire.
+Yes. Free gives {{ number plan.freeCredits }} credits per UTC month, a private live preview, live site hosting on check.omh.st and a database on the {{ value profile.free.cu }} CU profile at the same rates as Paid. A Dev site, a custom domain and sending mail need Paid at {{ usd plan.paidUsd }} a month. Monthly credits expire at the end of the period; purchased top-ups never expire.
 
 ### How do I get my database out?
 

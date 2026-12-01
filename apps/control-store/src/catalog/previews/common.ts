@@ -1,9 +1,16 @@
 import { z } from "zod";
-import type {
-  PreviewCapabilityEnvelope,
-  PreviewCustomerRecord,
-  PreviewRuntimeRecord,
-  SourceVersion,
+import {
+  PREVIEW_FAILURE_CODES,
+  PREVIEW_DATABASE_MAXIMUM_MIGRATIONS,
+  PREVIEW_FAILURE_DETAIL_MAX_BYTES,
+  type PreviewCapabilityEnvelope,
+  type PreviewCustomerRecord,
+  type PreviewFailureCode,
+  type PreviewFailureDetail,
+  type PreviewFailureRecord,
+  type PreviewRuntimeRecord,
+  type PreviewSourceDatabase,
+  type SourceVersion,
 } from "@ohmyhost/contracts/previews";
 import type { D1Database, D1PreparedStatement } from "../../d1-types.js";
 import { guard } from "../../guards.js";
@@ -47,6 +54,27 @@ export const backup = z.strictObject({
   handle: z.string().min(1).max(4096),
   source: sourceVersion,
   expiresAt: instant,
+});
+const failureText = z.string().min(1).max(160);
+export const failureDetail = z
+  .strictObject({
+    paths: z.array(failureText).min(1).max(5).optional(),
+    rule: failureText.optional(),
+    path: failureText.optional(),
+  })
+  .refine(
+    (value) =>
+      new TextEncoder().encode(JSON.stringify(value)).length <= PREVIEW_FAILURE_DETAIL_MAX_BYTES,
+  );
+export const failureCode = z.enum(PREVIEW_FAILURE_CODES);
+/** What an applied source declares for its database: a flag, its migration paths and one digest of their names and contents, never file content. */
+export const sourceDatabase = z.strictObject({
+  enabled: z.boolean(),
+  migrations: z.array(z.string().min(1).max(512)).max(PREVIEW_DATABASE_MAXIMUM_MIGRATIONS),
+  filesSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/u)
+    .optional(),
 });
 export type CustomerScope = z.output<typeof customerScope>;
 export type RuntimeFence = z.output<typeof runtimeFence>;
@@ -195,9 +223,10 @@ export function scopeGuard(
   );
 }
 
-export const ROW = `SELECT v.*,lower(hex(v.token_lookup_sha256)) token_hash,p.region,c.paid_until FROM project_previews v
+export const ROW = `SELECT v.*,lower(hex(v.token_lookup_sha256)) token_hash,p.region,c.paid_until,gd.expires_at guest_expires_at,gd.claim_token_public guest_claim_token FROM project_previews v
  JOIN projects p ON p.organization_id=v.organization_id AND p.project_id=v.project_id
- LEFT JOIN credit_account c ON c.organization_id=v.organization_id`;
+ LEFT JOIN credit_account c ON c.organization_id=v.organization_id
+ LEFT JOIN guest_drafts gd ON gd.organization_id=v.organization_id AND gd.project_id=v.project_id AND gd.state='active'`;
 export async function rowById(db: D1Database, id: string): Promise<PreviewRow | null> {
   return db.prepare(`${ROW} WHERE v.preview_id=?1`).bind(id).first<PreviewRow>();
 }
@@ -222,6 +251,20 @@ function source(r: PreviewRow, prefix: string): SourceVersion | null {
     commitSha: String(r[`${prefix}_commit`]),
   };
 }
+function failureRecord(r: PreviewRow): PreviewFailureRecord | null {
+  if (r["failure_code"] == null) return null;
+  const detail =
+    r["failure_detail"] == null
+      ? null
+      : (failureDetail.parse(JSON.parse(String(r["failure_detail"]))) as PreviewFailureDetail);
+  return {
+    code: failureCode.parse(r["failure_code"]) as PreviewFailureCode,
+    detail,
+    sourceSequence:
+      r["failure_source_sequence"] == null ? null : Number(r["failure_source_sequence"]),
+    failedAt: String(r["failed_at"]),
+  };
+}
 export function runtimeRecord(r: PreviewRow): PreviewRuntimeRecord {
   const backupSource = source(r, "backup");
   return {
@@ -243,9 +286,25 @@ export function runtimeRecord(r: PreviewRow): PreviewRuntimeRecord {
     state: r["state"] as PreviewRuntimeRecord["state"],
     targetSource: source(r, "target"),
     appliedSource: source(r, "applied"),
+    appliedDatabase:
+      r["applied_database"] == null
+        ? null
+        : (sourceDatabase.parse(
+            JSON.parse(String(r["applied_database"])),
+          ) as PreviewSourceDatabase),
     lastActivityAt: String(r["last_activity_at"]),
+    expiresAt: String(r["expires_at"]),
+    failure: failureRecord(r),
     paidUntil: r["paid_until"] === null ? null : String(r["paid_until"]),
     retirement: r["retirement"] as PreviewRuntimeRecord["retirement"],
+    ...(typeof r["guest_claim_token"] === "string" && typeof r["guest_expires_at"] === "string"
+      ? {
+          guest: {
+            expiresAt: String(r["guest_expires_at"]),
+            claimToken: String(r["guest_claim_token"]),
+          },
+        }
+      : {}),
     backup:
       backupSource === null
         ? null
@@ -278,7 +337,8 @@ export const LIVE_ROW = `EXISTS(SELECT 1 FROM projects p JOIN organizations o ON
  WHERE p.organization_id=v.organization_id AND p.project_id=v.project_id AND p.owner_state='active' AND p.lifecycle_state='active'
  AND p.active_billing_epoch_id=v.billing_epoch_id AND p.ownership_version=v.ownership_version AND p.lifecycle_version=v.lifecycle_version
  AND a.assignment_version=(SELECT max(a2.assignment_version) FROM environment_data_assignments a2 WHERE a2.organization_id=e.organization_id AND a2.project_id=e.project_id AND a2.environment_id=e.environment_id)
- AND (e.name='prod' OR (c.paid_until IS NOT NULL AND c.paid_until>?2)))`;
+ AND (e.name='prod' OR (c.paid_until IS NOT NULL AND c.paid_until>?2)))
+ AND v.expires_at>?2`;
 /** Current selected source connection and unrevoked grant; works for both binding and legacy source. */
 export const LIVE_SOURCE = `EXISTS(SELECT 1 FROM repository_grants g JOIN source_connections c ON c.organization_id=g.organization_id AND c.project_id=g.project_id AND c.source_connection_id=g.source_connection_id
  WHERE g.organization_id=v.organization_id AND g.project_id=v.project_id AND g.source_connection_id=v.target_connection_id AND c.billing_epoch_id=v.billing_epoch_id

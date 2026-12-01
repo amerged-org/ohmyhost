@@ -4,7 +4,17 @@ import {
   createWorkosBearerAuthenticator,
   createWorkosConnectUserAuthenticator,
 } from "../src/workos-authenticator.js";
-import { parseUlid } from "@ohmyhost/platform";
+import { parseUlid, type AuthorizationRestriction } from "@ohmyhost/platform";
+import type { McpDelegationStore } from "@ohmyhost/database";
+import { createControlApi } from "../src/app.js";
+import { createConnectInitialWorkspaceEnsurer } from "../src/organization-onboarding.js";
+import { createRemoteMcpComposition } from "../src/remote-mcp-composition.js";
+import {
+  API,
+  FOREIGN_ORGANIZATION_ID,
+  PROJECT_ID,
+  routeDependencies,
+} from "./helpers/app-routes-fixture.js";
 
 const NOW_SECONDS = Date.parse("2026-08-18T10:00:00Z") / 1_000;
 const ORGANIZATION_ID = parseUlid("00000000000000000000000001");
@@ -34,6 +44,160 @@ beforeAll(async () => {
       },
     ],
   };
+});
+
+it("limits a signed project-capped Connect token to owning workspaces and filtered reads", async () => {
+  const issuer = "https://connect.example.test";
+  const unexpected = async () => {
+    throw new Error("Unexpected remote MCP persistence call");
+  };
+  const composition = createRemoteMcpComposition({
+    persistence: {
+      store: { ensureConnectionProof: async () => ({}) } as unknown as McpDelegationStore,
+      authorizedMemberships: async () => ({
+        disconnected: false,
+        organizationIds: [ORGANIZATION_ID, FOREIGN_ORGANIZATION_ID],
+      }),
+      projectOrganization: async (id) => (id === PROJECT_ID ? ORGANIZATION_ID : null),
+      environmentName: unexpected,
+      mailDomainOrganization: unexpected,
+      grantRevision: unexpected,
+      recoveryContext: unexpected,
+      authorizeExecution: unexpected,
+      planEnvironmentName: unexpected,
+    },
+    clock: { now: () => new Date(NOW_SECONDS * 1000) },
+    origin: API,
+    issuer,
+    jwks: { load: async () => jwks },
+    authentication: { authenticate: async () => null },
+    authorization: { check: async () => "allow" },
+    resolveOrganization: async () => FOREIGN_ORGANIZATION_ID,
+    dispatch: async (request): Promise<Response> => app.fetch(request),
+  });
+  const app = createControlApi(
+    routeDependencies({
+      internalAuthentication: composition.internalAuthentication,
+      remoteAuthorization: composition.remoteAuthorization,
+    }),
+  );
+  const authenticate = async (restriction?: AuthorizationRestriction) => {
+    const principal = await composition.authenticate(
+      await sign({
+        iss: issuer,
+        aud: `${API}/mcp`,
+        sub: "user_1",
+        client_id: "client_chat",
+        org_id: "org_1",
+        sid: "app_consent_1",
+        scope: "openid",
+        iat: NOW_SECONDS,
+        exp: NOW_SECONDS + 300,
+        ohmyhost_authorization: restriction,
+      }),
+    );
+    if (principal === null) throw new Error("Connect fixture principal unavailable");
+    return principal;
+  };
+  const cap = { projectIds: [PROJECT_ID] };
+  const capped = await authenticate(cap);
+  expect.soft(capped.organizationIds).toEqual([ORGANIZATION_ID]);
+  expect.soft(capped.selectedOrganizationId).toBeUndefined();
+  expect
+    .soft((await authenticate({ ...cap, actions: ["auth:read"] })).organizationIds)
+    .toEqual([ORGANIZATION_ID]);
+  const workspace = { kind: "organization" as const, organizationId: ORGANIZATION_ID };
+  for (const action of [
+    "billing:manage",
+    "api-keys:manage",
+    "credits:read",
+    "mail-domains:admin",
+  ] as const) {
+    expect
+      .soft(await composition.remoteAuthorization(capped, workspace, action), action)
+      .toBe(false);
+  }
+  for (const action of ["projects:read", "audit:read"] as const) {
+    expect(await composition.remoteAuthorization(capped, workspace, action)).toBe(true);
+  }
+  const referral = () => new Request(`${API}/v1/organizations/${ORGANIZATION_ID}/referral`);
+  expect.soft((await composition.dispatch(referral(), capped)).status).toBe(404);
+  expect((await composition.dispatch(referral(), await authenticate())).status).toBe(200);
+});
+
+it("retries failed initial workspace requests after a cooldown for the same signed Connect user", async () => {
+  const issuer = "https://connect.example.test";
+  const userId = "user_initialworkspace";
+  let nowSeconds = NOW_SECONDS;
+  let organizationIds: string[] = [];
+  const unexpected = async () => {
+    throw new Error("Unexpected remote MCP persistence call");
+  };
+  const fetch = vi
+    .fn<(request: Request) => Promise<Response>>()
+    .mockResolvedValueOnce(Response.json({ detail: userId }, { status: 503 }))
+    .mockRejectedValueOnce(new Error(userId))
+    .mockImplementationOnce(async (request) => {
+      expect(await request.json()).toEqual({ userId });
+      organizationIds = [ORGANIZATION_ID];
+      return Response.json({ status: "created", id: ORGANIZATION_ID, name: "My workspace" });
+    });
+  const createComposition = () =>
+    createRemoteMcpComposition({
+      persistence: {
+        store: {} as McpDelegationStore,
+        authorizedMemberships: async () => ({ disconnected: false, organizationIds }),
+        projectOrganization: unexpected,
+        environmentName: unexpected,
+        mailDomainOrganization: unexpected,
+        grantRevision: unexpected,
+        recoveryContext: unexpected,
+        authorizeExecution: unexpected,
+        planEnvironmentName: unexpected,
+      },
+      clock: { now: () => new Date(nowSeconds * 1000) },
+      origin: API,
+      issuer,
+      jwks: { load: async () => jwks },
+      authentication: { authenticate: async () => null },
+      authorization: { check: async () => "allow" },
+      resolveOrganization: async () => null,
+      ensureInitialWorkspace: createConnectInitialWorkspaceEnsurer({ fetch }),
+      dispatch: unexpected,
+    });
+  const authenticate = async () =>
+    createComposition().authenticate(
+      await sign({
+        iss: issuer,
+        aud: `${API}/mcp`,
+        sub: userId,
+        client_id: "client_chat",
+        sid: "app_consent_initialworkspace",
+        scope: "openid",
+        iat: nowSeconds,
+        exp: nowSeconds + 300,
+      }),
+    );
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect((await authenticate())?.organizationIds).toEqual([]);
+    nowSeconds += 299;
+    expect((await authenticate())?.organizationIds).toEqual([]);
+    expect(fetch).toHaveBeenCalledOnce();
+    nowSeconds += 1;
+    expect((await authenticate())?.organizationIds).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    nowSeconds += 300;
+    expect((await authenticate())?.organizationIds).toEqual([ORGANIZATION_ID]);
+    organizationIds = [];
+    nowSeconds += 300;
+    expect((await authenticate())?.organizationIds).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(userId);
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 describe("Control API WorkOS bearer adapter", () => {

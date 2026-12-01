@@ -1,0 +1,1 @@
+DROP TRIGGER IF EXISTS mcp_workspace_revocations_active_recovery;

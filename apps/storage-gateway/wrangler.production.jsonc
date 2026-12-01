@@ -29,6 +29,11 @@
   // CLOUDFLARE_R2_API_TOKEN and CLOUDFLARE_R2_PARENT_ACCESS_KEY_ID use the independent Prod R2 credential.
   "services": [
     {
+      "binding": "JOB_INPUT_AUTHORITY",
+      "service": "ohmyho-control-store-production",
+      "entrypoint": "JobInputLookupRuntime",
+    },
+    {
       "binding": "STORAGE_GATEWAY_RUNTIME",
       "service": "ohmyho-control-store-production",
       "entrypoint": "StorageGatewayRuntime",

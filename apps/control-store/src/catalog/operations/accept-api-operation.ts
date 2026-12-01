@@ -49,6 +49,7 @@ const CUTOVER_GATED_EVENTS = [
   "ProjectDataChangeRequestedV1",
   "ProjectDeletionRequestedV1",
   "ProjectDatabaseComputeChangeRequestedV1",
+  "ProjectDatabaseMigrationRequestedV1",
 ];
 
 /** `pgcf_provider_cutover_pending`: an authorization of the project that no release has closed. Binds `?1` organization, `?2` project. */

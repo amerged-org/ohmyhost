@@ -49,6 +49,8 @@ const nativeMethods = [
 ];
 const methods = [
   "beginAuthorization",
+  "readAuthorization",
+  "startAuthorization",
   "getStatus",
   "configureDomains",
   "completeAuthorization",
@@ -97,7 +99,7 @@ const base = () => ({
   MAIL_DNS_RUNTIME: {},
 });
 
-it("keeps the original 25 RPCs plus the revoked-grant sweep and private 404 while the full composition still requires Native", async () => {
+it("keeps the bounded domain RPCs, including the DNS handoff, and private 404 while the full composition still requires Native", async () => {
   const bindings = new Proxy(base(), {
     get(target, key, receiver) {
       if (key === "NATIVE_AUTH_ADMIN_US" || key === "NATIVE_AUTH_ADMIN_EU")
@@ -135,7 +137,7 @@ it("keeps the original 25 RPCs plus the revoked-grant sweep and private 404 whil
       marker: method,
     });
   expect(invoked).toEqual(methods);
-  expect(factory).toHaveBeenCalledTimes(26);
+  expect(factory).toHaveBeenCalledTimes(methods.length);
   const fullFactory = vi.fn();
   await expect(
     createCloudflareDomainManagementEntrypoint({ runtimeFactory: fullFactory }).getStatus(
@@ -354,6 +356,7 @@ it("reads old v1 grants and writes the dated key through the bounded runtime wit
   const compositionProbes: string[] = [];
   const coreNames = [
     "claimAuthorization",
+    "readAuthorization",
     "consumeAuthorization",
     "putGrant",
     "readStatus",

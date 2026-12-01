@@ -84,6 +84,51 @@ const leaseOperation = (
     .prepare("UPDATE operations SET lease_expires_at=?2 WHERE operation_id=?1")
     .bind(operationId, "2999-01-01T00:00:00.000000Z")
     .run();
+it("terminalizes fresh Native launch denial while preserving a role dispatch on an uncertain retry", async () => {
+  const c = await createTestControl();
+  try {
+    const fresh = await workflowFixture(c);
+    await claimProductProviderMutation(context(c.core), fresh.input);
+    const denied = failure(fresh, "NATIVE_AUTH_LAUNCH_UNAVAILABLE");
+    await expect(failProductDeployment(context(c.core), denied)).resolves.toBe("failed");
+    await expect(failProductDeployment(context(c.core), denied)).resolves.toBe("replayed");
+
+    const retry = await workflowFixture(c);
+    await claimProductProviderMutation(context(c.core), retry.input);
+    const { organizationId, projectId, environmentId, operationId } = retry.input;
+    const interrupted = beforeFirstWrite(c.core, async () => {
+      await c.core
+        .prepare(
+          `INSERT INTO native_auth_role_operations(organization_id,project_id,environment_id,operation_id,claim_id,provider_project_id,database_id,role_name,step,idempotency_key,state)
+         VALUES(?1,?2,?3,?4,?5,'provider-project','database','auth_runtime','role.create:auth_runtime','role-request','dispatched')`,
+        )
+        .bind(organizationId, projectId, environmentId, operationId, retry.input.claimId)
+        .run();
+    });
+    const retriedDenial = failure(retry, "NATIVE_AUTH_LAUNCH_UNAVAILABLE");
+    await expect(failProductDeployment(context(interrupted), retriedDenial)).rejects.toThrow();
+    await expect(failProductDeployment(context(c.core), retriedDenial)).rejects.toThrow();
+    expect(
+      await c.core
+        .prepare(
+          "SELECT state FROM operations WHERE organization_id=? AND project_id=? AND operation_id=?",
+        )
+        .bind(organizationId, projectId, operationId)
+        .first(),
+    ).toMatchObject({ state: expect.stringMatching(/^(queued|running)$/u) });
+    expect(
+      await c.core
+        .prepare(
+          "SELECT count(*) AS n FROM product_provider_mutation_claims WHERE organization_id=? AND project_id=? AND operation_id=? AND claim_id=?",
+        )
+        .bind(organizationId, projectId, operationId, retry.input.claimId)
+        .first(),
+    ).toEqual({ n: 1 });
+  } finally {
+    await c.dispose();
+  }
+});
+
 it("terminalizes run, deployment, history and diagnostic and releases an unstarted build reservation atomically, then observes lost replies under the same identity", async () => {
   const c = await createTestControl();
   try {

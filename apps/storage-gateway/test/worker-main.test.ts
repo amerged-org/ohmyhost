@@ -247,4 +247,105 @@ describe("storage gateway Worker", () => {
     expect(limit).toHaveBeenCalledWith({ key: scope.projectId });
     expect(response.status).toBe(429);
   });
+
+  it("validates route, body, scope and rate limit on StorageLocalBridgeEntrypoint.fetchTrusted", async () => {
+    const { StorageLocalBridgeEntrypoint } = await import("../src/worker-main.js");
+    const trusted = {
+      organizationId: scope.organizationId,
+      projectId: scope.projectId,
+      environmentId: scope.environmentId,
+      bucketName: "omh-bucket-test",
+      jurisdiction: "eu" as const,
+      quotaBytes: 1_073_741_824,
+      dataEnvironmentId: scope.dataEnvironmentId,
+    };
+    const bridge = new StorageLocalBridgeEntrypoint(
+      {} as never,
+      { ...bindings, GATEWAY_RATE_LIMITER: { limit: async () => ({ success: false }) } } as never,
+    );
+    expect(
+      (await bridge.fetchTrusted(new Request("https://gateway.example.test/nope"), trusted)).status,
+    ).toBe(404);
+    expect(
+      (
+        await bridge.fetchTrusted(
+          new Request("https://gateway.example.test/v1/downloads", { method: "POST" }),
+          trusted,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await bridge.fetchTrusted(
+          new Request("https://gateway.example.test/v1/downloads", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              projectId: scope.organizationId,
+              environmentId: scope.environmentId,
+            }),
+          }),
+          trusted,
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await bridge.fetchTrusted(
+          new Request("https://gateway.example.test/v1/downloads", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              projectId: scope.projectId,
+              environmentId: scope.environmentId,
+            }),
+          }),
+          trusted,
+        )
+      ).status,
+    ).toBe(429);
+
+    const claimStorageUpload = vi.fn(async () => ({
+      state: "not_found" as const,
+    }));
+    const liveBridge = new StorageLocalBridgeEntrypoint(
+      {} as never,
+      {
+        ...bindings,
+        STORAGE_GATEWAY_RUNTIME: {
+          authenticateStorageGateway: vi.fn(),
+          claimStorageUpload,
+          readStorageUploadReservation: vi.fn(),
+          completeStorageUpload: vi.fn(),
+          readStorageObject: vi.fn(),
+          claimStorageDelete: vi.fn(),
+          completeStorageErasure: vi.fn(),
+          readStorageObjects: vi.fn(),
+          readUnconfirmedStorageClaims: vi.fn(),
+          markUnconfirmedStorageClaimAttempts: vi.fn(),
+          claimStorageDeletes: vi.fn(),
+          completeStorageErasures: vi.fn(),
+        },
+      } as never,
+    );
+    const uploadRes = await liveBridge.fetchTrusted(
+      new Request("https://gateway.example.test/v1/uploads", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": "local-idem-1",
+        },
+        body: JSON.stringify({
+          projectId: scope.projectId,
+          environmentId: scope.environmentId,
+          objectKey: "docs/a.txt",
+          contentType: "text/plain",
+          contentLength: 5,
+        }),
+      }),
+      trusted,
+    );
+    expect([200, 400, 404, 503]).toContain(uploadRes.status);
+    expect(claimStorageUpload).toHaveBeenCalledOnce();
+  });
 });

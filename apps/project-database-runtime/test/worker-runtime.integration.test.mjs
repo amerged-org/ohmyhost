@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 import { Buffer } from "node:buffer";
+import assert from "node:assert/strict";
+import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { expect, it } from "vitest";
 
@@ -50,6 +52,13 @@ it("carries fixed customer scope through real Worker RPC and persists encrypted 
             if (operation === 'forged') return Response.json(await env.FOREIGN.query(input));
             if (operation === 'prod') return Response.json(await env.PROD.query(input));
             if (operation === 'dev-current') return Response.json(await env.DEV_CURRENT.query(input));
+            if (operation === 'hash' || operation === 'prod-hash' || operation === 'verify') {
+              const result = operation === 'verify'
+                ? await env.DB.verifyPassword(input)
+                : await (operation === 'hash' ? env.DB : env.PROD).hashPassword(input);
+              return Response.json(result, { status: result?.status ?? 200 });
+            }
+            if (operation === 'foreign-hash') return Response.json(await env.FOREIGN.hashPassword(input));
             if (operation === 'customer-register') return Response.json(await env.DB.register(input));
             return Response.json(await env.DB.query(input));
           } catch (error) { return Response.json({ error: error.message }, { status: 403 }); }
@@ -86,8 +95,17 @@ it("carries fixed customer scope through real Worker RPC and persists encrypted 
               type: "ESModule",
               path: fileURLToPath(new URL("./runtime-local.mjs", import.meta.url)),
               contents: `
-        import { ProjectDatabaseAdmin as Admin, ProjectDatabaseService as Service } from './database-runtime.mjs';
-        export { ProjectDatabaseEnvironment } from './database-runtime.mjs';
+        import { ProjectDatabaseAdmin as Admin, ProjectDatabaseService as Service, ProjectDatabaseEnvironment as Environment } from './database-runtime.mjs';
+        export class ProjectDatabaseEnvironment extends Environment {
+          failedLookup = false;
+          authorizePassword(scope) {
+            if (scope.projectId === '${projectId}' && !this.failedLookup) {
+              this.failedLookup = true;
+              throw new Error('Transient registration lookup failure');
+            }
+            return super.authorizePassword(scope);
+          }
+        }
         // Workerd explicitly lacks jurisdiction placement; this local provider adapter preserves
         // every real RPC/storage path while checking the requested jurisdiction without placing it.
         function local(env) { return { ...env, DATABASE_ENVIRONMENTS: {
@@ -107,12 +125,31 @@ it("carries fixed customer scope through real Worker RPC and persists encrypted 
               ),
             },
           ],
+          serviceBindings: { PASSWORD_WORKER: "password-worker" },
           durableObjects: {
             DATABASE_ENVIRONMENTS: { className: "ProjectDatabaseEnvironment", useSQLite: true },
           },
           bindings: {
             DATABASE_REGION: "us",
             DATABASE_REGISTRY_KEY: Buffer.from("k".repeat(32)).toString("base64"),
+          },
+        },
+        {
+          name: "password-worker",
+          compatibilityDate: "2026-08-24",
+          compatibilityFlags: ["nodejs_compat"],
+          modules: [
+            {
+              type: "ESModule",
+              path: fileURLToPath(new URL("./password-worker.mjs", import.meta.url)),
+              contents: readFileSync(
+                new URL("../dist/password-bundle/password-worker.js", import.meta.url),
+                "utf8",
+              ),
+            },
+          ],
+          ratelimits: {
+            PASSWORD_HASH_LIMITER: { namespace_id: "2501", simple: { limit: 3, period: 60 } },
           },
         },
       ],
@@ -135,6 +172,40 @@ it("carries fixed customer scope through real Worker RPC and persists encrypted 
       body: { status: "active", registrationVersion: 1 },
     });
     expect(JSON.stringify(registered)).not.toContain("password");
+    await expect(call("hash", "é".repeat(2049))).resolves.toMatchObject({ status: 403 });
+    await expect(call("verify", { password: "example", hash: "a".repeat(4096) })).resolves.toEqual({
+      status: 200,
+      body: false,
+    });
+    expect(await call("foreign-hash", "example")).toMatchObject({
+      status: 403,
+      body: { error: expect.stringContaining("project_database_unavailable") },
+    });
+    // The stock normalization expands this valid 32-character password past 1 KiB.
+    const password = "\uFDFA".repeat(32);
+    const stockHash = await hashPassword(password);
+    const unavailable = {
+      status: 503,
+      body: { status: 503, code: "password_hash_unavailable", retry_after_seconds: 60 },
+    };
+    expect.soft(await call("verify", { password, hash: stockHash })).toEqual(unavailable);
+    expect(await call("verify", { password, hash: stockHash })).toEqual({
+      status: 200,
+      body: true,
+    });
+    const hashed = await call("hash", password);
+    expect(hashed).toMatchObject({ status: 200, body: /^[0-9a-f]{32}:[0-9a-f]{128}$/u });
+    assert(typeof hashed.body === "string");
+    await expect(verifyPassword({ password, hash: hashed.body })).resolves.toBe(true);
+    expect(await call("verify", { password: "incorrect", hash: hashed.body })).toEqual({
+      status: 200,
+      body: false,
+    });
+    expect(await call("hash", password)).toEqual(unavailable);
+    expect(await call("prod-hash", password)).toMatchObject({
+      status: 200,
+      body: /^[0-9a-f]{32}:[0-9a-f]{128}$/u,
+    });
     expect(await call("register", registration)).toEqual(registered);
     expect(await call("inspect", physical)).toEqual(registered);
     expect((await call("customer-register", registration)).status).toBe(403);
@@ -179,6 +250,10 @@ it("carries fixed customer scope through real Worker RPC and persists encrypted 
     ).toMatchObject({ status: 200, body: { status: "revoked", registrationVersion: 4 } });
     expect((await call("query", { text: "SELECT 1", values: [] })).status).toBe(403);
     expect((await call("prod", { text: "SELECT 1", values: [] })).status).toBe(403);
+    expect(await call("prod-hash", password)).toMatchObject({
+      status: 403,
+      body: { error: expect.stringContaining("project_database_unavailable") },
+    });
   } finally {
     await mf.dispose();
   }

@@ -271,12 +271,23 @@ test("files without a timing weigh as much as the median known timing", () => {
   );
 });
 
-test("only the inventory stage collects in parallel, capped at four workers", () => {
+test("inventory scales up to twelve workers on high-core hosts, shards default to serial, and explicit self-hosted concurrency is bounded", () => {
   assert.deepEqual(
-    [1, 2, 4, 18].map((available) => workerLimit("inventory", available)),
-    [1, 2, 4, 4],
+    [1, 2, 4, 8, 18].map((available) => workerLimit("inventory", available)),
+    [1, 2, 4, 8, 12],
   );
-  for (const stage of ["run", "merge"]) assert.equal(workerLimit(stage, 18), 1);
+  for (const stage of ["run", "merge"]) assert.equal(workerLimit(stage, 18, {}), 1);
+  assert.deepEqual(
+    [1, 2, 4, 18].map((available) => workerLimit("run", available, {})),
+    [1, 1, 1, 1],
+  );
+  assert.equal(workerLimit("run", 18, { OHMYHO_CI_VITEST_WORKERS: "2" }), 2);
+  assert.equal(workerLimit("run", 2, { OHMYHO_CI_VITEST_WORKERS: "4" }), 2);
+  assert.equal(workerLimit("merge", 18, { OHMYHO_CI_VITEST_WORKERS: "2" }), 1);
+  assert.throws(
+    () => workerLimit("run", 18, { OHMYHO_CI_VITEST_WORKERS: "0" }),
+    /Invalid OHMYHO_CI_VITEST_WORKERS/u,
+  );
 });
 
 test("merge requires every shard exactly once with the expected full test inventory", () => {

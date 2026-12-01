@@ -1,3 +1,5 @@
+import { refusesPlatformCookie } from "@ohmyhost/wfp-dispatch/browser-security";
+
 /** Connections are fenced by URL generation; neither chunks nor socket messages count as use. */
 export class PreviewConnections {
   private readonly closers = new Map<number, Set<() => void>>();
@@ -22,7 +24,11 @@ export class PreviewConnections {
     if (set?.size === 0) this.closers.delete(generation);
   }
 
-  public wrap(response: Response, generation: number): Response {
+  public wrap(
+    response: Response,
+    generation: number,
+    options: { readonly allowNativeAuthCookies?: boolean } = {},
+  ): Response {
     const headers = new Headers(response.headers);
     headers.set("cache-control", "no-store");
     headers.set("x-robots-tag", "noindex, nofollow");
@@ -38,6 +44,11 @@ export class PreviewConnections {
     for (const cookie of cookies.slice(0, 32)) {
       if (
         cookie.length <= 4096 &&
+        (options.allowNativeAuthCookies ||
+          !refusesPlatformCookie(
+            cookie,
+            /^(?:__Host-|__Secure-)?omh_native(?:_preview_[^.]+)?(?:\.|$)/iu,
+          )) &&
         !cookie
           .split(";")
           .slice(1)

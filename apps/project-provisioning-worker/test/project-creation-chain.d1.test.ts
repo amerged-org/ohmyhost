@@ -1,3 +1,4 @@
+import { parseProjectProvisioningMessageV1 } from "@ohmyhost/orchestrator";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => {
@@ -21,8 +22,8 @@ import {
   type TestControl,
 } from "../../control-store/test/support/control-d1.js";
 import { projectInput, seedOrganization } from "../../control-store/test/support/seed.js";
+import type { CorePublisherBindings } from "../src/core-bindings.js";
 import { createCoreQueueConsumer, createCoreScheduledPublisher } from "../src/core-composition.js";
-import { consumeProjectProvisioningQueueBatch } from "../src/queue-consumer.js";
 import { runWorkflowEntrypoint } from "../src/worker-runtime.js";
 import type { ProjectDispatchRuntimeBinding } from "../src/core-persistence.js";
 import { inProcessWorkflow, recordingWorkflow } from "./support/chain-workflows.js";
@@ -54,7 +55,7 @@ const first = async <T>(sql: string, ...values: unknown[]) =>
     .bind(...values)
     .first<T>()) as T;
 
-it("provisions an accepted project from the publisher through the Queue and the Workflow on the real D1 Core", async () => {
+it("provisions a project through direct Workflow dispatch on the real D1 Core", async () => {
   // The project's creation is accepted with its provisioning outbox event, as the control API accepts it.
   const store = createControlStore(c.bindings),
     org = await seedOrganization(store, 2, 0),
@@ -67,52 +68,50 @@ it("provisions an accepted project from the publisher through the Queue and the 
     productionDataEnvironmentId: p.productionEnvironmentId,
   });
 
-  // The scheduled publisher sends the accepted event to the Queue; the Queue is a recording binding.
-  const sent: string[] = [],
-    dispatch = projectDispatch(c);
-  const published = await createCoreScheduledPublisher(
+  const dispatch = projectDispatch(c);
+  const provisioning = recordingWorkflow();
+  const deployment = recordingWorkflow();
+  const publisher = createCoreScheduledPublisher(
     {
       RUNTIME_CONFIGURATION_STATE: "configured",
       PROJECT_DISPATCH_RUNTIME: dispatch,
-      PROJECT_PROVISIONING_QUEUE: {
-        send: async (body: string) => {
-          sent.push(body);
-        },
-      },
+      PROJECT_PROVISIONING_WORKFLOW:
+        provisioning.binding as CorePublisherBindings["PROJECT_PROVISIONING_WORKFLOW"],
+      DEPLOYMENT_WORKFLOW: deployment.binding as CorePublisherBindings["DEPLOYMENT_WORKFLOW"],
+      MANAGED_SOURCE_PROCESSOR: { initialize: vi.fn(), process: vi.fn() },
     },
     1,
-  ).publishOne();
+  );
+  const published = await publisher.publishOne();
   expect(published.provisioning).toMatchObject({ status: "published" });
-  expect(sent).toHaveLength(1);
+  expect(provisioning.created).toHaveLength(1);
+  expect(deployment.created).toEqual([]);
+  const [initial] = provisioning.created;
+  if (initial === undefined) throw new Error("Expected the initial provisioning Workflow");
+  expect(initial.id).toBe(`project-provisioning-v1-${p.outbox.eventId}-${p.operation.operationId}`);
 
-  // The Queue delivers the message to the consumer, whose Workflow runs the real provisioning entrypoint in-process.
-  const core = new ProjectWorkflowRuntime({} as never, c.bindings),
-    instances: string[] = [];
-  const provisioning = inProcessWorkflow((event) => {
-    instances.push(event.instanceId);
-    return runWorkflowEntrypoint(event, recordingStep().step as never, {
-      RUNTIME_CONFIGURATION_STATE: "configured",
-      PROJECT_WORKFLOW_RUNTIME: core,
-    });
-  });
+  const core = new ProjectWorkflowRuntime({} as never, c.bindings);
+  const runProvisioning = (event: { readonly instanceId: string; readonly payload: unknown }) =>
+    runWorkflowEntrypoint(
+      { instanceId: event.instanceId, payload: parseProjectProvisioningMessageV1(event.payload) },
+      recordingStep().step as never,
+      {
+        RUNTIME_CONFIGURATION_STATE: "configured",
+        PROJECT_WORKFLOW_RUNTIME: core,
+      },
+    );
+  await expect(
+    runProvisioning({ instanceId: initial.id, payload: initial.params }),
+  ).resolves.toEqual({ status: "completed", persistence: "applied" });
+
+  // A message already accepted by the old Queue consumer remains safe to replay.
   const consumer = createCoreQueueConsumer({
     RUNTIME_CONFIGURATION_STATE: "configured",
     PROJECT_WORKFLOW_RUNTIME: core,
     PROJECT_DISPATCH_RUNTIME: dispatch,
-    PROJECT_PROVISIONING_WORKFLOW: provisioning,
-    DEPLOYMENT_WORKFLOW: recordingWorkflow().binding,
+    PROJECT_PROVISIONING_WORKFLOW: inProcessWorkflow(runProvisioning),
+    DEPLOYMENT_WORKFLOW: deployment.binding,
   } as never);
-  const acked: string[] = [];
-  const message = (body: string) => ({
-    body,
-    ack: () => acked.push(body),
-    retry: () => {
-      throw new Error("The provisioning message must not be retried");
-    },
-  });
-  await consumeProjectProvisioningQueueBatch({ messages: [message(sent[0] ?? "")] }, consumer);
-  expect(acked).toEqual([sent[0]]);
-  expect(instances).toHaveLength(1);
 
   expect(
     await first<{ state: string }>(
@@ -126,13 +125,17 @@ it("provisions an accepted project from the publisher through the Queue and the 
       p.outbox.eventId,
     ),
   ).toEqual({ status: "acknowledged" });
-  // A redelivered message is a duplicate of the completed provisioning: it starts no second operation history.
-  expect(await consumer.consume(sent[0] ?? "")).toMatchObject({
+  expect(await consumer.consume(JSON.stringify(initial.params))).toMatchObject({
     status: "completed",
     completion: "duplicate",
   });
-  expect(instances).toHaveLength(2);
-  // Adding Dev later queues a second operation on the same real publisher and Workflow path.
+  // Adding Dev later uses the same publisher and Workflow path; Dev is Paid only (D655).
+  await c.core
+    .prepare(
+      "INSERT INTO credit_account(organization_id,monthly_micros,monthly_ends_at,paid_until,paid_source,updated_at) VALUES(?1,0,'2999-01-01T00:00:00.000000Z','2999-01-01T00:00:00.000000Z','manual','2026-11-30T00:00:00.000000Z') ON CONFLICT(organization_id) DO UPDATE SET paid_until='2999-01-01T00:00:00.000000Z',paid_source='manual'",
+    )
+    .bind(org)
+    .run();
   const addOperation = newUlid();
   const addEvent = newUlid();
   const added = await store.projects.addDevelopmentEnvironment({
@@ -150,28 +153,21 @@ it("provisions an accepted project from the publisher through the Queue and the 
     occurredAt: "2026-10-28T10:02:00.000Z",
   });
   expect(added.body.id).toBe(addOperation);
-  expect(
-    await createCoreScheduledPublisher(
-      {
-        RUNTIME_CONFIGURATION_STATE: "configured",
-        PROJECT_DISPATCH_RUNTIME: dispatch,
-        PROJECT_PROVISIONING_QUEUE: {
-          send: async (body: string) => {
-            sent.push(body);
-          },
-        },
-      },
-      1,
-    ).publishOne(),
-  ).toMatchObject({ provisioning: { status: "published" } });
-  await consumeProjectProvisioningQueueBatch({ messages: [message(sent[1] ?? "")] }, consumer);
+  expect(await publisher.publishOne()).toMatchObject({ provisioning: { status: "published" } });
+  expect(provisioning.created).toHaveLength(2);
+  const [, addition] = provisioning.created;
+  if (addition === undefined) throw new Error("Expected the add-Dev provisioning Workflow");
+  expect(addition.id).toBe(`project-provisioning-v1-${addEvent}-${addOperation}`);
+  await expect(
+    runProvisioning({ instanceId: addition.id, payload: addition.params }),
+  ).resolves.toEqual({ status: "completed", persistence: "applied" });
   expect(
     await first<{ state: string }>(
       "SELECT state FROM operations WHERE operation_id=?1",
       addOperation,
     ),
   ).toEqual({ state: "succeeded" });
-  expect(await consumer.consume(sent[1] ?? "")).toMatchObject({
+  expect(await consumer.consume(JSON.stringify(addition.params))).toMatchObject({
     status: "completed",
     completion: "duplicate",
   });

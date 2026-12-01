@@ -40,6 +40,7 @@
     },
   ],
   "services": [
+    { "binding": "PASSWORD_WORKER", "service": "ohmyho-project-password-poc-private-fullstack" },
     {
       "binding": "PROJECT_PREVIEW_AUTHORITY",
       "service": "ohmyho-control-store-poc-private-fullstack",

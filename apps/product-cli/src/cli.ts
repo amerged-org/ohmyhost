@@ -9,7 +9,6 @@ import {
   createSourceSnapshot,
   inspectSourceWorkspace,
   SourceWorkspaceError,
-  type SourceWorkspace,
 } from "./source-workspace.js";
 import { publishSourceSnapshot } from "./source-publisher.js";
 import {
@@ -20,6 +19,12 @@ import {
   type LocalSourceMetadataDirectory,
 } from "./source-publication-store.js";
 import { readProjectLinks } from "./project-link-store.js";
+import { DevLocalError, startLocalEdgeServer } from "./dev-edge.js";
+import { runDevCronTrigger } from "./dev-cron.js";
+import { runDevWebhookReplay } from "./dev-webhook.js";
+import { DIRECT_OWNERSHIP, LoginGoneError, renewLogin } from "./credential-refresh.js";
+import { LoginOwnershipTimeoutError } from "./login-ownership.js";
+import { FileCredentialStoreRefusedError } from "./file-credential-store.js";
 import {
   parseProjectDatabaseWrite,
   assertProjectDatabaseWriteReceipt,
@@ -28,7 +33,7 @@ import {
   assertProjectDatabaseAccessPage,
 } from "@ohmyhost/contracts/database-access";
 import { assertOrganizationAccount } from "@ohmyhost/contracts/credit-pricing";
-import { assertDatabaseCompute } from "@ohmyhost/contracts/database-compute";
+import { assertDatabaseComputeRead } from "@ohmyhost/contracts/database-compute";
 import {
   parseDatabaseScheduleSetRequest,
   parseDatabaseWebhookCreateRequest,
@@ -173,6 +178,9 @@ export interface TokenRevoker {
   revoke(refreshToken: string, signal: AbortSignal): Promise<void>;
 }
 
+/** How the first-workspace request ended: made, refused for good, or not known to have ended. */
+export type FirstWorkspaceOutcome = "created" | "refused" | "uncertain";
+
 export interface TokenRefresher {
   refresh(
     refreshToken: string,
@@ -265,7 +273,6 @@ export class PublicResponseTooLargeError extends Error {
 export interface ProductCliDependencies {
   readonly sourceDirectory?: string;
   readonly sourceMetadataDirectory?: LocalSourceMetadataDirectory;
-  readonly sourceWorkspace?: () => Promise<SourceWorkspace>;
   readonly linkedSourceProvider?: "github" | "managed";
   readonly linkedProjectId?: string;
   readonly apiToken?: string;
@@ -282,6 +289,9 @@ export interface ProductCliDependencies {
   readonly profileBinding?: string;
   /** Read-only `GET /v1/me`, which verifies a fresh login before anything is stored. */
   readonly currentIdentity?: (accessToken: () => Promise<string>) => Promise<unknown>;
+  /** Optional polling delay and sleep hook for `--follow` log tailing. */
+  readonly pollIntervalMilliseconds?: number;
+  readonly sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   readonly deviceFlow: WorkosDeviceFlowClient;
   readonly deviceAuthorizationPresenter: DeviceAuthorizationPresenter;
   /** The optional parent signal bounds only the requests of that API; by default the process signal does. */
@@ -294,6 +304,15 @@ export interface ProductCliDependencies {
    * keeping product mutation capabilities out of login.
    */
   readonly accountProfile: (accessToken: () => Promise<string>) => Promise<PublicAccount>;
+  /**
+   * The one request login may send: the first workspace of a verified account that has none. It is
+   * the portal's own request, so the portal and this login replay each other.
+   */
+  readonly firstWorkspace?: (
+    accessToken: () => Promise<string>,
+    userId: string,
+    signupSource: string | null,
+  ) => Promise<FirstWorkspaceOutcome>;
   /** Optional onboarding guidance uses only these narrow read-only SDK queries. */
   readonly githubConnectionStatus?: (
     accessToken: () => Promise<string>,
@@ -310,6 +329,7 @@ export interface ProductCliDependencies {
   readonly now: () => Date;
   readonly waitUntil: (instant: Date, signal: AbortSignal) => Promise<void>;
   readonly lifecycleTimeoutMs: number;
+  readonly requestTimeoutMs?: number;
   readonly createCorrelationId: () => string;
   readonly diagnosticSink: DiagnosticSink;
   readonly operationEventSink?: { write(value: string): void };
@@ -346,6 +366,7 @@ interface CliErrorDocument {
     readonly retry_after_seconds?: number;
     readonly request_id?: string;
     readonly docs_url?: string;
+    readonly workspace_choices?: ReturnType<typeof parseSafeProblem>["workspaceChoices"];
     /** The account the command ran as, for answers that depend on which account that is. */
     readonly acting_as?: Readonly<Record<string, unknown>>;
   };
@@ -356,6 +377,7 @@ type CustomerCommandLabel = Exclude<CommandLabel, "unknown" | "help" | "version"
 
 const CLI_VERSION = cliPackage.version;
 const HELP_USAGE = Object.freeze({
+  job: "ohmyhost job publish|version|quote|start|get|cancel|upload|download --project ULID --environment ULID --input JSON [--idempotency-key KEY] --json. Supply REST fields including resource IDs in --input. Publish and start require an idempotency key. Only transfer file bytes to the returned short-lived URL.",
   init: "ohmyhost init [--directory PATH] [--root PATH] [--project SLUG] [--region us|eu] [--dry-run] --json (preserve existing storage jurisdiction; for new storage pass the project's region, us when omitted)",
   login:
     "ohmyhost login [--organization ULID] [--user USER_ID] [--profile-name NAME] --json (adds one saved login; nothing is saved unless the browser signed in as that user and organization)",
@@ -375,6 +397,10 @@ const HELP_USAGE = Object.freeze({
     "ohmyhost connection import --organization ULID --grant ULID --project ULID --environment ULID --provider-organization ID --team ID --connection ID --idempotency-key KEY --json",
   "connection disconnect":
     "ohmyhost connection disconnect --organization ULID --grant ULID --idempotency-key KEY --yes --json",
+  "connection credential-request-create":
+    "ohmyhost connection credential-request-create --organization ULID --grant ULID --provider-organization ID --team ID --selections JSON --idempotency-key KEY --json",
+  "connection credential-request-status":
+    "ohmyhost connection credential-request-status --organization ULID --grant ULID --request HASH --json",
   "github connect":
     "ohmyhost github connect --organization ULID --idempotency-key KEY --json (connect once, then link covered repositories without another browser consent)",
   "github status": "ohmyhost github status --organization ULID --json",
@@ -417,7 +443,7 @@ const HELP_USAGE = Object.freeze({
   "operation reconcile":
     "ohmyhost operation reconcile OPERATION_ULID --idempotency-key KEY --yes --json",
   "token create":
-    "ohmyhost token create --organization ULID --name NAME --idempotency-key KEY --out .env.local --json",
+    "ohmyhost token create --organization ULID --name NAME --idempotency-key KEY --out .env.local [--permissions PERM[,PERM]] --json (optional --permissions narrows the token, e.g. --permissions runtime:use for local development; api-keys:manage is never grantable)",
   "token list": "ohmyhost token list --organization ULID [--after KEY_ID] --json",
   "token revoke": "ohmyhost token revoke --organization ULID --key KEY_ID --yes --json",
   "feedback status":
@@ -425,7 +451,7 @@ const HELP_USAGE = Object.freeze({
   "feedback submit":
     "ohmyhost feedback submit --organization ULID --kind bug|issue|feature_request --title TITLE --description REDACTED_REPORT [--project ULID] [--environment ULID] [--operation ULID] [--error-code CODE] [--client-version VERSION] --idempotency-key KEY --json",
   "project create":
-    "ohmyhost project create --organization ULID --name NAME [--include-development-environment true|false] [--data-mode shared|isolated] [--dev-access-mode protected|public] [--region us|eu] --idempotency-key KEY --json (Dev defaults to included; add it later with project dev add. Data mode defaults to shared; later changes do not copy data. The region is chosen once: us defaults to US; eu selects EU database, new files and builds; the customer API cannot change region later)",
+    "ohmyhost project create --name NAME [--organization ULID] [--include-development-environment true|false] [--data-mode shared|isolated] [--dev-access-mode protected|public] [--region us|eu] [--idempotency-key KEY] --json (A single workspace is selected automatically. Retrying without a key may create another project. Dev defaults to included on Paid and is unavailable on Free. Data mode defaults to shared. The region defaults to US and cannot change later)",
   "project data plan":
     "ohmyhost project data plan --project ULID --change isolate_prod_keeps_data|isolate_dev_keeps_data|share_prod_keeps_data|reset_dev --json (shared is the optional creation default; review which data is kept or deleted; no data is copied)",
   "project data change":
@@ -435,7 +461,8 @@ const HELP_USAGE = Object.freeze({
   "project notes set":
     "ohmyhost project notes set --project ULID --version NUMBER --markdown TEXT --idempotency-key KEY --json (no credentials or signed URLs)",
   "project status": "ohmyhost project status --project ULID --json",
-  "project dev add": "ohmyhost project dev add --project ULID --idempotency-key KEY --json",
+  "project dev add":
+    "ohmyhost project dev add --project ULID --idempotency-key KEY --json (Paid only)",
   "project preview get":
     "ohmyhost project preview get --project ULID --environment dev|prod --json",
   "project preview open":
@@ -462,6 +489,9 @@ const HELP_USAGE = Object.freeze({
   "database compute set":
     "ohmyhost database compute set --project ULID --environment dev|prod --memory-mib 256|512|1024|2048|4096 --idempotency-key KEY --yes [--wait] --json\n" +
     "  10/20/40/80/160 credits per active hour, prorated; includes 500 MiB/1/2/4/8 GiB total disk and seven-day backups. Free supports 256 MiB; larger sizes require Paid. Sleep after 300 idle seconds. No separate database CPU, network or connection charge. Smaller disk requires a separate data migration. Transitional --profile standard|performance is accepted only for legacy provider use; never combine it with --memory-mib.",
+  "database migrate":
+    "ohmyhost database migrate --project ULID --environment dev|prod --commit SHA --idempotency-key KEY --yes [--wait] --json\n" +
+    "  Applies the migration files of the saved commit to that environment's database and creates the database when it has none. Ask the user where first: Free applies to prod; with a Dev site choose dev only, or dev and then prod (one call each). Never builds, deploys or publishes.",
   "database compute get":
     "ohmyhost database compute get --project ULID [--environment dev|prod] --json",
   "database write":
@@ -560,7 +590,7 @@ const HELP_USAGE = Object.freeze({
     "ohmyhost deployment list --project ULID [--cursor CURSOR] [--limit 1-100] --json (newest first; a returned deployment ULID is a rollback target)",
   "deployment get": "ohmyhost deployment get --project ULID --deployment ULID --json",
   "deployment logs":
-    "ohmyhost deployment logs --project ULID --deployment ULID [--cursor CURSOR] --json (one page of diagnostics, newest first; a next_cursor in the answer reads the older page)",
+    "ohmyhost deployment logs --project ULID --deployment ULID [--cursor CURSOR | --follow] --json (diagnostics newest first; --follow polls for new runtime diagnostics until interrupted)",
   "rollback plan": "ohmyhost rollback plan --project ULID --deployment DEPLOYMENT_ULID --json",
   rollback:
     "ohmyhost rollback --project ULID --deployment DEPLOYMENT_ULID --if-match ETAG --confirmation-token TOKEN --idempotency-key KEY --yes --json",
@@ -579,6 +609,10 @@ const HELP_USAGE = Object.freeze({
   auth: "ohmyhost auth config get|set --project ULID --environment ULID [--revision N --enabled true|false --signup-policy open|invite-only --application-name NAME --idempotency-key KEY] [--canonical-origin URL|primary] [--allowed-redirect-paths JSON_ARRAY --reset-password-path PATH --invitation-path PATH]; auth provider get|set --project ULID --environment ULID --provider google|github [--revision N --enabled true|false --client-id ID --idempotency-key KEY --stdin]; auth users list --project ULID --environment ULID [--limit N --cursor CURSOR --search TEXT]; auth user create|get|delete|invite|suspend|reactivate|revoke-sessions --project ULID --environment ULID [--email EMAIL | --user UUID] [--idempotency-key KEY]. Provider secrets are read only from stdin; use --json.",
   "secret delete":
     "ohmyhost secret delete NAME --project ULID --environment ENVIRONMENT_ULID --idempotency-key KEY [--wait] --json",
+  "secret form create":
+    "ohmyhost secret form create --project ULID --environment ENVIRONMENT_ULID --names NAME[,NAME] --json (for a customer who has no terminal: creates a protected form of one to ten distinct secret names and prints request_id, url and expires_at; the url is a capability valid for 24 hours and single use, so give it only to the customer, as the last line of the reply, and keep it out of files and notes; the customer types the values in the form and they never reach the agent or this command; needs secrets:write; a revoked token, an ended session or a lost permission ends the link, and 'ohmyhost logout' does not; read the outcome with 'ohmyhost secret form status'; a customer at a terminal uses 'secret set' with standard input instead)",
+  "secret form status":
+    "ohmyhost secret form status REQUEST_ID --project ULID --environment ENVIRONMENT_ULID --json (state pending, expired, saved or incomplete; once the form was submitted or expired it lists each name as saved, failed or unconfirmed; values are never returned; only the user who created the form reads it)",
   "mail workspace list": "ohmyhost mail workspace list --organization ULID --json",
   "mail workspace create":
     "ohmyhost mail workspace create --organization ULID --domain DOMAIN --sending true --idempotency-key KEY --json",
@@ -622,16 +656,22 @@ const HELP_USAGE = Object.freeze({
   "mail webhook rotate":
     "ohmyhost mail webhook rotate --project ULID --environment ULID --idempotency-key KEY --yes --json (Owner only; issues a new signing secret for the same endpoint, stops the earlier secrets at once and ends receiving until the endpoint verifies the new one; the secret is returned once, so install it in Prod application secrets and never write it into files or notes)",
   "mail messages list":
-    "ohmyhost mail messages list --project ULID --environment ULID [--after ULID] --json",
+    "ohmyhost mail messages list --project ULID --environment ULID [--after ULID] --json (lists inbound received mail messages; outbound sends are not listed here)",
   "mail messages get":
-    "ohmyhost mail messages get --project ULID --environment ULID --message ULID --json",
+    "ohmyhost mail messages get --project ULID --environment ULID --message ULID --json (inspects one inbound received mail message by its inbound ULID, not an outbound mail.send() messageId; UUID-shaped ids are rejected)",
   "mail messages retry":
-    "ohmyhost mail messages retry --project ULID --environment ULID --message ULID --idempotency-key KEY --json",
+    "ohmyhost mail messages retry --project ULID --environment ULID --message ULID --idempotency-key KEY --json (retries inbound webhook delivery for an inbound message ULID)",
   "mail domain set":
     "ohmyhost mail domain set --project ULID --environment ULID --domain DOMAIN --sending true --receiving false --idempotency-key KEY --json",
   "mail domain status": "ohmyhost mail domain status --project ULID --environment ULID --json",
   "mail domain delete":
     "ohmyhost mail domain delete --project ULID --environment ULID --idempotency-key KEY --yes --json",
+  "dev edge":
+    "ohmyhost dev --edge [--directory PATH] [--entry PATH] [--port 8787] [--environment dev|prod] --json (runs local Worker bundle against the W57 Cloud Runtime Bridge with runtime.egress.allow enforced)",
+  "dev cron trigger":
+    "ohmyhost dev cron trigger (--cron EXPR | --all) [--url http://127.0.0.1:8787 | --entry PATH] [--directory PATH] [--environment dev|prod] --json",
+  "dev webhook replay":
+    "ohmyhost dev webhook replay --url http://127.0.0.1:PORT/PATH [--kind database|mail] [--event TYPE] [--secret-env VAR | --stdin] [--payload-file PATH] --json",
 } satisfies Readonly<Record<CustomerCommandLabel, string>>);
 
 const HELP_COMMANDS = Object.freeze(
@@ -666,9 +706,13 @@ export const cliMetadataResult = (kind: "help" | "version", topic?: string): Cli
     ? success("help", {
         status: "succeeded",
         cli_version: CLI_VERSION,
-        usage: "ohmyhost <command> [options] [--profile-name NAME] --json",
+        usage: "ohmyhost <command> [options] [--profile-name NAME] [--timeout SECONDS] --json",
         environment:
           "OHMYHOST_ENVIRONMENT=development|production (default: production); OHMYHOST_PROFILE=NAME binds this process to one saved login",
+        source_repositories: {
+          platform: "https://github.com/amerged-org/ohmyhost",
+          postgres: "https://github.com/amerged-org/cloudflare-postgres",
+        },
         commands: helpEntries(topic),
       })
     : success("version", { status: "succeeded", cli_version: CLI_VERSION });
@@ -708,9 +752,11 @@ export const invalidCommandAction = (argv: readonly string[], commandPrefix: str
  * The retry step after an ambiguous failure, as a clause that follows "Then" or a semicolon. A
  * command that takes --idempotency-key repeats its change with that key. A mutation without a key
  * (--yes but no key) may already have applied its change, so its state is read first. Any other
- * command only reads or signs in; it keeps the general advice.
+ * command keeps the general advice, except secret form create, which needs its answer for a status read.
  */
 const retryAdvice = (command: string, keyed = true): string => {
+  if (command === "secret form create")
+    return "if you still need a form, run the command again to get a new link. Any original link expires after 24 hours";
   const usage = Object.hasOwn(HELP_USAGE, command)
     ? HELP_USAGE[command as CustomerCommandLabel]
     : "";
@@ -725,15 +771,35 @@ const retryAdvice = (command: string, keyed = true): string => {
 export const internalErrorAction = (command: string, keyed = true): string =>
   `The ohmyhost client stopped on an unexpected error; the stderr line starting with [ohmyhost: identifies it. Compare 'ohmyhost --version' with https://ohmyho.st/client-release.json and install the published client if it is older, then ${retryAdvice(command, keyed)}. If the current client fails the same way, report it with feedback submit (kind bug, error code internal_error) and quote that stderr line.`;
 
-/** The local credential store or saved-login index failed; a sandbox is the usual cause. */
-export const CREDENTIAL_STORE_UNAVAILABLE_ACTION =
-  "This computer's credential store (for example macOS Keychain or Windows Credential Manager) or the saved-login list in ~/.ohmyhost/profiles could not be read or written; nothing was changed. If the agent runs in a sandbox, run the command with access to them before asking the customer to sign in again. If the store is locked, ask the customer to unlock it, then run the command again. On a server, container or CI runner without a credential store, do not run login: load OHMYHOST_TOKEN from a private env file with a token from the portal's API Tokens page.";
+const FILE_STORE_REFUSAL: Readonly<Record<FileCredentialStoreRefusedError["reason"], string>> = {
+  symbolic_link: "it is a symbolic link",
+  another_owner: "it belongs to another user",
+  wrong_mode: "its mode is not allowed",
+  not_writable: "it could not be written",
+};
+
+/** One sentence that names the refused path and why, for a file store that cannot be used. */
+export const describeFileStoreRefusal = (error: unknown): string | undefined =>
+  error instanceof FileCredentialStoreRefusedError
+    ? `The saved-login files at ~/${error.path} were refused (${FILE_STORE_REFUSAL[error.reason]}). Their directories must be yours with mode 700 and the ones above them neither symbolic links nor writable by others.`
+    : undefined;
+
+/**
+ * The local credential store or the saved-login files failed. A login in a container is allowed:
+ * what remains are an agent sandbox without access to them, a locked desktop store and a refused
+ * file store.
+ */
+export const credentialStoreUnavailableAction = (error?: unknown): string =>
+  `${
+    describeFileStoreRefusal(error) ??
+    "This computer's credential store (the macOS Keychain, the Windows Credential Manager) or the saved-login files in ~/.ohmyhost/profiles could not be read or written."
+  } Nothing was changed. If the agent runs in a sandbox, run the command with access to them before asking the customer to sign in again. If a desktop store is locked, ask the customer to unlock it. Then run the command again.`;
 
 const responseContractAction = (command: string, keyed = true): string =>
   `The ohmyho.st API answered in a form this client version does not accept, usually because the client is older than the service. Compare 'ohmyhost --version' with https://ohmyho.st/client-release.json; if it is older, install the published CLI and MCP and reload MCP. Then ${retryAdvice(command, keyed)}. If the current version answers this too, report it with feedback submit (kind bug, error code response_contract_invalid).`;
 
-const requestTimeoutAction = (command: string, keyed = true): string =>
-  `The ohmyho.st API did not answer within 30 seconds; ${retryAdvice(command, keyed)}.`;
+const requestTimeoutAction = (command: string, keyed = true, timeoutMs = 30_000): string =>
+  `The ohmyho.st API did not answer within ${String(Math.max(1, Math.round(timeoutMs / 1000)))} seconds; ${retryAdvice(command, keyed)}. Pass --timeout SECONDS (up to 300) for slow operations.`;
 
 const LOGOUT_UNCONFIRMED_ACTION =
   "The saved login was removed from this computer, but ohmyho.st did not confirm that its session ended. Running logout again cannot retry this, because the login is gone; do not sign in again just to revoke it. Tell the customer the session end was not confirmed.";
@@ -778,8 +844,13 @@ export const endedLoginAction = (
 export const refreshFailedAction = (
   commandPrefix: string,
   profile: LocalProfile | undefined,
+  record?: string,
 ): string =>
-  `Renewing the saved login${profile === undefined ? "" : ` ${profile.name}`} at the sign-in service failed. Run the same command again in a minute, with the same --idempotency-key if it has one. If it fails again, run '${signInCommand(commandPrefix, profile)}' and send the customer the link and code.`;
+  `Renewing the saved login${profile === undefined ? "" : ` ${profile.name}`} at the sign-in service failed.${
+    record === undefined
+      ? ""
+      : ` Another process on this computer holds this login (record ${record}) and did not finish in time; nothing was sent to the sign-in service.`
+  } Run the same command again in a minute, with the same --idempotency-key if it has one. If it fails again, run '${signInCommand(commandPrefix, profile)}' and send the customer the link and code.`;
 
 /** The flags a failed login is repeated with; the boundary proof needs brace-free signatures. */
 interface LoginFlags {
@@ -825,7 +896,7 @@ export class ProductCli {
           2,
           "invalid_command",
           false,
-          invalidCommandAction(argv, this.dependencies.commandPrefix),
+          error.detail ?? invalidCommandAction(argv, this.dependencies.commandPrefix),
         );
       }
       this.recordDiagnostic({
@@ -854,6 +925,70 @@ export class ProductCli {
       if (command.kind === "help" || command.kind === "version")
         return cliMetadataResult(command.kind, command.kind === "help" ? command.topic : undefined);
       if (command.kind === "init") throw new ProviderCapabilityBlockedError();
+      if (command.kind === "dev-edge") {
+        const dir = resolve(this.dependencies.sourceDirectory ?? process.cwd(), command.directory);
+        const running = await startLocalEdgeServer({
+          directory: dir,
+          port: command.port,
+          ...(command.entry === undefined ? {} : { entry: command.entry }),
+          ...(command.environment === undefined ? {} : { environment: command.environment }),
+          signal,
+        });
+        this.dependencies.operationEventSink?.write(
+          `${JSON.stringify({
+            event: "dev_edge_listening",
+            url: running.url,
+            allowed_origins: running.allowedOrigins,
+          })}\n`,
+        );
+        await new Promise<void>((resolveWait) => {
+          if (signal.aborted) {
+            resolveWait();
+            return;
+          }
+          signal.addEventListener("abort", () => resolveWait(), { once: true });
+        });
+        await running.close();
+        return success(name, {
+          status: "stopped",
+          url: running.url,
+          allowed_origins: running.allowedOrigins,
+        });
+      }
+      if (command.kind === "dev-cron-trigger") {
+        const dir = resolve(this.dependencies.sourceDirectory ?? process.cwd(), command.directory);
+        const results = await runDevCronTrigger({
+          directory: dir,
+          all: command.all,
+          ...(command.cron === undefined ? {} : { cron: command.cron }),
+          ...(command.url === undefined ? {} : { url: command.url }),
+          ...(command.entry === undefined ? {} : { entry: command.entry }),
+          ...(command.environment === undefined ? {} : { environment: command.environment }),
+        });
+        return success(name, {
+          status: results.every((r) => r.status === "succeeded") ? "succeeded" : "failed",
+          runs: results,
+        });
+      }
+      if (command.kind === "dev-webhook-replay") {
+        const dir = resolve(this.dependencies.sourceDirectory ?? process.cwd(), command.directory);
+        const secretValue = command.stdin
+          ? await this.dependencies.readSecretValue(signal)
+          : undefined;
+        const result = await runDevWebhookReplay({
+          directory: dir,
+          kind: command.webhookKind,
+          url: command.url,
+          ...(command.eventType === undefined ? {} : { eventType: command.eventType }),
+          ...(command.secretEnv === undefined ? {} : { secretEnv: command.secretEnv }),
+          ...(secretValue === undefined ? {} : { secretValue }),
+          ...(command.payloadFile === undefined ? {} : { payloadFile: command.payloadFile }),
+        });
+        return success(name, {
+          status: result.ok ? "succeeded" : "failed",
+          replay: result,
+        });
+      }
       if (command.kind === "source-inspect")
         return success(name, {
           status: "inspected",
@@ -949,7 +1084,9 @@ export class ProductCli {
         command.kind === "connection-status" ||
         command.kind === "connection-discover" ||
         command.kind === "connection-import" ||
-        command.kind === "connection-disconnect"
+        command.kind === "connection-disconnect" ||
+        command.kind === "connection-credential-request-create" ||
+        command.kind === "connection-credential-request-status"
       ) {
         const api = await this.authenticatedApi(command.credentialStore, signal);
         if (!api.connection) throw new ResponseContractError();
@@ -1233,10 +1370,19 @@ export class ProductCli {
           operation,
         });
       }
+      if (command.kind === "database-migrate") {
+        const api = await this.authenticatedApi(command.credentialStore, signal);
+        let operation = parseOperation(await api.migrateDatabase(command));
+        if (command.wait) operation = await this.waitForOperation(api, operation, signal);
+        return success("database migrate", {
+          status: command.wait ? "completed" : "accepted",
+          operation,
+        });
+      }
       if (command.kind === "database-compute-get") {
         const api = await this.authenticatedApi(command.credentialStore, signal),
           compute = await api.getDatabaseCompute(command);
-        assertDatabaseCompute(compute);
+        assertDatabaseComputeRead(compute);
         return success("database compute get", { status: "succeeded", compute });
       }
       if (command.kind === "project-context") {
@@ -1449,6 +1595,14 @@ export class ProductCli {
       if (command.kind === "secret-list") return await this.listEnvironmentSecrets(command, signal);
       if (command.kind === "function-runs") return await this.listFunctionRuns(command, signal);
       if (command.kind === "secret-set") return await this.putEnvironmentSecret(command, signal);
+      if (command.kind === "container-job") {
+        const api = await this.authenticatedApi(command.credentialStore, signal);
+        if (!api.containerJob) throw new Error("Container jobs unavailable");
+        return success("job", { job: await api.containerJob(command.operation, command.input) });
+      }
+      if (command.kind === "secret-form-create")
+        return await this.createSecretForm(command, signal);
+      if (command.kind === "secret-form-status") return await this.readSecretForm(command, signal);
       if (command.kind === "native-auth") {
         const api = await this.authenticatedApi(command.credentialStore, signal);
         if (!api.nativeAuth) throw new Error("Native Auth unavailable");
@@ -1501,6 +1655,15 @@ export class ProductCli {
           false,
           profileLimitAction(this.dependencies.commandPrefix),
         );
+      // Another process holds this login and did not finish in time: nothing was sent or removed.
+      if (error instanceof LoginOwnershipTimeoutError)
+        return failure(
+          name,
+          5,
+          "token_refresh_failed",
+          true,
+          refreshFailedAction(this.dependencies.commandPrefix, this.#profile, error.record),
+        );
       this.recordDiagnostic(diagnosticDescriptor(error, signal));
       return classifyFailure(
         name,
@@ -1508,13 +1671,31 @@ export class ProductCli {
         signal,
         this.context(),
         // A mutation parsed without its optional --idempotency-key has no key to repeat with.
-        !("idempotencyKey" in command && command.idempotencyKey === null),
+        command.kind === "project-create"
+          ? command.idempotencyKey !== undefined
+          : !("idempotencyKey" in command && command.idempotencyKey === null),
+        this.dependencies.requestTimeoutMs,
       );
     }
   }
 
   private githubConnectAction(organizationId: string): string {
     return `Run '${this.dependencies.commandPrefix} github connect --organization ${organizationId} --idempotency-key KEY --json' once, then link repositories covered by the installation.`;
+  }
+
+  /**
+   * The first deployment of a checkout that no project is saved for publishes the working
+   * directory as it is, whether or not it has a GitHub remote and whether or not the workspace has
+   * a GitHub installation; GitHub is the later step for deployment on every push.
+   */
+  private publishAction(organizationId: string, projectId: string | undefined): string {
+    const prefix = this.dependencies.commandPrefix;
+    const publish = `'${prefix} source publish --project ${projectId ?? "ULID"} --mode initialize --expected-source-generation 0 --message "Initial version" --idempotency-key KEY --wait --json'`;
+    const first =
+      projectId === undefined
+        ? `This checkout has no saved project link here, which a new container never has even for an app that exists. First run '${prefix} project status --json' and '${prefix} project list --json' as the deploy Skill says, and create a project only if none of them is this app. Then publish this directory as it is, without GitHub: create the project with '${prefix} project create --organization ${organizationId} --name NAME --region eu --idempotency-key KEY --json' (EU or US is the customer's one answer), read its operation until it succeeds, then run ${publish}`
+        : `This checkout is linked to project ${projectId}, which has no source yet. Publish this directory as it is, without GitHub: run ${publish}`;
+    return `${first} and deploy the commit it returns; the deploy Skill lists every step. Deployment on every push is the later step: ${this.githubConnectAction(organizationId)}`;
   }
 
   private async githubNextAction(
@@ -1527,22 +1708,18 @@ export class ProductCli {
     // a scoped key cannot read source connections or the status endpoint is unavailable.
     try {
       let provider = this.dependencies.linkedSourceProvider;
-      if (this.dependencies.linkedProjectId !== undefined) {
+      const linked = this.dependencies.linkedProjectId;
+      if (linked !== undefined) {
         if (api.managedSource === undefined) return {};
-        const binding = await api.managedSource.getSource(this.dependencies.linkedProjectId);
+        const binding = await api.managedSource.getSource(linked);
         if (binding !== null) parseProjectSourceBinding(binding);
         provider =
           binding === null ? undefined : (binding as { provider: "github" | "managed" }).provider;
       }
       if (provider === "managed") return {};
-      if (provider !== "github" && this.dependencies.sourceWorkspace !== undefined) {
-        const workspace = await this.dependencies.sourceWorkspace();
-        if (!workspace.git?.remotes.some((remote) => remote.githubRepository !== null))
-          return {
-            next_action:
-              "Ask once whether to deploy directly with ohmyho.st storing the versions or set up GitHub for this project. Inspect current source first; a missing GitHub connection does not require GitHub.",
-          };
-      }
+      // A saved binding always wins: a project that uses GitHub goes on with GitHub. Anything else,
+      // an unbound checkout or a linked project without a source, publishes the working directory.
+      if (provider !== "github") return { next_action: this.publishAction(organizationId, linked) };
       const github = parseGithubOrganizationConnectionStatus(
         await api.getGithubConnection(organizationId),
       );
@@ -1606,9 +1783,18 @@ export class ProductCli {
   }
 
   /** The next step for a login that has no organization yet. */
-  private workspaceAction(selection: WorkspaceSelection): string {
+  private workspaceAction(
+    selection: WorkspaceSelection,
+    unconfirmed?: { readonly userId: string; readonly signupSource: string | null },
+  ): string {
     const prefix = this.dependencies.commandPrefix;
     const named = this.#profile === undefined ? "" : ` --profile-name ${this.#profile.name}`;
+    // The first workspace may exist already: the identical request, as this caller, finds it or
+    // makes it once, and it must not be answered with a second workspace.
+    if (unconfirmed !== undefined && selection.outcome === "no_workspace")
+      return `The first workspace was not confirmed. Run '${prefix} organization create --name "My workspace" --idempotency-key initial-workspace:${unconfirmed.userId}${
+        unconfirmed.signupSource === null ? "" : ` --source ${unconfirmed.signupSource}`
+      }${named} --json' to repeat the identical request: it returns the workspace or creates it once. Do not create another.`;
     return selection.outcome === "choice_required"
       ? `Ask the customer which workspace to use, then run '${prefix} organization use --organization ULID${named} --json'.`
       : `Run '${prefix} organization create --name NAME --idempotency-key KEY${named} --json' to create the first workspace.`;
@@ -1648,6 +1834,8 @@ export class ProductCli {
     const readIdentity = this.dependencies.currentIdentity;
     if (profiles === undefined || readIdentity === undefined)
       throw new ProviderCapabilityBlockedError();
+    // The customer is asked to sign in only when the result can be saved.
+    await profiles.prove();
     // A device code lives five minutes and the provider offers no way to lengthen it, so the
     // sign-in outlives the code instead: while this window lasts, a lapsed code is replaced.
     const signInDeadline = this.dependencies.now().getTime() + SIGN_IN_WINDOW_MS;
@@ -1723,7 +1911,7 @@ export class ProductCli {
         refreshToken: result.tokens.refreshToken,
         expiresAt,
       };
-      const account = await this.dependencies.accountProfile(async () => signedIn.accessToken);
+      let account = await this.dependencies.accountProfile(async () => signedIn.accessToken);
       // A failed verification repeats this login with the flags it was given.
       const loginFlags = {
         organizationId,
@@ -1738,6 +1926,30 @@ export class ProductCli {
           false,
           `The browser signed in as user ${account.userId}, not ${expectedUserId}. Nothing was saved and every saved login is unchanged. Sign out of ohmyho.st in that browser or use the browser profile of ${expectedUserId}, then run '${this.dependencies.commandPrefix} login${organizationId === undefined ? "" : ` --organization ${organizationId}`} --user ${expectedUserId} --json' again.`,
         );
+      // A verified account without a workspace gets its first one; whatever the answer, the account
+      // is read again and decides, so a workspace that exists is found whoever created it.
+      let creation: FirstWorkspaceOutcome | undefined;
+      if (
+        this.dependencies.firstWorkspace !== undefined &&
+        organizationId === undefined &&
+        account.emailVerified &&
+        account.organizations.length === 0
+      ) {
+        creation = await this.dependencies.firstWorkspace(
+          async () => signedIn.accessToken,
+          account.userId,
+          account.signupSource,
+        );
+        try {
+          account = await this.dependencies.accountProfile(async () => signedIn.accessToken);
+        } catch (error) {
+          // The customer approved a code for this sign-in: a failed second read does not undo it.
+          // The creation is then unconfirmed, and the repeat command finds out.
+          throwIfAborted(signal);
+          if (creation === "refused") throw error;
+          creation = "uncertain";
+        }
+      }
       const selection = chooseWorkspace(account.organizations, organizationId);
       if (selection.outcome === "not_a_member") throw this.unknownWorkspace(selection);
       // The workspace lives in the access token, so a chosen one is requested before storing.
@@ -1805,6 +2017,7 @@ export class ProductCli {
       if (organization !== null)
         return success("login", {
           status: "authenticated",
+          credential_store: profiles.kind,
           organization: publicWorkspace(organization),
           profile: publicProfile(profile),
           ...(readGithubConnection === undefined
@@ -1833,13 +2046,19 @@ export class ProductCli {
         });
       return success("login", {
         status: "authenticated",
+        credential_store: profiles.kind,
         organization: null,
         profile: publicProfile(profile),
         organizations:
           selection.outcome === "choice_required"
             ? selection.organizations.map(publicWorkspace)
             : [],
-        next_action: this.workspaceAction(selection),
+        next_action: this.workspaceAction(
+          selection,
+          creation === "uncertain" || creation === "created"
+            ? { userId: account.userId, signupSource: account.signupSource }
+            : undefined,
+        ),
       });
     }
   }
@@ -1872,22 +2091,29 @@ export class ProductCli {
       throw new InteractiveSessionRequiredError();
     let bound: LocalProfile;
     try {
-      bound = await runBounded(
-        (bounded) =>
-          selectWorkspace(
-            {
-              store: profiles.credential(profile),
-              refresher: this.dependencies.tokenRefresher,
-              profiles,
-              profile,
-            },
-            organization,
-            bounded,
-            (accessToken) =>
-              this.dependencies.productApi(async () => accessToken).getCurrentIdentity(),
+      // Ownership is taken before the bounded refresh starts, so waiting for another process cannot
+      // use up the time the provider needs after it has rotated the refresh token.
+      bound = await profiles.owning(
+        [profile, { ...profile, organizationId: organization.id }],
+        () =>
+          runBounded(
+            (bounded) =>
+              selectWorkspace(
+                {
+                  store: profiles.credential(profile),
+                  refresher: this.dependencies.tokenRefresher,
+                  profiles,
+                  profile,
+                },
+                organization,
+                bounded,
+                (accessToken) =>
+                  this.dependencies.productApi(async () => accessToken).getCurrentIdentity(),
+              ),
+            signal,
+            this.dependencies.lifecycleTimeoutMs,
           ),
         signal,
-        this.dependencies.lifecycleTimeoutMs,
       );
     } catch (error) {
       if (error instanceof AccountVerificationError)
@@ -2054,7 +2280,7 @@ export class ProductCli {
     const api = await this.authenticatedApi(command.credentialStore, signal);
     const accepted = parseProjectCreateAccepted(
       await api.createProject({
-        organizationId: command.organizationId,
+        ...(command.organizationId === undefined ? {} : { organizationId: command.organizationId }),
         name: command.name,
         ...(command.dataMode === undefined ? {} : { dataMode: command.dataMode }),
         ...(command.devAccessMode === undefined ? {} : { devAccessMode: command.devAccessMode }),
@@ -2062,14 +2288,13 @@ export class ProductCli {
           ? {}
           : { includeDevelopmentEnvironment: command.includeDevelopmentEnvironment }),
         ...(command.region === undefined ? {} : { region: command.region }),
-        idempotencyKey: command.idempotencyKey,
+        ...(command.idempotencyKey === undefined ? {} : { idempotencyKey: command.idempotencyKey }),
       }),
     );
     return success("project create", {
       status: "accepted",
-      project_id: accepted.project_id,
-      operation: accepted.operation,
-      next_action: `Run '${this.dependencies.commandPrefix} operation get ${accepted.operation.id} --json' until it succeeds; the new project is ${accepted.project_id}. A retry with the same idempotency key returns the same project_id.`,
+      ...accepted,
+      next_action: `Run '${this.dependencies.commandPrefix} operation get ${accepted.operation.id} --json' until it succeeds. ${command.idempotencyKey === undefined ? "Retrying without a key may create another project." : "A retry with the same idempotency key returns the same project_id."}`,
     });
   }
 
@@ -2928,6 +3153,12 @@ export class ProductCli {
     return success("domain cloudflare authorize", {
       status: "authorization_required",
       authorization,
+      ...(authorization.verification_code === undefined
+        ? {}
+        : {
+            next_action:
+              "Send the link privately and tell the DNS admin this code through a channel they trust.",
+          }),
     });
   }
 
@@ -3022,20 +3253,18 @@ export class ProductCli {
     }
     let operation = parseOperation(accepted);
     if (command.wait) operation = await this.waitForOperation(api, operation, signal);
-    // Dev access follows the project-selected mode; the clean URL alone is insufficient when protected.
     const notes =
       operation.state === "succeeded"
         ? [
-            `If this is a Dev deployment, check project status for dev_access_mode. For protected Dev, run '${this.dependencies.commandPrefix} project dev-share link --project ULID --json' and open or share its persistent share_url; public Dev opens directly.`,
+            operation.next_step ??
+              `Show the app with '${this.dependencies.commandPrefix} project preview open --project <id> --environment dev|prod --json'. Use dev on Paid when the project has Dev, or prod on Free or when Dev is absent. If the user asks for the deployed Dev site, give the protected Dev share_url returned by '${this.dependencies.commandPrefix} project dev-share link --project <id> --json'.`,
           ]
         : [];
     return success("deploy", {
       status: command.wait ? "completed" : "accepted",
       operation,
       ...(plan === null ? {} : { plan }),
-      // The note is conditional ("if this is a Dev deployment"), so a --plan-id deploy, whose environment the CLI
-      // cannot read, gets it too. A plan known to target Prod gets none.
-      ...(notes.length > 0 && (plan === null || plan["environment"] === "dev") ? { notes } : {}),
+      ...(notes.length > 0 ? { notes } : {}),
     });
   }
 
@@ -3116,20 +3345,68 @@ export class ProductCli {
     signal: AbortSignal,
   ): Promise<CliResult> {
     const api = await this.authenticatedApi(command.credentialStore, signal);
-    // The diagnostics are one bounded page; a plain read answers a missing deployment at once,
-    // where its event stream retried a 404 without end.
-    const page = await api.getDeploymentLogs({
-      projectId: command.projectId,
-      deploymentId: command.deploymentId,
-      limit: 100,
-      ...(command.cursor === undefined ? {} : { cursor: command.cursor }),
-    });
-    for (const item of page.items)
-      this.dependencies.operationEventSink?.write(`${JSON.stringify(item)}\n`);
+    if (!command.follow) {
+      // The diagnostics are one bounded page; a plain read answers a missing deployment at once,
+      // where its event stream retried a 404 without end.
+      const page = await api.getDeploymentLogs({
+        projectId: command.projectId,
+        deploymentId: command.deploymentId,
+        limit: 100,
+        ...(command.cursor === undefined ? {} : { cursor: command.cursor }),
+      });
+      for (const item of page.items)
+        this.dependencies.operationEventSink?.write(`${JSON.stringify(item)}\n`);
+      return success("deployment logs", {
+        status: "completed",
+        event_count: page.items.length,
+        ...(page.next_cursor === undefined ? {} : { next_cursor: page.next_cursor }),
+      });
+    }
+    const seen = new Set<string>();
+    let total = 0;
+    const pollIntervalMs = this.dependencies.pollIntervalMilliseconds ?? 2_000;
+    const sleep =
+      this.dependencies.sleep ??
+      ((ms: number, abort: AbortSignal) =>
+        new Promise<void>((resolve) => {
+          if (abort.aborted) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            abort.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          abort.addEventListener("abort", onAbort, { once: true });
+        }));
+    while (!signal.aborted) {
+      const page = await api.getDeploymentLogs({
+        projectId: command.projectId,
+        deploymentId: command.deploymentId,
+        limit: 100,
+      });
+      // Emit chronologically within each batch so live log output reads naturally top-to-bottom.
+      const fresh = [...page.items].reverse().filter((item) => {
+        const id = typeof item["id"] === "string" ? item["id"] : JSON.stringify(item);
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      for (const item of fresh) {
+        this.dependencies.operationEventSink?.write(`${JSON.stringify(item)}\n`);
+        total += 1;
+      }
+      if (signal.aborted) break;
+      await sleep(pollIntervalMs, signal);
+    }
     return success("deployment logs", {
       status: "completed",
-      event_count: page.items.length,
-      ...(page.next_cursor === undefined ? {} : { next_cursor: page.next_cursor }),
+      event_count: total,
+      followed: true,
     });
   }
 
@@ -3263,6 +3540,43 @@ export class ProductCli {
     } finally {
       valueBytes.fill(0);
     }
+  }
+
+  private async createSecretForm(
+    command: Extract<ProductCliCommand, { kind: "secret-form-create" }>,
+    signal: AbortSignal,
+  ): Promise<CliResult> {
+    const api = await this.authenticatedApi(command.credentialStore, signal);
+    const form = await api.createSecretInputRequest({
+      projectId: command.projectId,
+      environmentId: command.environmentId,
+      names: command.names,
+    });
+    // The url is a capability for the person who types the values; only that field is printed.
+    return success("secret form create", {
+      status: "created",
+      request_id: form.request_id,
+      url: form.url,
+      expires_at: form.expires_at,
+    });
+  }
+
+  private async readSecretForm(
+    command: Extract<ProductCliCommand, { kind: "secret-form-status" }>,
+    signal: AbortSignal,
+  ): Promise<CliResult> {
+    const api = await this.authenticatedApi(command.credentialStore, signal);
+    const form = await api.getSecretInputRequest({
+      projectId: command.projectId,
+      environmentId: command.environmentId,
+      requestId: command.requestId,
+    });
+    return success("secret form status", {
+      status: form.state,
+      request_id: form.request_id,
+      expires_at: form.expires_at,
+      ...(form.secrets === undefined ? {} : { secrets: form.secrets }),
+    });
   }
 
   private async deleteEnvironmentSecret(
@@ -3419,44 +3733,58 @@ export class ProductCli {
     if (stored === undefined) {
       throw new ProductCliFailure(5, "authentication_required", false, this.loginAction());
     }
-    let refresh: { readonly credential: CurrentCredential; readonly refreshed: boolean };
+    if (this.credentialUsable(stored)) return stored.accessToken;
+    // The refresh token is spent at the provider before anything is written, so this process owns
+    // the login first and reads its credential again as the owner.
+    const profiles = this.dependencies.profiles;
     try {
-      refresh = await this.refreshIfExpired(stored, signal);
+      const renewal = await renewLogin({
+        // A shared file store reads the credential again as the owner; a native store need not.
+        ...(profiles?.kind === "file" ? {} : { current: stored }),
+        registry:
+          profiles !== undefined && this.#profile !== undefined ? profiles : DIRECT_OWNERSHIP,
+        login: this.#profile ?? "legacy",
+        store,
+        usable: (credential) => this.credentialUsable(credential),
+        renew: (credential) => this.renewCredential(credential, signal),
+        rejected: (error) => error instanceof TokenRefreshRejectedError,
+        forget: () => this.forgetLogin(store),
+        signal,
+      });
+      return renewal.credential.accessToken;
     } catch (error) {
+      if (error instanceof LoginGoneError)
+        throw new ProductCliFailure(5, "authentication_required", false, this.loginAction());
+      if (error instanceof LoginOwnershipTimeoutError)
+        throw new ProductCliFailure(
+          5,
+          "token_refresh_failed",
+          true,
+          refreshFailedAction(this.dependencies.commandPrefix, this.#profile, error.record),
+        );
       if (!(error instanceof TokenRefreshRejectedError)) throw error;
-      // The provider ended this login; only this saved login is removed.
-      const ended = this.#profile;
-      await this.forgetLogin(store);
+      // The provider ended this login; only this saved login was removed.
       throw new ProductCliFailure(
         5,
         "authentication_required",
         false,
-        endedLoginAction(this.dependencies.commandPrefix, ended),
+        endedLoginAction(this.dependencies.commandPrefix, this.#profile),
       );
     }
-    if (refresh.refreshed) await store.replace(refresh.credential);
-    return refresh.credential.accessToken;
   }
 
-  private async refreshIfExpired(
-    credential: StoredCredential,
-    signal: AbortSignal,
-  ): Promise<{ readonly credential: CurrentCredential; readonly refreshed: boolean }> {
+  private credentialUsable(credential: StoredCredential): boolean {
     const expiresAt = credential.expiresAt === undefined ? NaN : Date.parse(credential.expiresAt);
-    if (
+    return (
       Number.isFinite(expiresAt) &&
       expiresAt > this.dependencies.now().getTime() + this.dependencies.lifecycleTimeoutMs
-    ) {
-      return {
-        credential: {
-          accessToken: credential.accessToken,
-          refreshToken: credential.refreshToken,
-          expiresAt: credential.expiresAt as string,
-          ...workspaceOf(credential),
-        },
-        refreshed: false,
-      };
-    }
+    );
+  }
+
+  private async renewCredential(
+    credential: StoredCredential,
+    signal: AbortSignal,
+  ): Promise<CurrentCredential> {
     try {
       const refreshed = await runBounded(
         (bounded) =>
@@ -3476,8 +3804,7 @@ export class ProductCli {
         throw new Error("invalid refreshed expiry");
       }
       // WorkOS returns a bare credential; the selection only survives if we carry it forward.
-      // WorkOS returns a bare credential; the selection only survives if we carry it forward.
-      return { credential: { ...refreshed, ...workspaceOf(credential) }, refreshed: true };
+      return { ...refreshed, ...workspaceOf(credential) };
     } catch (error) {
       if (isCancellation(error) && signal.aborted) throw error;
       if (error instanceof ProviderCapabilityBlockedError) {
@@ -3564,7 +3891,8 @@ export const classifyCliFailure = (
   command: RecognizedCommandLabel,
   error: unknown,
   signal: AbortSignal,
-): CliResult => classifyFailure(command, error, signal);
+  timeoutMs = 30_000,
+): CliResult => classifyFailure(command, error, signal, undefined, true, timeoutMs);
 
 const classifyFailure = (
   command: CommandLabel,
@@ -3572,6 +3900,7 @@ const classifyFailure = (
   signal: AbortSignal,
   actingAs?: Readonly<Record<string, unknown>>,
   keyed = true,
+  timeoutMs = 30_000,
 ): CliResult => {
   if (error instanceof LocalSourcePublicationError)
     return failure(
@@ -3582,6 +3911,7 @@ const classifyFailure = (
       error.message,
       error.operation,
     );
+  if (error instanceof DevLocalError) return failure(command, 2, error.code, false, error.message);
   if (error instanceof SourceWorkspaceError)
     return failure(command, 2, error.code, error.code === "source_snapshot_changed", error.message);
   if (signal.aborted || isCancellation(error)) {
@@ -3594,12 +3924,24 @@ const classifyFailure = (
     );
   }
   if (isTimeout(error)) {
-    return failure(command, 8, "request_timeout", true, requestTimeoutAction(command, keyed));
+    return failure(
+      command,
+      8,
+      "request_timeout",
+      true,
+      requestTimeoutAction(command, keyed, timeoutMs),
+    );
   }
   // A retryable request_timeout is a token refresh that timed out inside this command; the logout
   // timeout is not retryable and keeps its own advice.
   if (error instanceof ProductCliFailure && error.code === "request_timeout" && error.retryable) {
-    return failure(command, 8, "request_timeout", true, requestTimeoutAction(command, keyed));
+    return failure(
+      command,
+      8,
+      "request_timeout",
+      true,
+      requestTimeoutAction(command, keyed, 30_000),
+    );
   }
   if (error instanceof ProductCliFailure) {
     return failure(
@@ -3655,7 +3997,7 @@ const classifyFailure = (
       3,
       "credential_store_unavailable",
       false,
-      CREDENTIAL_STORE_UNAVAILABLE_ACTION,
+      credentialStoreUnavailableAction(error),
     );
   }
   if (error instanceof ResponseContractError) {
@@ -3699,6 +4041,7 @@ const classifyFailure = (
         problem.docsUrl,
         ACCOUNT_SENSITIVE_PROBLEMS.has(problem.code) ? actingAs : undefined,
         problem.message,
+        problem.workspaceChoices,
       );
     } catch {
       return failure(
@@ -3823,26 +4166,30 @@ const webhookCreateRequest = async (
   },
   privateHeaders = false,
 ) => {
+  const body = { url: command.url, event_types: command.eventTypes };
+  let request: ReturnType<typeof parseDatabaseWebhookCreateRequest>;
+  try {
+    request = parseDatabaseWebhookCreateRequest(body);
+  } catch {
+    throw new ProductCliFailure(
+      2,
+      "invalid_request",
+      false,
+      "Use a valid HTTPS receiver URL and one to sixteen distinct supported event patterns. Nothing was sent.",
+    );
+  }
+  if (command.headersFile === null) return request;
+
   const headersFailure = () =>
     new ProductCliFailure(2, "headers_file_invalid", false, HEADERS_FILE_INVALID_ACTION);
-  const headers =
-    command.headersFile === null
-      ? undefined
-      : await readBoundedUtf8File(command.headersFile, 8_192, headersFailure, privateHeaders).then(
-          (text: string): unknown => {
-            try {
-              return JSON.parse(text) as unknown;
-            } catch {
-              throw headersFailure();
-            }
-          },
-        );
+  const text = await readBoundedUtf8File(
+    command.headersFile,
+    8_192,
+    headersFailure,
+    privateHeaders,
+  );
   try {
-    return parseDatabaseWebhookCreateRequest({
-      url: command.url,
-      event_types: command.eventTypes,
-      headers,
-    });
+    return parseDatabaseWebhookCreateRequest({ ...body, headers: JSON.parse(text) as unknown });
   } catch {
     throw headersFailure();
   }
@@ -3951,7 +4298,7 @@ const psqlUnavailable = (): CliResult =>
     9,
     "psql_unavailable",
     false,
-    "Install the PostgreSQL client (psql) and make it available on PATH, or run 'ohmyhost database access create' and connect with your own SQL client.",
+    "Install the PostgreSQL client (psql), make it available on PATH and run 'ohmyhost database psql' again. Only psql can connect to the database; no other SQL client has an address to reach it.",
   );
 
 const success = (command: CommandLabel, body: Readonly<Record<string, unknown>>): CliResult => ({
@@ -3972,6 +4319,7 @@ const failure = (
   docsUrl?: string,
   actingAs?: Readonly<Record<string, unknown>>,
   message?: string,
+  workspaceChoices?: ReturnType<typeof parseSafeProblem>["workspaceChoices"],
 ): CliResult => {
   const document: CliErrorDocument = {
     version: 1,
@@ -3987,6 +4335,7 @@ const failure = (
       ...(docsUrl === undefined ? {} : { docs_url: docsUrl }),
       ...(operation?.error === undefined ? {} : { message: operation.error.message }),
       ...(message === undefined ? {} : { message }),
+      ...(workspaceChoices === undefined ? {} : { workspace_choices: workspaceChoices }),
       ...(actingAs === undefined ? {} : { acting_as: actingAs }),
     },
   };
@@ -4036,12 +4385,17 @@ const parsedCommandName = (command: ProductCliCommand): CommandLabel => {
   if (command.kind === "connection-discover") return "connection discover";
   if (command.kind === "connection-import") return "connection import";
   if (command.kind === "connection-disconnect") return "connection disconnect";
+  if (command.kind === "connection-credential-request-create")
+    return "connection credential-request-create";
+  if (command.kind === "connection-credential-request-status")
+    return "connection credential-request-status";
   if (command.kind === "organization-mcp-connections-list")
     return "organization mcp-connections list";
   if (command.kind === "organization-mcp-connection-revoke")
     return "organization mcp-connections revoke";
   if (command.kind === "project-list") return "project list";
   if (command.kind === "database-compute-set") return "database compute set";
+  if (command.kind === "database-migrate") return "database migrate";
   if (command.kind === "database-compute-get") return "database compute get";
   if (command.kind === "project-context") return "project context";
   if (command.kind === "project-notes-set") return "project notes set";
@@ -4110,9 +4464,15 @@ const parsedCommandName = (command: ProductCliCommand): CommandLabel => {
   if (command.kind === "function-runs") return "function runs";
   if (command.kind === "secret-set") return "secret set";
   if (command.kind === "secret-delete") return "secret delete";
+  if (command.kind === "container-job") return "job";
+  if (command.kind === "secret-form-create") return "secret form create";
+  if (command.kind === "secret-form-status") return "secret form status";
   if (command.kind === "native-auth") return "auth";
   if (command.kind === "shared-mail" || command.kind === "managed-mail") return command.label;
   if (command.kind === "profile-list") return "profile list";
+  if (command.kind === "dev-edge") return "dev edge";
+  if (command.kind === "dev-cron-trigger") return "dev cron trigger";
+  if (command.kind === "dev-webhook-replay") return "dev webhook replay";
   return command.kind;
 };
 

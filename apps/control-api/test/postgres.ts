@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -11,11 +11,29 @@ import { promisify } from "node:util";
 import { runner } from "node-pg-migrate";
 import { Client, Pool } from "pg";
 
+import {
+  clonePostgresTemplateData,
+  ensureMigratedPostgresTemplate,
+  fastPostgresStartOptions,
+  fastPostgresTempRoot,
+} from "../../../scripts/test-postgres-template.mjs";
+
 const executeFile = promisify(execFile);
 const migrationsDirectory = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../../../packages/database/migrations",
 );
+const TEMPLATE_SCHEMA = "ohmyhost_test_control";
+const INITDB_ARGS = [
+  "-A",
+  "trust",
+  "-U",
+  "postgres",
+  "-E",
+  "UTF8",
+  "--locale-provider=builtin",
+  "--locale=C.UTF-8",
+] as const;
 
 export interface TestPostgres {
   readonly pool: Pool;
@@ -55,45 +73,67 @@ export async function startTestPostgres(): Promise<TestPostgres> {
     }
   }
 
-  const directory = await mkdtemp(resolve(tmpdir(), "ohmyhost-control-api-postgres-"));
+  const useTemplate = process.env["OHMYHOST_PG_TEMPLATE"] !== "0";
+  const baseTemp = useTemplate ? fastPostgresTempRoot(process.env) : tmpdir();
+  await mkdir(baseTemp, { recursive: true });
+  const directory = await mkdtemp(resolve(baseTemp, "ohmyhost-control-api-postgres-"));
+  await chmod(directory, 0o700);
   const dataDirectory = resolve(directory, "data");
   let started = false;
   let pool: Pool | undefined;
   let connectionString: string | undefined;
   let schema: string | undefined;
   try {
-    const port = await availablePort();
-    connectionString = `postgresql://postgres@127.0.0.1:${String(port)}/postgres`;
-    schema = schemaName();
-    // The same locale as the Neon databases this schema runs on (PostgreSQL builtin provider, C.UTF-8): regex
-    // classes such as [[:space:]] are Unicode there on every OS, while the libc default differs per host
-    // (macOS treats U+00A0 as space, glibc does not).
-    await executeFile("initdb", [
-      "-D",
-      dataDirectory,
-      "-A",
-      "trust",
-      "-U",
-      "postgres",
-      "-E",
-      "UTF8",
-      "--locale-provider=builtin",
-      "--locale=C.UTF-8",
-    ]);
-    await executeFile("pg_ctl", [
-      "-D",
-      dataDirectory,
-      "-l",
-      resolve(directory, "postgres.log"),
-      "-o",
-      `-F -p ${String(port)} -h 127.0.0.1 -k ''`,
-      "-w",
-      "start",
-    ]);
-    started = true;
-    await createSchema(connectionString, schema);
-    pool = scopedPool(connectionString, schema);
-    await migrate(connectionString, schema, "up");
+    if (useTemplate) {
+      schema = TEMPLATE_SCHEMA;
+      const templateDataDir = await ensureMigratedPostgresTemplate({
+        schema,
+        migrationsDir: migrationsDirectory,
+        initdbArgs: INITDB_ARGS,
+        migrateSchema: async (templateUrl, templateSchema) => {
+          await createSchema(templateUrl, templateSchema);
+          await migrate(templateUrl, templateSchema, "up");
+        },
+        env: process.env,
+      });
+      clonePostgresTemplateData(templateDataDir, dataDirectory);
+      const port = await availablePort();
+      connectionString = `postgresql://postgres@127.0.0.1:${String(port)}/postgres`;
+      await executeFile("pg_ctl", [
+        "-D",
+        dataDirectory,
+        "-l",
+        resolve(directory, "postgres.log"),
+        "-o",
+        fastPostgresStartOptions(port),
+        "-w",
+        "start",
+      ]);
+      started = true;
+      pool = scopedPool(connectionString, schema);
+    } else {
+      schema = schemaName();
+      // The same locale as the PGCF databases this schema runs on (PostgreSQL builtin provider, C.UTF-8): regex
+      // classes such as [[:space:]] are Unicode there on every OS, while the libc default differs per host
+      // (macOS treats U+00A0 as space, glibc does not).
+      await executeFile("initdb", ["-D", dataDirectory, ...INITDB_ARGS]);
+      const port = await availablePort();
+      connectionString = `postgresql://postgres@127.0.0.1:${String(port)}/postgres`;
+      await executeFile("pg_ctl", [
+        "-D",
+        dataDirectory,
+        "-l",
+        resolve(directory, "postgres.log"),
+        "-o",
+        fastPostgresStartOptions(port),
+        "-w",
+        "start",
+      ]);
+      started = true;
+      await createSchema(connectionString, schema);
+      pool = scopedPool(connectionString, schema);
+      await migrate(connectionString, schema, "up");
+    }
     const runningPool = pool;
     const runningConnectionString = connectionString;
     const runningSchema = schema;
@@ -104,7 +144,6 @@ export async function startTestPostgres(): Promise<TestPostgres> {
       async stop() {
         const failures = await settleCleanup([
           () => endPool(runningPool),
-          () => dropSchema(runningConnectionString, runningSchema),
           () =>
             executeFile("pg_ctl", ["-D", dataDirectory, "-m", "fast", "-w", "stop"]).then(
               () => undefined,
@@ -120,9 +159,9 @@ export async function startTestPostgres(): Promise<TestPostgres> {
     const cleanup = await settleCleanup([
       () => (pool === undefined ? Promise.resolve() : endPool(pool)),
       () =>
-        connectionString === undefined || schema === undefined
-          ? Promise.resolve()
-          : dropSchema(connectionString, schema),
+        started && !useTemplate && connectionString !== undefined && schema !== undefined
+          ? dropSchema(connectionString, schema)
+          : Promise.resolve(),
       () =>
         started
           ? executeFile("pg_ctl", ["-D", dataDirectory, "-m", "fast", "-w", "stop"]).then(

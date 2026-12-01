@@ -16,11 +16,11 @@ Open your project in Claude Code and paste this. It tells the agent where the in
 
 1. Register the MCP server once: `claude mcp add ohmyho -- ohmyhost-mcp`. The [get-started Skill](/skills/ohmyhost-get-started/SKILL.md) adds `--scope user` and `--env OHMYHOST_ENVIRONMENT=production`; the [CLI and MCP guide](https://docs.ohmyho.st/agents/mcp) has the archive to install first. Open `/mcp` in Claude Code and check that the ohmyho server lists its tools.
 2. Paste the prompt above. Claude Code reads llms.txt and the Skill, runs `ohmyhost whoami`, confirms the intended workspace and reads any existing project/source before continuing.
-3. Confirm the sign-in link. With no session, Claude Code prints a link and a short code such as ABCD-EFGH. The page shows the same code; sign in or sign up there and tell the agent when you are done. The code lives a few minutes, so a fresh one is normal.
+3. Confirm the sign-in link. With no session, Claude Code prints a link and a short code such as ABCD-EFGH. The page shows the same code; sign in or sign up there and tell the agent when you are done. If you have no workspace, ohmyho.st creates **My workspace** right after your first verified sign-in. The code lives a few minutes, so a fresh one is normal.
 4. Review the deployment plan. `deployment_plan` lists the build it will reserve, the secret names it needs, the callback URLs your auth provider wants and any blocker in the repository. You say go, and `deployment_create` starts the build.
 5. Verify the URL. Dev is private, so Claude Code asks for a single-use link, opens it, tests login and one read/write flow, and reports the URL and the deployed commit. Ask for Prod once you have seen it work.
 
-These examples use the local stdio client. When the client exposes authenticated remote MCP, follow the [get-started Skill](/skills/ohmyhost-get-started/SKILL.md) for OAuth and current account access; discover its actual tools instead of assuming this local catalog. Private application values then use `secret_input_request` rather than local stdin: it returns a protected form link that needs no sign-in (share it only with the person who sets the value), is valid for one hour and is used up by its first save, even if that save fails. A new app developed entirely in chat starts with managed versions. This describes the supported transport contract, not a claim that a particular native chat UI has completed acceptance.
+These examples use the local stdio client. When the client exposes authenticated remote MCP, follow the [get-started Skill](/skills/ohmyhost-get-started/SKILL.md) for OAuth and current account access; discover its actual tools instead of assuming this local catalog. Private application values then use `secret_input_request` rather than local stdin: it returns a protected form link that needs no sign-in (share it only with the person who sets the value), is valid for 24 hours and is used up by its first save, even if that save fails. A new app developed entirely in chat starts with managed versions. This describes the supported transport contract, not a claim that a particular native chat UI has completed acceptance.
 
 ## What Claude Code does next
 
@@ -49,7 +49,7 @@ Claude Code asks for the decisions this app needs, preserving any choices alread
 
 ## Dev and Prod
 
-Every project gets a Dev and a Prod environment on `<three-words>.check.omh.st`. Dev is private: an anonymous request gets a 404, and the owner opens it through a ten-minute single-use link from `project_dev_access_create`. Prod answers publicly.
+On Free and Paid, Claude Code can open a private live preview of the saved version with `preview_open`. Paid workspaces can deploy a Dev site for testing. For protected Dev, anonymous requests get a 404 and the owner can use a single-use entry link from `project_dev_access_create`. The public live site runs on Prod at `<three-words>.check.omh.st`.
 
 Promotion is two calls. `promotion_plan` describes the move of the current Dev artifact to Prod without a rebuild; `promotion_execute` runs it with the unchanged plan guards after you confirm. The [deploy Skill](/skills/ohmyhost-deploy/SKILL.md) tells the agent to verify Dev first and to test that existing Prod rows survive.
 

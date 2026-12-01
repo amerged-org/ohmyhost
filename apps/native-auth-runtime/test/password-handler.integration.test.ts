@@ -281,14 +281,14 @@ it("runs signup, mailbox verification, login, recovery and revocation through on
         delivered.push(messageId);
       },
     });
-    const request = (path: string, body: object, cookie?: string) =>
+    const request = (path: string, body: object, cookie?: string, key = randomUUID()) =>
       handler.handle(
         new Request(`${origin}/api/auth/v1${path}`, {
           method: "POST",
           headers: {
             origin,
             "content-type": "application/json",
-            "idempotency-key": randomUUID(),
+            "idempotency-key": key,
             ...(cookie ? { cookie } : {}),
           },
           body: JSON.stringify(body),
@@ -609,9 +609,17 @@ it("runs signup, mailbox verification, login, recovery and revocation through on
         )
       ).rows[0].fresh,
     ).toBe(true);
-    expect((await request("/enroll-recovery", {}, cookie)).status).toBe(200);
+    const recoveryKey = randomUUID();
+    expect((await request("/enroll-recovery", {}, cookie, recoveryKey)).status).toBe(200);
     const recoveryVerification = messages.at(-1);
     if (!recoveryVerification) throw new Error("missing_recovery_verification");
+    const recoveryMailCount = messages.length;
+    expect((await request("/enroll-recovery", {}, undefined, recoveryKey)).status).toBe(401);
+    expect((await request("/enroll-recovery", {}, cookie, recoveryKey)).status).toBe(200);
+    expect(messages).toHaveLength(recoveryMailCount);
+    expect(
+      (await request("/enroll-recovery", { callbackURL: "/login" }, cookie, recoveryKey)).status,
+    ).toBe(409);
     expect((await handler.handle(new Request(recoveryVerification.url))).status).toBeLessThan(400);
     const linkedMethod = await pool.query<{ id: string }>(
       `insert into "account" ("providerId", "accountId", "userId", "updatedAt")
@@ -781,6 +789,12 @@ it("runs signup, mailbox verification, login, recovery and revocation through on
       .getSetCookie()
       .map((value) => value.split(";", 1)[0])
       .join("; ");
+    const beforeOtherRecovery = messages.length;
+    expect((await request("/enroll-recovery", {}, customCookie, recoveryKey)).status).toBe(200);
+    expect(messages).toHaveLength(beforeOtherRecovery + 1);
+    const otherRecovery = messages.at(-1);
+    if (!otherRecovery) throw new Error("missing_other_account_recovery");
+    expect((await handler.handle(new Request(otherRecovery.url))).status).toBeLessThan(400);
     for (const callbackURL of [undefined, "/join"] as const) {
       expect(
         (
@@ -1275,6 +1289,36 @@ it("keeps the password and sessions unchanged when a password change fails after
     }
     expect(changed.status).toBe(503);
     expect(await state()).toEqual(before);
+    expect((await post("/request-password-reset", { email })).status).toBe(200);
+    expect(messages.at(-1)?.kind).toBe("password-reset");
+    const response = await post(
+      "/change-password",
+      {
+        currentPassword: password,
+        newPassword: "different-correct-password-2",
+        revokeOtherSessions: true,
+      },
+      cookie,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).not.toHaveProperty("token");
+    const newCookie = response.headers
+      .getSetCookie()
+      .map((value) => value.split(";", 1)[0])
+      .join("; ");
+    expect(await handler.validateSession(cookie)).toBeNull();
+    const replacement = await handler.validateSession(newCookie);
+    expect(replacement?.user.id).toBe(userId);
+    expect(
+      (
+        await pool.query(
+          `select p.revocation_epoch, s.user_epoch,
+                  (select count(*)::int from native_mail_challenge where user_id=p.user_id and purpose='password-reset') as resets
+            from native_user_policy p join native_session_policy s on s.session_id=$2 where p.user_id=$1`,
+          [userId, replacement?.session.id],
+        )
+      ).rows,
+    ).toEqual([{ revocation_epoch: "1", user_epoch: "1", resets: 0 }]);
   } finally {
     await pool.end();
     await db.pool.query(`drop schema ${schema} cascade`);

@@ -88,7 +88,7 @@ You need it once, to install the clients and register the MCP server; the get-st
 
 ### What does it cost to try?
 
-Nothing. Free gives {{ number plan.freeCredits }} credits a UTC month with hosting, a database and Dev and Prod hosts, which is enough to deploy the exported app and click through it. A custom domain and mail are what Paid adds.
+Nothing. Free gives {{ number plan.freeCredits }} credits a UTC month with hosting, a database and a private live preview. When you publish, the live site runs on Prod. Paid also offers a deployed Dev site, custom domains and mail.
 
 {{ sources vercel supabase resend }}
 

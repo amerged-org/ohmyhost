@@ -635,6 +635,24 @@ export function assertDatabaseWebhookReplayAccepted(
     throw new TypeError("Invalid database webhook replay");
 }
 
+export const SCHEDULE_NOT_SET_UP = {
+  status: "not_set_up",
+  next_step: "Create this schedule with database_schedule_set.",
+} as const;
+export type DatabaseScheduleRead = DatabaseSchedule | typeof SCHEDULE_NOT_SET_UP;
+
+export function assertDatabaseScheduleRead(value: unknown): asserts value is DatabaseScheduleRead {
+  if (record(value) && value["status"] === "not_set_up") {
+    if (
+      !exact(value, ["status", "next_step"]) ||
+      value["next_step"] !== SCHEDULE_NOT_SET_UP.next_step
+    )
+      throw new TypeError("Invalid database schedule setup response");
+    return;
+  }
+  assertDatabaseSchedule(value);
+}
+
 export function assertDatabaseSchedule(value: unknown): asserts value is DatabaseSchedule {
   if (
     !record(value) ||
@@ -774,14 +792,27 @@ function assertWebhookFields(value: Record<string, unknown>): void {
 }
 
 function parseHttpsUrl(value: unknown): string {
-  if (!isHttpsUrl(value)) throw new TypeError("Invalid database webhook url");
+  if (!isHttpsUrl(value, true)) throw new TypeError("Invalid database webhook url");
   return value;
 }
 
-function isHttpsUrl(value: unknown): value is string {
+function isHttpsUrl(value: unknown, publicDestination = false): value is string {
   if (typeof value !== "string" || value.length > DATABASE_WEBHOOK_URL_MAX_LENGTH) return false;
   try {
-    return new URL(value).protocol === "https:";
+    const url = new URL(value);
+    if (url.protocol !== "https:") return false;
+    // Existing webhooks must remain visible so customers can remove an obsolete destination.
+    if (!publicDestination) return true;
+    const host = url.hostname.replace(/\.$/u, "");
+    return (
+      /^https:\/\/[^/?#\\\s@]+(?=[/?#]|$)/iu.test(value) &&
+      url.port === "" &&
+      host.length <= 253 &&
+      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(
+        host,
+      ) &&
+      !/(?:^|\.)(?:local|internal|localhost|workers\.dev|ohmyho\.st)$/u.test(host)
+    );
   } catch {
     return false;
   }

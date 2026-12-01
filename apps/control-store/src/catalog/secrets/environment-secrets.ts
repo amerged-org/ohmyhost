@@ -1,4 +1,5 @@
 import { handoffAuthorityInput, handoffEffectGuards } from "../identity/handoff-effect.js";
+import { secretRequestEffectGuards } from "./secret-input-requests.js";
 import { z } from "zod";
 import { INSTALLED_PLATFORM_KEY_NAMES } from "@ohmyhost/contracts/secret-names";
 
@@ -66,6 +67,10 @@ export const mutateEnvironmentSecretInput = z.discriminatedUnion("action", [
     requestedAt: instant,
     principalId: z.string().optional(),
     handoffDelegation: handoffAuthorityInput.optional(),
+    /** The spent protected form of a signed-in CLI or token: the write is bound to exactly this submission. */
+    secretRequest: z
+      .strictObject({ requestHash: z.string().regex(/^[a-f0-9]{64}$/u), id: z.ulid() })
+      .optional(),
   }),
   z.strictObject({
     ...scope,
@@ -559,18 +564,32 @@ function mutationCommand(
             JSON.stringify(response),
             input.requestedAt,
           );
+      if (input.action === "set" && input.secretRequest && input.handoffDelegation)
+        return reject(
+          "environment_secret_authority_ambiguous",
+          "A secret write names one authority, not two",
+        );
       const authorityGuards =
-        input.handoffDelegation === undefined
-          ? []
-          : handoffEffectGuards(db, {
+        input.action === "set" && input.secretRequest
+          ? secretRequestEffectGuards(db, {
               organizationId: input.organizationId,
               principalId: input.principalId ?? "",
               projectId: input.projectId,
               environmentId: input.environmentId,
-              ...(input.action === "set" ? { secretName: input.name } : {}),
-              action: "secrets:write",
-              authority: input.handoffDelegation,
-            });
+              secretName: input.name,
+              submission: input.secretRequest,
+            })
+          : input.handoffDelegation === undefined
+            ? []
+            : handoffEffectGuards(db, {
+                organizationId: input.organizationId,
+                principalId: input.principalId ?? "",
+                projectId: input.projectId,
+                environmentId: input.environmentId,
+                ...(input.action === "set" ? { secretName: input.name } : {}),
+                action: "secrets:write",
+                authority: input.handoffDelegation,
+              });
       const noClaim = guard(
         db,
         "precondition_changed",

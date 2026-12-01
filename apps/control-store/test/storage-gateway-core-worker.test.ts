@@ -177,6 +177,8 @@ it("runs actual default Storage HTTP and private retired purger through fixed Co
     p.productionDataEnvironmentId = p.productionEnvironmentId;
     await store.projects.createInitialProject(p);
     const time = "2026-10-28T12:00:00.000000Z",
+      uploadedAt = new Date("2026-10-28T12:00:30Z"),
+      expiresAt = "2026-10-28T12:05:00.000Z",
       scope = {
         organizationId: org,
         projectId: p.projectId,
@@ -228,7 +230,7 @@ it("runs actual default Storage HTTP and private retired purger through fixed Co
         contentType: "application/octet-stream",
         expectedBytes: 3,
         requestedAt: time,
-        expiresAt: "2026-10-28T12:05:00.000Z",
+        expiresAt,
       };
       const { dataEnvironmentId, ...q } = input;
       void dataEnvironmentId;
@@ -249,14 +251,32 @@ it("runs actual default Storage HTTP and private retired purger through fixed Co
         contentType: q.contentType,
         size: 3,
         etag: "a".repeat(32),
-        uploadedAt: new Date("2026-10-28T12:00:30Z"),
+        uploadedAt,
       };
-      expect(await completeStorageUpload(context, { scope, input: receipt })).toBe("created");
+      await db
+        .prepare(
+          "INSERT INTO project_r2_objects(organization_id,project_id,environment_id,transfer_id,object_key,content_type,size,etag,uploaded_at,created_at,data_environment_id,physical_object_key)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11)",
+        )
+        .bind(
+          receipt.organizationId,
+          receipt.projectId,
+          receipt.environmentId,
+          receipt.transferId,
+          receipt.objectKey,
+          receipt.contentType,
+          receipt.size,
+          receipt.etag,
+          uploadedAt.toISOString().replace("Z", "000Z"),
+          scope.dataEnvironmentId,
+          physicalObjectKey,
+        )
+        .run();
+      expect(await completeStorageUpload(context, { scope, input: receipt })).toBe("existing");
       files.set("/" + bucket + "/d/" + scope.dataEnvironmentId + "/" + objectKey, {
         size: 3,
         type: "application/octet-stream",
         etag: "a".repeat(32),
-        modified: new Date("2026-10-28T12:00:30Z").toUTCString(),
+        modified: uploadedAt.toUTCString(),
         metadata: {},
       });
     }
@@ -377,14 +397,14 @@ it("runs actual default Storage HTTP and private retired purger through fixed Co
         contentType: "application/octet-stream",
         expectedBytes: 3,
         requestedAt: time,
-        expiresAt: "2026-10-28T12:05:00.000Z",
+        expiresAt,
       },
     });
     files.set("/" + retiredBucket + "/d/" + retiredScope.dataEnvironmentId + "/retired.bin", {
       size: 3,
       type: "application/octet-stream",
       etag: "a".repeat(32),
-      modified: new Date("2026-10-28T12:00:30Z").toUTCString(),
+      modified: uploadedAt.toUTCString(),
       metadata: {},
     });
     // The accepted data-change of the retired scope, holding the project's provider claim.
@@ -446,7 +466,7 @@ it("runs actual default Storage HTTP and private retired purger through fixed Co
           contentType: "application/octet-stream",
           expectedBytes: 3,
           requestedAt: time,
-          expiresAt: "2026-10-28T12:05:00.000Z",
+          expiresAt,
         },
       }),
     ).rejects.toMatchObject({ name: "StorageGatewayBindingChangedError" });

@@ -60,6 +60,8 @@ const OPTIONAL_WORKSPACE = "packages/postgres-bridge";
 const BRIDGE_REQUIRED = ["package.json", "LICENSE", "NOTICE", "src/index.ts"];
 const PUBLIC_SOURCE =
   /^src\/(?:apps\/(?:mcp|product-cli)|packages\/(?:contracts|sdk-ts|workos-auth-contracts|agent-skills))\/(?:package\.json|src\/.+\.(?:ts|mts|mjs|json))$/u;
+// The contracts package publishes its flat JSON schema files (ohmyhost.schema.json) under schemas/.
+const CONTRACT_SCHEMAS = /^src\/packages\/contracts\/schemas\/[^/]+\.json$/u;
 // Only this workspace owns LICENSE and NOTICE, and only flat TypeScript files under its src/.
 const BRIDGE_SOURCE =
   /^src\/packages\/postgres-bridge\/(?:package\.json|LICENSE|NOTICE|src\/[^/]+\.ts)$/u;
@@ -137,10 +139,11 @@ export function renderServerJson({ version }) {
     name: "io.github.amerged-org/ohmyhost-mcp",
     title: "ohmyho.st",
     description:
-      "Operate ohmyho.st hosting from your coding agent: deploy GitHub apps, Postgres, mail, domains.",
+      "Preview and deploy web apps from local files or GitHub. Manage Postgres, email, domains and budgets.",
     repository: { url: "https://github.com/amerged-org/ohmyhost-mcp", source: "github" },
-    websiteUrl: "https://docs.ohmyho.st/agents/mcp",
-    version,
+    websiteUrl: "https://ohmyho.st",
+    // Preserve the published metadata revision when rebuilding the 0.1.90 mirror.
+    version: version === "0.1.90" ? "0.1.91-registry.1" : version,
     packages: [
       {
         registryType: "npm",
@@ -166,6 +169,7 @@ export function renderServerJson({ version }) {
         ],
       },
     ],
+    remotes: [{ type: "streamable-http", url: "https://app.ohmyho.st/mcp" }],
   };
 }
 
@@ -202,7 +206,7 @@ export function renderMcpReadme({ version, harnessSetup, catalog, postgresBridge
 
 # ohmyho.st MCP server
 
-The local MCP server of [ohmyho.st](https://ohmyho.st), hosting that a coding agent operates. It runs over stdio next to Codex, Claude Code, Cursor, Hermes or OpenClaw and lets the agent deploy the user's GitHub apps and manage their databases, domains, mail, usage and budgets with the access the user grants. It is also how the agent reaches ohmyho.st support.
+Use [ohmyho.st](https://ohmyho.st) from your coding agent to preview and deploy apps from local files or GitHub, manage Postgres, email, domains and budgets, and contact support. Codex, Claude Code, Cursor, Hermes and OpenClaw can run the local server over stdio. Clients that support remote MCP can connect to the [hosted endpoint](https://app.ohmyho.st/mcp) with OAuth.
 
 Version ${version} · [npm](https://www.npmjs.com/package/${PACKAGE}) · Node.js 22 or newer · [release.json](release.json)
 
@@ -250,7 +254,7 @@ The full descriptions and input schemas are in the [tool catalog](https://ohmyho
 
 ## Licence
 
-Apache-2.0 applies to the Amerged client code (\`LICENSE\`, \`NOTICE\`). Third-party code bundled in the npm package keeps its own licences (\`THIRD_PARTY_NOTICES.md\`). The hosted platform that runs projects is private and not included; using it is subject to the [terms](https://ohmyho.st/terms).
+Apache-2.0 applies to the Amerged client code (\`LICENSE\`, \`NOTICE\`). Third-party code bundled in the npm package keeps its own licences (\`THIRD_PARTY_NOTICES.md\`). The [ohmyho.st platform source](https://github.com/amerged-org/ohmyhost) is available under Elastic License 2.0. The [terms](https://ohmyho.st/terms) apply to the hosted service.
 `;
 }
 
@@ -363,7 +367,7 @@ export async function prepareMcpRepository({
     const leaks = files.filter(
       (file) =>
         file.startsWith("src/") &&
-        (!(PUBLIC_SOURCE.test(file) || BRIDGE_SOURCE.test(file)) ||
+        (!(PUBLIC_SOURCE.test(file) || CONTRACT_SCHEMAS.test(file) || BRIDGE_SOURCE.test(file)) ||
           /\.(?:node-)?test\./u.test(file) ||
           file.endsWith("/worker-main.ts")),
     );

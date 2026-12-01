@@ -231,9 +231,9 @@ async function accepted(input: ReturnType<typeof request>, existingWorkosId?: st
   });
   const id = prepared.row.request_id;
   const workosOrganizationId = existingWorkosId ?? `org_${id}`;
-  await port.claimOrganization(id, input.userId);
+  await port.claimOrganization(id, input.userId, false);
   await port.recordOrganization(id, input.userId, workosOrganizationId);
-  await port.claimMembership(id, input.userId);
+  await port.claimMembership(id, input.userId, false);
   return {
     request: prepared.request,
     requestId: id,

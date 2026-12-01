@@ -108,13 +108,13 @@ export interface ManagedSourceBlobPort {
     readonly executable: boolean;
     readonly region: HostingRegion;
   }): Promise<Pick<ManagedSourceBlob, "bucket" | "key" | "versionId" | "eTag">>;
-  get(
-    input: ManagedSourceBlob & {
-      readonly organizationId: string;
-      readonly projectId: string;
-      readonly operationId: string;
-    },
-  ): Promise<Uint8Array>;
+  /** Reads every staged file of one sealed snapshot in a single private invocation. */
+  getMany(input: {
+    readonly organizationId: string;
+    readonly projectId: string;
+    readonly operationId: string;
+    readonly blobs: readonly ManagedSourceBlob[];
+  }): Promise<readonly Uint8Array[]>;
 }
 
 /** All store methods authorize the live owner scope, including idempotent replays. */
@@ -123,7 +123,11 @@ export interface ManagedSourceStore {
     context: Scope,
   ): Promise<{ readonly environmentId: string; readonly region: HostingRegion }>;
   binding(context: Scope): Promise<ProjectSourceBinding | null>;
-  pendingInitialization?(context: Scope): Promise<ManagedSourceInitialization | null>;
+  pendingInitialization?(context: {
+    readonly organizationId: string;
+    readonly projectId: string;
+    readonly principalId: string;
+  }): Promise<ManagedSourceInitialization | null>;
   begin(input: BeginInput): Promise<ManagedSourcePublication>;
   publication(context: PublicationScope): Promise<ManagedSourcePublication | null>;
   reserveBlob(
@@ -235,8 +239,6 @@ export function createManagedSourceSurface(input: {
   readonly clock: Clock;
   readonly ids: UlidFactory;
   readonly namespaces: Readonly<Record<HostingRegion, string>>;
-  /** Wake the durable outbox drain after sealing; its queued command survives this request. */
-  readonly wake: () => Promise<void>;
   /** Remote client grants are checked again before push, after the durable store check. */
   readonly authorizeBeforePush?: (context: PublicationScope) => Promise<void>;
 }) {
@@ -420,7 +422,9 @@ export function createManagedSourceSurface(input: {
       manifestSha256: digest,
       now: input.clock.now().toISOString(),
     });
-    await input.wake();
+    if (row.state === "sealed" && row.commitSha !== null) return input.store.operation(context);
+    // The seal and its outbox command are durable. The Worker wakes the publisher after this 202 has
+    // been sent (waitUntil), so a slow or failing publisher never delays or fails the save.
     return input.store.operation(context);
   };
   const stageFiles = async (context: PublicationScope, files: readonly ManagedSourceGitFile[]) => {
@@ -539,6 +543,20 @@ export function createManagedSourceSurface(input: {
       const body = { commit_sha: commitSha, files: [...files].sort(comparePath).map(fileManifest) };
       assertManagedSourceResponse("files", body);
       return { status: 200, body };
+    },
+    async readAllFiles(
+      context: Scope,
+    ): Promise<readonly { path: string; content_base64: string; executable: boolean }[]> {
+      const binding = await managed(context);
+      const commitSha = await input.git.head(binding);
+      if (commitSha === null) return [];
+      const files = await input.git.files(binding, commitSha);
+      validateFiles(files);
+      return [...files].sort(comparePath).map((file) => ({
+        path: file.path,
+        content_base64: Buffer.from(file.bytes).toString("base64"),
+        executable: file.executable,
+      }));
     },
     async versions(
       context: Scope,
@@ -780,7 +798,7 @@ export function createManagedSourceSurface(input: {
     ): Promise<"staging" | "committed" | "failed"> {
       const publicationScope = scope(context, operationId);
       try {
-        const row = await publication(publicationScope);
+        let row = await publication(publicationScope);
         if (row.state !== "sealed") return row.state;
         if (row.commitSha === null) {
           await input.store.authorizePublication(publicationScope);
@@ -790,6 +808,10 @@ export function createManagedSourceSurface(input: {
         const observed = await input.git.head(row);
         if (await finishObservedCandidate(publicationScope, row, observed)) return "committed";
         if (observed !== row.expectedManagedCommit) {
+          // A concurrent executor may have prepared or completed this publication after our first read.
+          row = await publication(publicationScope);
+          if (row.state !== "sealed") return row.state;
+          if (await finishObservedCandidate(publicationScope, row, observed)) return "committed";
           await input.store.fail({
             ...publicationScope,
             errorCode: "SOURCE_COMMIT_CONFLICT",
@@ -798,8 +820,10 @@ export function createManagedSourceSurface(input: {
           });
           return "failed";
         }
-        const files: ManagedSourceGitFile[] = [];
-        for (const manifest of row.files) {
+        // A recorded candidate may outlive its blobs or authority. Observe Git first, then recheck
+        // the original authorization and expiry before reconstructing an unapplied candidate.
+        if (row.commitSha !== null) await input.store.authorizePublication(publicationScope);
+        const receipts = row.files.map((manifest) => {
           const blob = row.blobs.find((candidate) => candidate.path === manifest.path);
           if (
             !blob ||
@@ -812,20 +836,29 @@ export function createManagedSourceSurface(input: {
               409,
               "The sealed snapshot has no matching immutable file receipt.",
             );
-          const bytes = await input.blobs.get({
-            ...blob,
-            organizationId: context.organizationId,
-            projectId: context.projectId,
-            operationId: row.operationId,
-          });
-          if (bytes.byteLength !== blob.byteLength || hash(bytes) !== `sha256:${blob.sha256}`)
+          return blob;
+        });
+        const contents = await input.blobs.getMany({
+          organizationId: context.organizationId,
+          projectId: context.projectId,
+          operationId: row.operationId,
+          blobs: receipts,
+        });
+        const files: ManagedSourceGitFile[] = receipts.map((blob, index) => {
+          const bytes = contents[index];
+          if (
+            contents.length !== receipts.length ||
+            bytes === undefined ||
+            bytes.byteLength !== blob.byteLength ||
+            hash(bytes) !== `sha256:${blob.sha256}`
+          )
             throw new ManagedSourceSurfaceError(
               "source_snapshot_invalid",
               409,
               "The source object no longer matches its immutable receipt.",
             );
-          files.push({ path: manifest.path, bytes, executable: manifest.executable });
-        }
+          return { path: blob.path, bytes, executable: blob.executable };
+        });
         validateFiles(files);
         const prepared = await input.git.prepare(row, {
           expectedCommitSha: row.expectedManagedCommit,
@@ -886,6 +919,21 @@ export function createManagedSourceSurface(input: {
             eventId: input.ids.next(),
           });
           return "failed";
+        }
+        if (error instanceof ManagedSourceConflictError && error.kind === "state") {
+          const latest = await publication(publicationScope);
+          if (latest.state !== "sealed") return latest.state;
+          throw error;
+        }
+        if (error instanceof Error && error.message === "managed_source_conflict") {
+          const latest = await publication(publicationScope);
+          if (latest.state !== "sealed") return latest.state;
+          if (
+            latest.commitSha !== null &&
+            (await finishObservedCandidate(publicationScope, latest, await input.git.head(latest)))
+          )
+            return "committed";
+          throw error;
         }
         if (!(error instanceof ManagedSourceConflictError) || error.kind !== "commit") throw error;
         const latest = await publication(publicationScope);

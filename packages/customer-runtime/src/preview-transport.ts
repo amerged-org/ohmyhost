@@ -186,7 +186,11 @@ export function createPreviewNativeAuthBinding(options: {
   readonly endpoint?: string;
   readonly fetch: (request: Request) => Promise<Response>;
 }): NativeAuthBinding {
-  const origin = new URL(options.endpoint ?? "http://preview.capabilities").origin;
+  const parsed = new URL(options.endpoint ?? "http://preview.capabilities");
+  const base =
+    parsed.pathname === "/" || parsed.pathname === ""
+      ? parsed.origin
+      : `${parsed.origin}${parsed.pathname.replace(/\/+$/u, "")}`;
   return Object.freeze({
     async validateSession({
       cookie,
@@ -195,7 +199,7 @@ export function createPreviewNativeAuthBinding(options: {
     }): Promise<NativeAuthSession | null> {
       if (typeof cookie !== "string" || cookie.length > 16384) throw new Error("auth_unavailable");
       const response = await options.fetch(
-        new Request(`${origin}/native-auth/session`, {
+        new Request(`${base}/native-auth/session`, {
           method: "POST",
           headers: { cookie },
           signal: AbortSignal.timeout(MAX_RESPONSE_MS),
